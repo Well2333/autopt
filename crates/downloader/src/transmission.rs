@@ -176,6 +176,21 @@ impl Downloader for TransmissionClient {
         Ok(())
     }
 
+    async fn remove_tags(&self, hashes: &[String], tags: &[String]) -> anyhow::Result<()> {
+        if hashes.is_empty() || tags.is_empty() {
+            return Ok(());
+        }
+        let current = self.list().await?;
+        for h in hashes {
+            if let Some(t) = current.iter().find(|t| &t.hash == h) {
+                let set: Vec<String> =
+                    t.tags.iter().filter(|x| !tags.contains(x)).cloned().collect();
+                self.rpc("torrent-set", json!({ "ids": [h], "labels": set })).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn delete(&self, hash: &str, delete_files: bool) -> anyhow::Result<()> {
         self.rpc(
             "torrent-remove",

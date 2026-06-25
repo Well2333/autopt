@@ -162,6 +162,22 @@ impl Downloader for QbitClient {
         Ok(())
     }
 
+    async fn remove_tags(&self, hashes: &[String], tags: &[String]) -> anyhow::Result<()> {
+        if hashes.is_empty() || tags.is_empty() {
+            return Ok(());
+        }
+        let url = self.url("/torrents/removeTags");
+        let resp = self
+            .client
+            .post(&url)
+            .header("Referer", &self.base)
+            .form(&[("hashes", hashes.join("|")), ("tags", tags.join(","))])
+            .send()
+            .await?;
+        resp.error_for_status()?;
+        Ok(())
+    }
+
     async fn delete(&self, hash: &str, delete_files: bool) -> anyhow::Result<()> {
         let url = self.url("/torrents/delete");
         let resp = self

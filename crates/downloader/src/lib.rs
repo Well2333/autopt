@@ -57,6 +57,8 @@ pub trait Downloader: Send + Sync {
     async fn add(&self, src: Source, opts: &AddOpts) -> anyhow::Result<Option<String>>;
     /// 给已有种子补打标签（用于接管现有种子）。
     async fn add_tags(&self, hashes: &[String], tags: &[String]) -> anyhow::Result<()>;
+    /// 移除标签（用于取消保护等）。
+    async fn remove_tags(&self, hashes: &[String], tags: &[String]) -> anyhow::Result<()>;
     /// 删除种子；`delete_files` 同时移除源文件。
     async fn delete(&self, hash: &str, delete_files: bool) -> anyhow::Result<()>;
     /// 可用空间（字节）；None 表示该下载器不支持上报。

@@ -10,7 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["macros"] }
-tower-http = { version = "0.5", features = ["cors", "trace"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
 reqwest = { version = "0.12", features = ["json", "cookies", "rustls-tls", "multipart"], default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
