@@ -11,10 +11,11 @@ pub struct TorrentRef<'a> {
 }
 
 /// 管理范围策略。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ManagementScope {
     /// 只管理带 `autopt` 标签的种子（默认）。
+    #[default]
     ByTag,
     /// 只管理保存路径在某前缀下的种子。
     ByPath { prefixes: Vec<String> },
@@ -22,12 +23,6 @@ pub enum ManagementScope {
     ByTagAndPath { prefixes: Vec<String> },
     /// 管理全部（危险）。
     Off,
-}
-
-impl Default for ManagementScope {
-    fn default() -> Self {
-        ManagementScope::ByTag
-    }
 }
 
 impl ManagementScope {

@@ -43,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rules/schema", get(rules_schema))
         .route("/api/rules/dry-run", post(dry_run))
         .route("/api/reclaim/preview", get(reclaim_preview))
+        .route("/api/scan/run", post(scan_run))
         .route("/api/audit", get(audit))
         .route("/api/config", get(get_config))
         .route("/api/prefs", put(put_prefs))
@@ -233,6 +234,12 @@ async fn reclaim_preview(State(st): State<AppState>) -> R<Json<Value>> {
     orch.reclaim_cycle().await?;
     let preview = st.reclaim_preview.read().await.clone();
     Ok(Json(json!(preview)))
+}
+
+async fn scan_run(State(st): State<AppState>) -> R<Json<Value>> {
+    let orch = Orchestrator::new(st.clone());
+    let added = orch.scan_cycle().await?;
+    Ok(Json(json!({"ok": true, "added": added})))
 }
 
 async fn audit(State(st): State<AppState>) -> R<Json<Value>> {

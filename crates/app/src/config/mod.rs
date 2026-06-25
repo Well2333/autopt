@@ -40,32 +40,22 @@ pub struct DownloaderConfig {
 }
 
 /// 回收时机（spec §19.1）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReclaimTiming {
+    #[default]
     OnPressure,
     EagerBuffer,
     ReplaceOnBetter,
 }
 
-impl Default for ReclaimTiming {
-    fn default() -> Self {
-        ReclaimTiming::OnPressure
-    }
-}
-
 /// 回收模式：本会话强制 dry-run（spec 安全约束）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReclaimMode {
+    #[default]
     DryRun,
     Live,
-}
-
-impl Default for ReclaimMode {
-    fn default() -> Self {
-        ReclaimMode::DryRun
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -15,18 +15,13 @@ pub struct ScoringWeights {
 }
 
 /// 优化目标预设。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Objective {
+    #[default]
     Balanced,
     MaxUpload,
     MaxBonus,
-}
-
-impl Default for Objective {
-    fn default() -> Self {
-        Objective::Balanced
-    }
 }
 
 impl Objective {
@@ -59,21 +54,16 @@ impl Objective {
 }
 
 /// 同优先级淘汰粒度（spec §19.2）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvictionGranularity {
     /// 优先删小种，保住大种（默认）。
+    #[default]
     PreserveLarge,
     /// 优先删大种，少删几个。
     FewestDeletions,
     /// 背包式选「刚好腾够」。
     MinOvershoot,
-}
-
-impl Default for EvictionGranularity {
-    fn default() -> Self {
-        EvictionGranularity::PreserveLarge
-    }
 }
 
 /// 魔力速率估算：体积大、做种久、做种人少 → 更高。归一到「每 GB·小时」量级。
