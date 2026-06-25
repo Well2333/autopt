@@ -1,0 +1,68 @@
+# autopt
+
+基于 **Rust + WebUI** 的 PT 养种滚动更新工具：从 PT 站点（首期 m-team）按可配置规则筛选种子、自动加入下载器（qBittorrent / Transmission），并在条件满足时回收种子+源文件，实现做种滚动更新、最大化上传收益。
+
+> 设计规范见 [`docs/superpowers/specs/2026-06-26-autopt-design.md`](docs/superpowers/specs/2026-06-26-autopt-design.md)。
+
+## 特性
+
+- **m-team 官方 API**（`x-api-key`），站点经 `SiteAdapter` 抽象，可扩展多站。
+- **规则引擎（结构化 + Rhai 逃生舱）**：所有字段冗余暴露；WebUI 内置字段参考、使用说明、可复制的 AI 提示词模板、干跑预览。
+- **下载器**：qBittorrent（Web API v2）、Transmission（RPC），支持多实例。
+- **无状态 / 单一事实源**：运行态实时查下载器 + 站点 API，**不缓存**；管理元数据寄存于下载器标签；仅持久化配置 + 加密凭据 + 可选审计日志。
+- **管理护栏**：`by_tag`(默认) / `by_path` / `off`，可「首次自动接管」或「一键接管」现有种子（均带警告）。
+- **PT 收益经济学回收**：上传量 × 魔力值价值评分（权重可配 + Rhai 钩子覆盖），可配回收时机/淘汰粒度/HnR 守卫。**默认回收 dry-run**（只算不删）。
+- **WebUI**：精美、响应式、移动端适配；REST + SSE 实时日志。单一二进制（前端 `rust-embed` 嵌入）。
+
+## 构建
+
+```bash
+# 前端（需 bun 或 node）
+cd web && bun install && bun run build && cd ..
+# 后端（前端产物会被嵌入二进制）
+cargo build --release
+```
+
+## 运行
+
+```bash
+# 数据目录存放 SQLite 配置库与主密钥（master.key, 0600）
+AUTOPT_DATA_DIR=./data AUTOPT_ADDR=0.0.0.0:8080 ./target/release/autopt
+# 打开 http://localhost:8080 在 WebUI 里配置站点/下载器/规则/偏好
+```
+
+### 环境变量
+
+| 变量 | 说明 | 默认 |
+|------|------|------|
+| `AUTOPT_ADDR` | 监听地址 | `0.0.0.0:8080` |
+| `AUTOPT_DATA_DIR` | 数据目录（SQLite + 主密钥） | `data` |
+| `AUTOPT_SECRET` | 凭据加密主密钥（不设则自动生成 `data/master.key`） | — |
+| `AUTOPT_WEB_DIR` | 从磁盘提供前端（开发热更）；不设则用嵌入资源 | 嵌入 |
+| 首次播种（可选） | `MTEAM_API_KEY` / `QBIT_URL` `QBIT_USER` `QBIT_PASS` / `AUTOPT_CAP_BYTES` | — |
+
+> 凭据（API Key、下载器密码）以 **AES-GCM** 加密存入 SQLite；日志默认脱敏。**绝不**把密钥写入仓库。
+
+## 磁盘空间与部署
+
+磁盘空间**默认取下载器上报**——Docker 内或受权限管控的系统**无需挂载下载目录**，只需挂载数据卷。仅当选用「本地 statvfs / 固定配额」来源时才需暴露对应挂载点。
+
+```bash
+docker build -t autopt .
+docker run -d --name autopt -p 8080:8080 -v $PWD/data:/data \
+  -e AUTOPT_DATA_DIR=/data autopt
+```
+
+## 安全
+
+- **回收默认 dry-run**：联调期绝不真删现有种子/文件；确认逻辑无误后再在配置里切到 live。
+- 管理护栏默认 `by_tag`：只管理由 autopt 打标签的种子，绝不动手动添加的种子；切到 `off` 会有显著警告。
+
+## 开发
+
+```bash
+cargo test            # 纯逻辑单元测试
+cd web && bun run dev  # 前端开发服务器（代理 /api 到 :8080）
+```
+
+模块：`crates/core`（模型/规则/评分/准入/护栏，纯逻辑）、`crates/site`（站点）、`crates/downloader`（下载器）、`crates/app`（编排 + HTTP + 嵌入前端）、`web`（Svelte SPA）。

@@ -1,0 +1,55 @@
+<script lang="ts">
+  import type { Snippet } from 'svelte';
+
+  interface Props {
+    open: boolean;
+    title: string;
+    tone?: 'default' | 'danger' | 'warn';
+    onclose: () => void;
+    children: Snippet;
+    footer?: Snippet;
+  }
+  let { open, title, tone = 'default', onclose, children, footer }: Props = $props();
+
+  function onkey(e: KeyboardEvent) {
+    if (e.key === 'Escape') onclose();
+  }
+
+  const accent = $derived(
+    tone === 'danger' ? 'var(--color-danger)' : tone === 'warn' ? 'var(--color-warn)' : 'var(--color-amber)'
+  );
+</script>
+
+<svelte:window onkeydown={open ? onkey : null} />
+
+{#if open}
+  <div
+    class="fixed inset-0 z-[100] flex items-center justify-center p-4"
+    role="dialog"
+    aria-modal="true"
+    aria-label={title}
+  >
+    <button
+      class="absolute inset-0 bg-black/65 backdrop-blur-sm"
+      aria-label="关闭"
+      onclick={onclose}
+    ></button>
+    <div
+      class="panel scale-in relative w-full max-w-lg overflow-hidden shadow-2xl"
+      style="border-top: 3px solid {accent};"
+    >
+      <header class="flex items-center justify-between px-5 py-4">
+        <h3 class="text-base font-bold tracking-tight">{title}</h3>
+        <button class="btn btn-ghost btn-xs" onclick={onclose} aria-label="关闭">✕</button>
+      </header>
+      <div class="hairline px-5 py-4 text-sm leading-relaxed text-[var(--color-ink-dim)]">
+        {@render children()}
+      </div>
+      {#if footer}
+        <footer class="hairline flex justify-end gap-2 bg-[var(--color-void)]/40 px-5 py-3.5">
+          {@render footer()}
+        </footer>
+      {/if}
+    </div>
+  </div>
+{/if}

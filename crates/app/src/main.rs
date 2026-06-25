@@ -1,6 +1,7 @@
 //! autopt 应用入口：装配配置/状态/编排/HTTP，并提供 WebUI 静态资源。
 
 mod config;
+mod embed;
 mod events;
 mod http;
 mod orchestrator;
@@ -47,13 +48,16 @@ async fn main() -> anyhow::Result<()> {
     orch.clone().spawn();
     state.log("info", "autopt 启动完成");
 
-    let web_dir = std::env::var("AUTOPT_WEB_DIR").unwrap_or_else(|_| "web/dist".into());
-    let index = format!("{web_dir}/index.html");
-    let spa = ServeDir::new(&web_dir).fallback(ServeFile::new(index));
-
-    let app = http::router(state.clone())
-        .fallback_service(spa)
-        .layer(CorsLayer::permissive());
+    // 默认用嵌入二进制的前端；设 AUTOPT_WEB_DIR 则从磁盘提供（开发热更）。
+    let mut app = http::router(state.clone());
+    app = match std::env::var("AUTOPT_WEB_DIR") {
+        Ok(web_dir) => {
+            let index = format!("{web_dir}/index.html");
+            app.fallback_service(ServeDir::new(&web_dir).fallback(ServeFile::new(index)))
+        }
+        Err(_) => app.fallback(embed::static_handler),
+    };
+    let app = app.layer(CorsLayer::permissive());
 
     let addr = std::env::var("AUTOPT_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
