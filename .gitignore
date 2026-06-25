@@ -1,0 +1,26 @@
+# === 机密：绝不入库 ===
+/secrets/
+*.key
+*.pem
+.env
+.env.*
+secrets.toml
+config.local.toml
+AUTOPT_SECRET*
+
+# === 运行时数据 ===
+*.db
+*.db-wal
+*.db-shm
+data/
+*.sqlite
+
+# === Rust ===
+/target/
+**/*.rs.bk
+
+# === 前端 ===
+node_modules/
+/web/dist/
+/web/.svelte-kit/
+*.log
