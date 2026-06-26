@@ -95,8 +95,8 @@ impl TgConn {
 /// 取当前启用的 Telegram 渠道连接参数（token 解密 + api_base + 代理）。
 pub async fn current_telegram_conn(state: &AppState) -> Option<TgConn> {
     let cfg = state.config.read().await;
-    let proxy = cfg.network.proxy_for("telegram").map(|s| s.to_string());
-    for ch in &cfg.notifications.channels {
+    let proxy = cfg.global.network.proxy_for("telegram").map(|s| s.to_string());
+    for ch in &cfg.global.notifications.channels {
         if ch.enabled && ch.kind == "telegram" {
             let token = ch
                 .settings
@@ -265,7 +265,7 @@ async fn dispatch(state: &AppState, conn: &TgConn, chat_id: i64, text: &str) {
 
 async fn is_allowed(state: &AppState, chat_id: &str) -> bool {
     let cfg = state.config.read().await;
-    cfg.notifications.channels.iter().any(|ch| {
+    cfg.global.notifications.channels.iter().any(|ch| {
         ch.kind == "telegram"
             && ch
                 .settings
@@ -279,7 +279,7 @@ async fn is_allowed(state: &AppState, chat_id: &str) -> bool {
 async fn add_chat_to_config(state: &AppState, chat_id: &str) {
     {
         let mut cfg = state.config.write().await;
-        for ch in cfg.notifications.channels.iter_mut() {
+        for ch in cfg.global.notifications.channels.iter_mut() {
             if ch.kind == "telegram" && ch.enabled {
                 let obj = match ch.settings.as_object_mut() {
                     Some(o) => o,

@@ -17,12 +17,25 @@ use crate::events::Event;
 #[derive(Clone)]
 pub struct AppState(pub Arc<Inner>);
 
+/// 一个账号的运行态：站点适配器 + 其下设下载器客户端。
+pub struct AccountRuntime {
+    pub id: String,
+    pub kind: String,
+    pub site: Arc<dyn SiteAdapter>,
+    pub downloaders: Vec<DlRuntime>,
+}
+
+pub struct DlRuntime {
+    pub id: String,
+    pub client: Arc<dyn Downloader>,
+}
+
 pub struct Inner {
     pub store: ConfigStore,
     pub crypto: Crypto,
     pub config: RwLock<Config>,
-    pub sites: RwLock<Vec<Arc<dyn SiteAdapter>>>,
-    pub downloaders: RwLock<Vec<Arc<dyn Downloader>>>,
+    /// 每个账号的运行态（站点 + 其下载器客户端）。
+    pub accounts: RwLock<Vec<AccountRuntime>>,
     pub events: broadcast::Sender<Event>,
     /// 结构化通知总线（出站通知系统订阅）。
     pub notifications: broadcast::Sender<Notification>,
@@ -35,11 +48,15 @@ pub struct Inner {
     pub tg_listener: tokio::sync::Mutex<Option<crate::telegram::TgListenerHandle>>,
     /// 当前临时隧道句柄。
     pub tg_tunnel: tokio::sync::Mutex<Option<crate::telegram::TunnelHandle>>,
-    /// 各后台任务的上次 / 下次运行时间（unix 秒，0=未知），供主页展示。
-    pub last_scan_at: std::sync::atomic::AtomicI64,
-    pub next_scan_at: std::sync::atomic::AtomicI64,
-    pub last_reclaim_at: std::sync::atomic::AtomicI64,
-    pub next_reclaim_at: std::sync::atomic::AtomicI64,
+    /// 每账号每任务(`<account>:<job>`)的上次/下次运行时间，供主页展示。
+    pub schedule: RwLock<std::collections::HashMap<String, AccountSchedule>>,
+}
+
+/// 一个 (账号, 任务) 的调度时间（unix 秒，0=未知）。
+#[derive(Default, Clone, Copy)]
+pub struct AccountSchedule {
+    pub last: i64,
+    pub next: i64,
 }
 
 impl std::ops::Deref for AppState {
@@ -58,8 +75,7 @@ impl AppState {
             store,
             crypto,
             config: RwLock::new(config),
-            sites: RwLock::new(vec![]),
-            downloaders: RwLock::new(vec![]),
+            accounts: RwLock::new(vec![]),
             events: tx,
             notifications: ntx,
             notifiers: RwLock::new(vec![]),
@@ -67,10 +83,7 @@ impl AppState {
             pairing: RwLock::new(std::collections::HashMap::new()),
             tg_listener: tokio::sync::Mutex::new(None),
             tg_tunnel: tokio::sync::Mutex::new(None),
-            last_scan_at: std::sync::atomic::AtomicI64::new(0),
-            next_scan_at: std::sync::atomic::AtomicI64::new(0),
-            last_reclaim_at: std::sync::atomic::AtomicI64::new(0),
-            next_reclaim_at: std::sync::atomic::AtomicI64::new(0),
+            schedule: RwLock::new(std::collections::HashMap::new()),
         }));
         Ok(st)
     }
@@ -88,9 +101,9 @@ impl AppState {
     pub async fn rebuild_outbound(&self) {
         let cfg = self.config.read().await.clone();
         let mut built: Vec<Arc<dyn Notifier>> = vec![];
-        if cfg.notifications.enabled {
-            for ch in cfg.notifications.channels.iter().filter(|c| c.enabled) {
-                match self.build_notifier(ch, &cfg.network) {
+        if cfg.global.notifications.enabled {
+            for ch in cfg.global.notifications.channels.iter().filter(|c| c.enabled) {
+                match self.build_notifier(ch, &cfg.global.network) {
                     Ok(Some(n)) => built.push(n),
                     Ok(None) => {}
                     Err(e) => self.log("warn", format!("通知渠道 {} 构建失败: {e}", ch.id)),
@@ -214,58 +227,91 @@ impl AppState {
         crate::telegram::ensure_listener(self).await;
     }
 
-    /// 按当前配置（重新）连接站点与下载器。失败的实例跳过并记日志。
+    /// 按当前配置（重新）连接每个账号的站点与其下设下载器。失败的实例跳过并记日志。
     pub async fn rebuild_clients(&self) -> anyhow::Result<()> {
         let cfg = self.config.read().await.clone();
+        let site_proxy = cfg.global.network.proxy_for("site");
+        let dl_proxy = cfg.global.network.proxy_for("downloader");
 
-        let mut sites: Vec<Arc<dyn SiteAdapter>> = vec![];
-        for s in cfg.sites.iter().filter(|s| s.enabled) {
-            if s.kind == "mteam" {
-                let key = self.crypto.open(&s.api_key_enc).unwrap_or_default();
-                if key.is_empty() {
+        let mut rts: Vec<AccountRuntime> = vec![];
+        for acct in cfg.accounts.iter().filter(|a| a.enabled) {
+            // 站点适配器
+            let site: Arc<dyn SiteAdapter> = match acct.kind.as_str() {
+                "mteam" => {
+                    let key = self.crypto.open(&acct.api_key_enc).unwrap_or_default();
+                    if key.is_empty() {
+                        self.log("warn", format!("账号 {} 无 API Key，跳过", acct.id));
+                        continue;
+                    }
+                    let base = cfg
+                        .site_type(&acct.kind)
+                        .and_then(|s| s.api_base.clone())
+                        .unwrap_or_else(|| "https://api.m-team.cc".into());
+                    match MTeamAdapter::with_base(&key, &base, site_proxy) {
+                        Ok(a) => Arc::new(a),
+                        Err(e) => {
+                            self.log("warn", format!("账号 {} 站点初始化失败: {e}", acct.id));
+                            continue;
+                        }
+                    }
+                }
+                other => {
+                    self.log("warn", format!("未知站点类型: {other}"));
                     continue;
                 }
-                let base = s.base.as_deref().unwrap_or("https://api.m-team.cc");
-                let built = MTeamAdapter::with_base(&key, base, cfg.network.proxy_for("site"));
-                match built {
-                    Ok(a) => sites.push(Arc::new(a)),
-                    Err(e) => self.log("warn", format!("站点 {} 初始化失败: {e}", s.id)),
-                }
-            }
-        }
-        *self.sites.write().await = sites;
+            };
 
-        let mut dls: Vec<Arc<dyn Downloader>> = vec![];
-        for d in cfg.downloaders.iter().filter(|d| d.enabled) {
-            let pass = self.crypto.open(&d.password_enc).unwrap_or_default();
-            match d.kind.as_str() {
-                "qbittorrent" => {
-                    let proxy = cfg.network.proxy_for("downloader");
-                    match QbitClient::connect(&d.name, &d.url, &d.username, &pass, proxy).await {
-                        Ok(c) => {
-                            self.log("info", format!("已连接 qBittorrent: {}", d.name));
-                            dls.push(Arc::new(c));
+            // 下设下载器
+            let mut dls: Vec<DlRuntime> = vec![];
+            for d in acct.downloaders.iter().filter(|d| d.enabled) {
+                let pass = self.crypto.open(&d.password_enc).unwrap_or_default();
+                let name = format!("{}/{}", acct.id, d.id);
+                let client: Option<Arc<dyn Downloader>> = match d.kind.as_str() {
+                    "qbittorrent" => {
+                        match QbitClient::connect(&name, &d.url, &d.username, &pass, dl_proxy).await {
+                            Ok(c) => Some(Arc::new(c)),
+                            Err(e) => {
+                                self.log("error", format!("连接 {name} 失败: {e}"));
+                                None
+                            }
                         }
-                        Err(e) => self.log("error", format!("连接 {} 失败: {e}", d.name)),
                     }
-                }
-                "transmission" => {
-                    let user = if d.username.is_empty() {
+                    "transmission" => {
+                        let user = (!d.username.is_empty()).then_some(d.username.as_str());
+                        match TransmissionClient::connect(&name, &d.url, user, Some(&pass), dl_proxy)
+                            .await
+                        {
+                            Ok(c) => Some(Arc::new(c)),
+                            Err(e) => {
+                                self.log("error", format!("连接 {name} 失败: {e}"));
+                                None
+                            }
+                        }
+                    }
+                    other => {
+                        self.log("warn", format!("未知下载器类型: {other}"));
                         None
-                    } else {
-                        Some(d.username.as_str())
-                    };
-                    let proxy = cfg.network.proxy_for("downloader");
-                    match TransmissionClient::connect(&d.name, &d.url, user, Some(&pass), proxy).await
-                    {
-                        Ok(c) => dls.push(Arc::new(c)),
-                        Err(e) => self.log("error", format!("连接 {} 失败: {e}", d.name)),
                     }
+                };
+                if let Some(client) = client {
+                    dls.push(DlRuntime {
+                        id: d.id.clone(),
+                        client,
+                    });
                 }
-                other => self.log("warn", format!("未知下载器类型: {other}")),
             }
+
+            rts.push(AccountRuntime {
+                id: acct.id.clone(),
+                kind: acct.kind.clone(),
+                site,
+                downloaders: dls,
+            });
         }
-        *self.downloaders.write().await = dls;
+        let n_acct = rts.len();
+        let n_dl: usize = rts.iter().map(|a| a.downloaders.len()).sum();
+        *self.accounts.write().await = rts;
+        self.log("info", format!("已连接 {n_acct} 个账号 / {n_dl} 个下载器"));
         Ok(())
     }
 

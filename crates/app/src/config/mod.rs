@@ -1,4 +1,5 @@
-//! 配置模型与持久化（spec §2.1：仅配置 + 加密凭据落盘，无运行态台账）。
+//! 配置模型与持久化（v2 以账号为核心，spec 2026-06-27）。
+//! 仅持久化配置 + 加密凭据 + 可选审计；无运行态台账。
 
 pub mod crypto;
 
@@ -11,35 +12,219 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use std::str::FromStr;
 
-/// 站点配置。`api_key_enc` 为密文（hex）。
+// ===================== 顶层 =====================
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SiteConfig {
-    pub id: String,
-    pub kind: String, // "mteam"
+pub struct Config {
     #[serde(default)]
-    pub api_key_enc: String,
+    pub global: GlobalConfig,
+    #[serde(default = "default_site_types")]
+    pub site_types: Vec<SiteTypeConfig>,
     #[serde(default)]
-    pub base: Option<String>,
-    #[serde(default = "yes")]
-    pub enabled: bool,
+    pub accounts: Vec<AccountConfig>,
 }
 
-/// 下载器配置。`password_enc` 为密文（hex）。
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            global: GlobalConfig::default(),
+            site_types: default_site_types(),
+            accounts: vec![],
+        }
+    }
+}
+
+impl Config {
+    /// 取某站点类型的配置。
+    pub fn site_type(&self, kind: &str) -> Option<&SiteTypeConfig> {
+        self.site_types.iter().find(|s| s.kind == kind)
+    }
+    pub fn account(&self, id: &str) -> Option<&AccountConfig> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+}
+
+// ===================== 全局 =====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobalConfig {
+    #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default)]
+    pub notifications: NotificationConfig,
+    #[serde(default)]
+    pub tunnel: TunnelConfig,
+}
+
+/// cf 隧道：配了命名隧道用命名的，否则回退 trycloudflare（spec §9）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TunnelConfig {
+    /// 命名隧道 token（加密）；空=用 trycloudflare 临时隧道。
+    #[serde(default)]
+    pub named_token_enc: String,
+    /// 命名隧道对外域名（如 autopt.example.com）。
+    #[serde(default)]
+    pub named_hostname: String,
+}
+
+impl TunnelConfig {
+    #[allow(dead_code)]
+    pub fn has_named(&self) -> bool {
+        !self.named_token_enc.is_empty() && !self.named_hostname.is_empty()
+    }
+}
+
+// ===================== 站点类型（全局） =====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteTypeConfig {
+    pub kind: String, // "mteam"
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default = "default_scan_cron")]
+    pub scan_cron: String,
+    #[serde(default = "default_reclaim_cron")]
+    pub reclaim_cron: String,
+    #[serde(default = "default_monitor_cron")]
+    pub monitor_cron: String,
+    /// 该类站点 HnR 默认（账号可覆盖）。
+    #[serde(default = "default_min_seed")]
+    pub hnr_min_seed_secs: i64,
+    #[serde(default)]
+    pub hnr_target_ratio: f64,
+    /// 该类站点是否默认走代理（与全局代理范围 site 取或）。
+    #[serde(default)]
+    pub use_proxy: bool,
+}
+
+fn default_site_types() -> Vec<SiteTypeConfig> {
+    vec![SiteTypeConfig {
+        kind: "mteam".into(),
+        api_base: None,
+        scan_cron: default_scan_cron(),
+        reclaim_cron: default_reclaim_cron(),
+        monitor_cron: default_monitor_cron(),
+        hnr_min_seed_secs: default_min_seed(),
+        hnr_target_ratio: 0.0,
+        use_proxy: false,
+    }]
+}
+
+// ===================== 账号（核心单元） =====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountConfig {
+    pub id: String,
+    pub kind: String, // 站点类型
+    #[serde(default)]
+    pub api_key_enc: String,
+    /// cron 覆盖（None=继承站点类型默认）。
+    #[serde(default)]
+    pub scan_cron: Option<String>,
+    #[serde(default)]
+    pub reclaim_cron: Option<String>,
+    #[serde(default)]
+    pub monitor_cron: Option<String>,
+    #[serde(default)]
+    pub admission_rules: RuleSet,
+    #[serde(default)]
+    pub retention_rules: RuleSet,
+    /// HnR 覆盖（None=继承站点类型默认）。
+    #[serde(default)]
+    pub min_seed_secs: Option<i64>,
+    #[serde(default)]
+    pub target_ratio: Option<f64>,
+    #[serde(default)]
+    pub allow_break_hnr: bool,
+    #[serde(default)]
+    pub objective: Objective,
+    #[serde(default)]
+    pub eviction: EvictionGranularity,
+    #[serde(default)]
+    pub reclaim_timing: ReclaimTiming,
+    #[serde(default)]
+    pub weights_override: Option<ScoringWeights>,
+    #[serde(default = "default_max_add")]
+    pub max_add_per_cycle: u32,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// 下设的若干下载器（嵌套，1:1 归属本账号）。
+    #[serde(default)]
+    pub downloaders: Vec<DownloaderConfig>,
+}
+
+impl AccountConfig {
+    pub fn weights(&self) -> ScoringWeights {
+        self.weights_override.unwrap_or_else(|| self.objective.weights())
+    }
+    /// 解析有效 cron（账号覆盖优先，否则站点类型默认）。
+    pub fn scan_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
+        self.scan_cron.as_deref().unwrap_or(&st.scan_cron)
+    }
+    pub fn reclaim_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
+        self.reclaim_cron.as_deref().unwrap_or(&st.reclaim_cron)
+    }
+    #[allow(dead_code)]
+    pub fn monitor_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
+        self.monitor_cron.as_deref().unwrap_or(&st.monitor_cron)
+    }
+    pub fn min_seed_secs(&self, st: &SiteTypeConfig) -> i64 {
+        self.min_seed_secs.unwrap_or(st.hnr_min_seed_secs)
+    }
+    pub fn target_ratio(&self, st: &SiteTypeConfig) -> f64 {
+        self.target_ratio.unwrap_or(st.hnr_target_ratio)
+    }
+    pub fn downloader(&self, id: &str) -> Option<&DownloaderConfig> {
+        self.downloaders.iter().find(|d| d.id == id)
+    }
+    /// 本账号专属标签。
+    pub fn tag(&self) -> String {
+        format!("autopt:acct:{}", self.id)
+    }
+}
+
+// ===================== 下载器（账号下设） =====================
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloaderConfig {
     pub id: String,
-    pub kind: String, // "qbittorrent" | "transmission"
-    pub name: String,
+    pub kind: String, // qbittorrent | transmission
     pub url: String,
     #[serde(default)]
     pub username: String,
     #[serde(default)]
     pub password_enc: String,
+    /// 此下载器容量上限（字节）；None=不限。
+    #[serde(default)]
+    pub capacity_cap: Option<u64>,
+    #[serde(default)]
+    pub save_path: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub management_scope: ManagementScope,
+    /// 账号内多下载器加权分配的目标填充率。
+    #[serde(default = "default_weight")]
+    pub weight: f64,
+    #[serde(default = "default_reserve")]
+    pub reserve_bytes: u64,
+    #[serde(default)]
+    pub buffer_bytes: u64,
+    #[serde(default = "yes")]
+    pub auto_download: bool,
+    #[serde(default)]
+    pub reclaim_mode: ReclaimMode,
+    #[serde(default = "yes")]
+    pub paused_on_add: bool,
+    /// 首次自动接管：新下载器若无任何 autopt 标签则整体纳管。
+    #[serde(default)]
+    pub adopt_existing_on_first_attach: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
 
-/// 回收时机（spec §19.1）。
+// ===================== 枚举 =====================
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReclaimTiming {
@@ -49,7 +234,6 @@ pub enum ReclaimTiming {
     ReplaceOnBetter,
 }
 
-/// 回收模式：本会话强制 dry-run（spec 安全约束）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReclaimMode {
@@ -58,121 +242,16 @@ pub enum ReclaimMode {
     Live,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Prefs {
-    #[serde(default)]
-    pub objective: Objective,
-    /// 权重覆盖；None 用 objective 默认。
-    #[serde(default)]
-    pub weights_override: Option<ScoringWeights>,
-    #[serde(default)]
-    pub eviction: EvictionGranularity,
-    #[serde(default)]
-    pub reclaim_timing: ReclaimTiming,
-    #[serde(default)]
-    pub reclaim_mode: ReclaimMode,
-    #[serde(default)]
-    pub management_scope: ManagementScope,
-    /// 首次自动接管：新下载器若无任何 autopt 标签则整体纳管（默认关）。
-    #[serde(default)]
-    pub adopt_existing_on_first_attach: bool,
-    #[serde(default = "default_reserve")]
-    pub reserve_bytes: u64,
-    /// eager_buffer 模式下额外保留的空闲。
-    #[serde(default)]
-    pub buffer_bytes: u64,
-    /// autopt 可用空间上限（如 1TB）。
-    #[serde(default)]
-    pub capacity_cap: Option<u64>,
-    #[serde(default = "default_min_seed")]
-    pub min_seed_secs: i64,
-    #[serde(default)]
-    pub target_ratio: f64,
-    #[serde(default)]
-    pub allow_break_hnr: bool,
-    #[serde(default)]
-    pub save_path: Option<String>,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default = "yes")]
-    pub paused_on_add: bool,
-    /// 是否自动加种。autopt 的核心功能，**默认开启**；关闭则只在日志/通知列出候选、不实际加种。
-    #[serde(default = "yes")]
-    pub auto_download: bool,
-    /// 每轮最多加种数。
-    #[serde(default = "default_max_add")]
-    pub max_add_per_cycle: u32,
-    #[serde(default = "default_scan_interval")]
-    pub scan_interval_secs: u64,
-    #[serde(default = "default_monitor_interval")]
-    pub monitor_interval_secs: u64,
-    #[serde(default = "default_reclaim_interval")]
-    pub reclaim_interval_secs: u64,
-}
+// ===================== 网络/代理 =====================
 
-impl Default for Prefs {
-    fn default() -> Self {
-        Prefs {
-            objective: Objective::default(),
-            weights_override: None,
-            eviction: EvictionGranularity::default(),
-            reclaim_timing: ReclaimTiming::default(),
-            reclaim_mode: ReclaimMode::default(),
-            management_scope: ManagementScope::default(),
-            adopt_existing_on_first_attach: false,
-            reserve_bytes: default_reserve(),
-            buffer_bytes: 0,
-            capacity_cap: None,
-            min_seed_secs: default_min_seed(),
-            target_ratio: 0.0,
-            allow_break_hnr: false,
-            save_path: None,
-            category: None,
-            paused_on_add: true,
-            auto_download: true,
-            max_add_per_cycle: default_max_add(),
-            scan_interval_secs: default_scan_interval(),
-            monitor_interval_secs: default_monitor_interval(),
-            reclaim_interval_secs: default_reclaim_interval(),
-        }
-    }
-}
-
-impl Prefs {
-    pub fn weights(&self) -> ScoringWeights {
-        self.weights_override.unwrap_or_else(|| self.objective.weights())
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Config {
-    #[serde(default)]
-    pub sites: Vec<SiteConfig>,
-    #[serde(default)]
-    pub downloaders: Vec<DownloaderConfig>,
-    #[serde(default)]
-    pub admission_rules: RuleSet,
-    #[serde(default)]
-    pub retention_rules: RuleSet,
-    #[serde(default)]
-    pub prefs: Prefs,
-    #[serde(default)]
-    pub notifications: NotificationConfig,
-    #[serde(default)]
-    pub network: NetworkConfig,
-}
-
-/// 网络/代理配置：用户可选哪些请求走代理（spec §23）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NetworkConfig {
-    /// 代理地址，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`。
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub scopes: ProxyScopes,
 }
 
-/// 代理生效范围（默认全关）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyScopes {
     #[serde(default)]
@@ -187,13 +266,11 @@ pub struct ProxyScopes {
     pub bark: bool,
     #[serde(default)]
     pub ntfy: bool,
-    /// 注：SMTP 经代理当前不生效（lettre 限制）。
     #[serde(default)]
     pub smtp: bool,
 }
 
 impl NetworkConfig {
-    /// 若该范围启用且配置了代理，返回代理地址。
     pub fn proxy_for(&self, scope: &str) -> Option<&str> {
         let url = self.proxy_url.as_deref().filter(|s| !s.is_empty())?;
         let on = match scope {
@@ -206,22 +283,18 @@ impl NetworkConfig {
             "smtp" => self.scopes.smtp,
             _ => false,
         };
-        if on {
-            Some(url)
-        } else {
-            None
-        }
+        on.then_some(url)
     }
 }
 
-/// 通知配置（spec §22）。各渠道的 secret 字段以 `*_enc` 加密存储。
+// ===================== 通知 =====================
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationConfig {
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
     pub channels: Vec<ChannelConfig>,
-    /// 每事件类型(kind id)的路由/模板设置；缺省用默认（启用、全渠道）。
     #[serde(default)]
     pub events: std::collections::BTreeMap<String, autopt_notify::RoutingSetting>,
     #[serde(default = "default_summary_interval")]
@@ -239,22 +312,16 @@ impl Default for NotificationConfig {
     }
 }
 
-/// 一个通知渠道。`settings` 为该渠道类型的参数（secret 字段以 `*_enc` 存）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelConfig {
     pub id: String,
-    pub kind: String, // telegram | webhook | bark | ntfy | smtp
+    pub kind: String,
     #[serde(default = "yes")]
     pub enabled: bool,
     #[serde(default)]
     pub settings: serde_json::Value,
 }
 
-fn default_summary_interval() -> u64 {
-    21_600 // 6h
-}
-
-/// 各渠道类型的明文 secret 字段名（PUT 时加密为 `<name>_enc`）。
 pub fn secret_fields(kind: &str) -> &'static [&'static str] {
     match kind {
         "telegram" => &["token"],
@@ -264,8 +331,13 @@ pub fn secret_fields(kind: &str) -> &'static [&'static str] {
     }
 }
 
+// ===================== 默认值 =====================
+
 fn yes() -> bool {
     true
+}
+fn default_weight() -> f64 {
+    1.0
 }
 fn default_reserve() -> u64 {
     10 * 1_073_741_824
@@ -273,20 +345,24 @@ fn default_reserve() -> u64 {
 fn default_min_seed() -> i64 {
     3 * 86_400
 }
-fn default_scan_interval() -> u64 {
-    900
-}
-fn default_monitor_interval() -> u64 {
-    60
-}
-fn default_reclaim_interval() -> u64 {
-    300
-}
 fn default_max_add() -> u32 {
     5
 }
+fn default_summary_interval() -> u64 {
+    21_600
+}
+fn default_scan_cron() -> String {
+    "0 */15 * * * *".into() // 每 15 分钟
+}
+fn default_reclaim_cron() -> String {
+    "0 */5 * * * *".into() // 每 5 分钟
+}
+fn default_monitor_cron() -> String {
+    "0 * * * * *".into() // 每分钟
+}
 
-/// 审计事件（可选历史，spec §14）。
+// ===================== 审计 + 存储 =====================
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub ts: i64,
@@ -294,7 +370,6 @@ pub struct AuditEvent {
     pub detail: String,
 }
 
-/// 配置存储：SQLite。仅存配置 + 加密凭据 + 可选审计日志。
 #[derive(Clone)]
 pub struct ConfigStore {
     pool: SqlitePool,
@@ -368,43 +443,160 @@ impl ConfigStore {
     }
 }
 
+// ===================== 校验（安全引擎，spec §6） =====================
+
+/// 同站(同 SiteType)多个账号的下载器若指向相同 host，疑似同 IP 多账号——返回告警列表。
+pub fn same_ip_warnings(cfg: &Config) -> Vec<String> {
+    use std::collections::HashMap;
+    // (kind, host) -> [account_id]
+    let mut map: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for acct in &cfg.accounts {
+        for d in &acct.downloaders {
+            if let Some(host) = host_of(&d.url) {
+                map.entry((acct.kind.clone(), host))
+                    .or_default()
+                    .push(acct.id.clone());
+            }
+        }
+    }
+    let mut warns = vec![];
+    for ((kind, host), accts) in map {
+        let mut uniq: Vec<String> = accts;
+        uniq.sort();
+        uniq.dedup();
+        if uniq.len() > 1 {
+            warns.push(format!(
+                "⚠ 同站点({kind})的多个账号 [{}] 的下载器指向相同主机 {host}，疑似同一 IP 多账号——封号高危！",
+                uniq.join(", ")
+            ));
+        }
+    }
+    warns
+}
+
+fn host_of(url: &str) -> Option<String> {
+    let s = url.split("://").nth(1).unwrap_or(url);
+    let host = s.split('/').next()?.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_lowercase())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn store_roundtrip_and_audit() {
+    async fn store_roundtrip() {
         let store = ConfigStore::open("sqlite::memory:").await.unwrap();
-        // 空库返回默认
         let c = store.load().await.unwrap();
-        assert!(c.sites.is_empty());
-        // 保存后能读回
+        assert!(c.accounts.is_empty());
+        assert!(c.site_type("mteam").is_some());
+
         let mut cfg = Config::default();
-        cfg.sites.push(SiteConfig {
-            id: "mteam".into(),
+        cfg.accounts.push(AccountConfig {
+            id: "a1".into(),
             kind: "mteam".into(),
             api_key_enc: "deadbeef".into(),
-            base: None,
+            scan_cron: None,
+            reclaim_cron: None,
+            monitor_cron: None,
+            admission_rules: RuleSet::default(),
+            retention_rules: RuleSet::default(),
+            min_seed_secs: None,
+            target_ratio: None,
+            allow_break_hnr: false,
+            objective: Objective::default(),
+            eviction: EvictionGranularity::default(),
+            reclaim_timing: ReclaimTiming::default(),
+            weights_override: None,
+            max_add_per_cycle: 5,
             enabled: true,
+            downloaders: vec![],
         });
-        cfg.prefs.capacity_cap = Some(1_099_511_627_776);
         store.save(&cfg).await.unwrap();
         let back = store.load().await.unwrap();
-        assert_eq!(back.sites.len(), 1);
-        assert_eq!(back.prefs.capacity_cap, Some(1_099_511_627_776));
-        // 审计
-        store.append_audit(123, "add", "x").await.unwrap();
-        let log = store.recent_audit(10).await.unwrap();
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].kind, "add");
+        assert_eq!(back.accounts.len(), 1);
+        assert_eq!(back.accounts[0].tag(), "autopt:acct:a1");
     }
 
     #[test]
-    fn prefs_defaults_safe() {
-        let p = Prefs::default();
-        assert_eq!(p.reclaim_mode, ReclaimMode::DryRun);
-        assert_eq!(p.reclaim_timing, ReclaimTiming::OnPressure);
-        assert!(!p.adopt_existing_on_first_attach);
-        assert_eq!(p.management_scope, ManagementScope::ByTag);
+    fn cron_inheritance() {
+        let st = &default_site_types()[0];
+        let acct = AccountConfig {
+            id: "a".into(),
+            kind: "mteam".into(),
+            api_key_enc: String::new(),
+            scan_cron: Some("0 0 * * * *".into()),
+            reclaim_cron: None,
+            monitor_cron: None,
+            admission_rules: RuleSet::default(),
+            retention_rules: RuleSet::default(),
+            min_seed_secs: None,
+            target_ratio: None,
+            allow_break_hnr: false,
+            objective: Objective::default(),
+            eviction: EvictionGranularity::default(),
+            reclaim_timing: ReclaimTiming::default(),
+            weights_override: None,
+            max_add_per_cycle: 5,
+            enabled: true,
+            downloaders: vec![],
+        };
+        assert_eq!(acct.scan_cron(st), "0 0 * * * *"); // 覆盖
+        assert_eq!(acct.reclaim_cron(st), st.reclaim_cron); // 继承
+    }
+
+    #[test]
+    fn same_ip_detection() {
+        let mut cfg = Config::default();
+        let mk = |id: &str, url: &str| AccountConfig {
+            id: id.into(),
+            kind: "mteam".into(),
+            api_key_enc: String::new(),
+            scan_cron: None,
+            reclaim_cron: None,
+            monitor_cron: None,
+            admission_rules: RuleSet::default(),
+            retention_rules: RuleSet::default(),
+            min_seed_secs: None,
+            target_ratio: None,
+            allow_break_hnr: false,
+            objective: Objective::default(),
+            eviction: EvictionGranularity::default(),
+            reclaim_timing: ReclaimTiming::default(),
+            weights_override: None,
+            max_add_per_cycle: 5,
+            enabled: true,
+            downloaders: vec![DownloaderConfig {
+                id: "d".into(),
+                kind: "qbittorrent".into(),
+                url: url.into(),
+                username: String::new(),
+                password_enc: String::new(),
+                capacity_cap: None,
+                save_path: None,
+                category: None,
+                management_scope: ManagementScope::default(),
+                weight: 1.0,
+                reserve_bytes: 0,
+                buffer_bytes: 0,
+                auto_download: true,
+                reclaim_mode: ReclaimMode::DryRun,
+                paused_on_add: true,
+                adopt_existing_on_first_attach: false,
+                enabled: true,
+            }],
+        };
+        // 两个 mteam 账号指向同一 host -> 告警
+        cfg.accounts.push(mk("a1", "https://box.example.com:8080/"));
+        cfg.accounts.push(mk("a2", "https://box.example.com:9090/"));
+        let w = same_ip_warnings(&cfg);
+        assert_eq!(w.len(), 1, "{w:?}");
+        // 不同 host -> 无告警
+        cfg.accounts[1].downloaders[0].url = "https://other.example.com/".into();
+        assert!(same_ip_warnings(&cfg).is_empty());
     }
 }

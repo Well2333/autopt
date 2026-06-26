@@ -1,6 +1,7 @@
 //! autopt 应用入口：装配配置/状态/编排/HTTP，并提供 WebUI 静态资源。
 
 mod config;
+mod cronutil;
 mod embed;
 mod events;
 mod http;
@@ -14,7 +15,7 @@ mod util;
 use std::sync::Arc;
 
 use config::crypto::Crypto;
-use config::{Config, ConfigStore, DownloaderConfig, ReclaimMode, SiteConfig};
+use config::{AccountConfig, Config, ConfigStore, DownloaderConfig, ReclaimMode};
 use orchestrator::Orchestrator;
 use state::AppState;
 use tower_http::cors::CorsLayer;
@@ -71,55 +72,71 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 首次运行时，从环境变量播种配置（便于联调；凭据立即加密落库，不写明文）。
+/// 联调便利：若无账号且 env 提供凭据，播种「1 账号 + 1 下载器」（v2 结构）。
+/// 旧版 v1 配置会因结构不兼容被忽略为空——即「不迁移、重头配」。
 async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
     let mut cfg: Config = st.config.read().await.clone();
-    let mut changed = false;
+    if !cfg.accounts.is_empty() {
+        return Ok(());
+    }
+    let (Ok(key), Ok(url), Ok(user), Ok(pass)) = (
+        std::env::var("MTEAM_API_KEY"),
+        std::env::var("QBIT_URL"),
+        std::env::var("QBIT_USER"),
+        std::env::var("QBIT_PASS"),
+    ) else {
+        return Ok(());
+    };
+    if key.trim().is_empty() {
+        return Ok(());
+    }
+    let cap = std::env::var("AUTOPT_CAP_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(ONE_TIB);
 
-    if cfg.sites.is_empty() {
-        if let Ok(key) = std::env::var("MTEAM_API_KEY") {
-            if !key.trim().is_empty() {
-                cfg.sites.push(SiteConfig {
-                    id: "mteam".into(),
-                    kind: "mteam".into(),
-                    api_key_enc: st.crypto.seal(key.trim())?,
-                    base: None,
-                    enabled: true,
-                });
-                changed = true;
-            }
-        }
-    }
-    if cfg.downloaders.is_empty() {
-        if let (Ok(url), Ok(user), Ok(pass)) = (
-            std::env::var("QBIT_URL"),
-            std::env::var("QBIT_USER"),
-            std::env::var("QBIT_PASS"),
-        ) {
-            cfg.downloaders.push(DownloaderConfig {
-                id: "qbit".into(),
-                kind: "qbittorrent".into(),
-                name: "qbit".into(),
-                url,
-                username: user,
-                password_enc: st.crypto.seal(&pass)?,
-                enabled: true,
-            });
-            changed = true;
-        }
-    }
-    if changed {
-        cfg.prefs.capacity_cap = Some(
-            std::env::var("AUTOPT_CAP_BYTES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(ONE_TIB),
-        );
-        cfg.prefs.adopt_existing_on_first_attach = true; // 测试实例：接管全部现有种子
-        cfg.prefs.reclaim_mode = ReclaimMode::DryRun; // 安全：本会话只算不删
-        *st.config.write().await = cfg;
-        st.save_config().await?;
-        st.log("info", "已从环境变量播种初始配置");
-    }
+    let mut acct = AccountConfig {
+        id: "mteam".into(),
+        kind: "mteam".into(),
+        api_key_enc: st.crypto.seal(key.trim())?,
+        scan_cron: None,
+        reclaim_cron: None,
+        monitor_cron: None,
+        admission_rules: Default::default(),
+        retention_rules: Default::default(),
+        min_seed_secs: None,
+        target_ratio: None,
+        allow_break_hnr: false,
+        objective: Default::default(),
+        eviction: Default::default(),
+        reclaim_timing: Default::default(),
+        weights_override: None,
+        max_add_per_cycle: 5,
+        enabled: true,
+        downloaders: vec![],
+    };
+    acct.downloaders.push(DownloaderConfig {
+        id: "qbit".into(),
+        kind: "qbittorrent".into(),
+        url,
+        username: user,
+        password_enc: st.crypto.seal(&pass)?,
+        capacity_cap: Some(cap),
+        save_path: None,
+        category: None,
+        management_scope: Default::default(),
+        weight: 1.0,
+        reserve_bytes: 10 * 1_073_741_824,
+        buffer_bytes: 0,
+        auto_download: true,
+        reclaim_mode: ReclaimMode::DryRun, // 安全：联调只算不删
+        paused_on_add: true,
+        adopt_existing_on_first_attach: true,
+        enabled: true,
+    });
+    cfg.accounts.push(acct);
+    *st.config.write().await = cfg;
+    st.save_config().await?;
+    st.log("info", "已从环境变量播种 v2 初始配置（1 账号 + 1 下载器）");
     Ok(())
 }

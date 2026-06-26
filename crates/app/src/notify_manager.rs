@@ -5,7 +5,6 @@ use std::time::Duration;
 use autopt_notify::{decide, Notification, NotifKind};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::orchestrator::Orchestrator;
 use crate::state::AppState;
 
 /// 订阅通知总线并按配置分发到各渠道。
@@ -24,10 +23,11 @@ pub fn spawn(state: AppState) {
 
 async fn dispatch(state: &AppState, n: &Notification) {
     let cfg = state.config.read().await.clone();
-    if !cfg.notifications.enabled {
+    if !cfg.global.notifications.enabled {
         return;
     }
     let setting = cfg
+        .global
         .notifications
         .events
         .get(n.kind.id())
@@ -53,46 +53,57 @@ fn gib(b: u64) -> String {
     format!("{:.2} GiB", b as f64 / 1_073_741_824.0)
 }
 
-/// 定期摘要循环。
+/// 定期摘要循环（跨全部账号汇总）。
 pub fn spawn_summary(state: AppState) {
+    use autopt_core::model::tags;
     tokio::spawn(async move {
         loop {
             let secs = state
                 .config
                 .read()
                 .await
+                .global
                 .notifications
                 .summary_interval_secs
                 .max(300);
             tokio::time::sleep(Duration::from_secs(secs)).await;
 
-            let orch = Orchestrator::new(state.clone());
-            let managed = orch.assemble_all().await;
-            let uploaded: u64 = managed.iter().map(|m| m.uploaded_bytes).sum();
-
-            let sites = state.sites.read().await.clone();
-            let (ratio, bonus) = if let Some(s) = sites.first() {
-                match s.profile().await {
-                    Ok(Some(p)) => (format!("{:.3}", p.ratio), format!("{:.0}", p.bonus)),
-                    _ => ("-".into(), "-".into()),
+            let accounts = state.accounts.read().await;
+            let mut uploaded = 0u64;
+            let mut managed = 0usize;
+            let mut free = String::from("-");
+            let mut ratio = String::from("-");
+            let mut bonus = String::from("-");
+            for (ai, rt) in accounts.iter().enumerate() {
+                if ai == 0 {
+                    if let Ok(Some(p)) = rt.site.profile().await {
+                        ratio = format!("{:.3}", p.ratio);
+                        bonus = format!("{:.0}", p.bonus);
+                    }
                 }
-            } else {
-                ("-".into(), "-".into())
-            };
-            let free = {
-                let dls = state.downloaders.read().await.clone();
-                if let Some(d) = dls.first() {
-                    d.free_space(None).await.ok().flatten().map(gib).unwrap_or_else(|| "-".into())
-                } else {
-                    "-".into()
+                for d in &rt.downloaders {
+                    if let Ok(list) = d.client.list().await {
+                        for t in &list {
+                            if t.tags.iter().any(|x| x == tags::ROOT) {
+                                managed += 1;
+                                uploaded += t.uploaded;
+                            }
+                        }
+                    }
+                    if free == "-" {
+                        if let Ok(Some(b)) = d.client.free_space(None).await {
+                            free = gib(b);
+                        }
+                    }
                 }
-            };
+            }
+            drop(accounts);
 
             let n = Notification::new(NotifKind::Summary, crate::util::now_secs())
                 .var("uploaded", gib(uploaded))
                 .var("ratio", ratio)
                 .var("bonus", bonus)
-                .var("managed", managed.len().to_string())
+                .var("managed", managed.to_string())
                 .var("free", free);
             state.notify(n);
         }
