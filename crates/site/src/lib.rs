@@ -29,4 +29,8 @@ pub trait SiteAdapter: Send + Sync {
     fn detail_url(&self, _torrent_id: &str) -> Option<String> {
         None
     }
+    /// 该站点的 tracker 主机名（用于识别下载器里「同站但非 autopt 托管」的种子）。
+    fn tracker_hosts(&self) -> &'static [&'static str] {
+        &[]
+    }
 }

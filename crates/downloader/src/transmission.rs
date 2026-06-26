@@ -118,6 +118,15 @@ pub fn map_torrent(t: &Value) -> DlTorrent {
         tags: labels,
         category: String::new(),
         progress: t.get("percentDone").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        // trackers: [{announce, ...}]；取首个 announce 作为主 tracker。
+        tracker: t
+            .get("trackers")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|tr| tr.get("announce"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
     }
 }
 
@@ -130,7 +139,7 @@ impl Downloader for TransmissionClient {
     async fn list(&self) -> anyhow::Result<Vec<DlTorrent>> {
         let fields = json!({
             "fields": ["hashString","name","totalSize","downloadDir","status",
-                "uploadedEver","uploadRatio","rateUpload","secondsSeeding","labels","percentDone"]
+                "uploadedEver","uploadRatio","rateUpload","secondsSeeding","labels","percentDone","trackers"]
         });
         let args = self.rpc("torrent-get", fields).await?;
         let list = args.get("torrents").and_then(|v| v.as_array()).cloned().unwrap_or_default();

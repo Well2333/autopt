@@ -118,6 +118,7 @@ pub fn map_torrent(t: &Value) -> DlTorrent {
         tags,
         category: t.get("category").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
         progress: t.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        tracker: t.get("tracker").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
     }
 }
 

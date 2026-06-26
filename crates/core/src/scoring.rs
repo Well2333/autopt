@@ -88,18 +88,24 @@ fn rarity(seeders: u64) -> f64 {
     1.0 + SQRT2 * 10f64.powf(-((seeders as f64) - 1.0) / 6.0)
 }
 
-/// 单个种子的「魔力贡献」近似（m-team 官方公式）。越大越值得保留 / 下载。
-///
-/// 基础做种值 A 的单项 ∝ 体积 S × 稀缺(N)（**线性于体积**）；官方种子另有独立加成
-/// `P` 项 ∝ S^1.5 × 稀缺（**体积超线性、无 50 做种上限**），故官方大种价值显著更高。
+/// 单个种子魔力贡献的两部分：(基础做种值 A 的单项, 官方加成 P 的单项)。
+/// 基础项 ∝ S × 稀缺（线性、受 50 做种上限约束）；官方项 ∝ S^1.5 × 稀缺（超线性、无上限）。
 /// 时间因子（随存活时间趋于 1）在长期做种下视为饱和，略去。
-pub fn estimate_bonus_rate(mv: &ManagedView) -> f64 {
-    let base = mv.size_gb * rarity(mv.seeders);
-    if mv.official {
-        base + OFFICIAL_K * mv.size_gb.powf(1.5) * rarity(mv.seeders)
+fn bonus_parts(mv: &ManagedView) -> (f64, f64) {
+    let r = rarity(mv.seeders);
+    let base = mv.size_gb * r;
+    let official = if mv.official {
+        OFFICIAL_K * mv.size_gb.powf(1.5) * r
     } else {
-        base
-    }
+        0.0
+    };
+    (base, official)
+}
+
+/// 单个种子的「魔力贡献」近似（m-team 官方公式）。越大越值得保留 / 下载。
+pub fn estimate_bonus_rate(mv: &ManagedView) -> f64 {
+    let (base, official) = bonus_parts(mv);
+    base + official
 }
 
 /// 免费分 [0,1]：免费基础分 0.6，free 窗口越长加成越高（有更多时间产生上传）。
@@ -146,18 +152,26 @@ pub fn value_per_gb(mv: &ManagedView, w: &ScoringWeights) -> f64 {
     value(mv, w) / mv.size_gb.max(1e-6)
 }
 
+/// 基础做种值已饱和（账号同站做种数 ≥ 50 上限）时，非官方种子的基础魔力贡献折扣系数。
+/// 此时再加非官方种子几乎不增基础魔力，价值转移到官方加成(无上限)与上传量。
+const SATURATED_BASE_FACTOR: f64 = 0.25;
+
 /// 候选种子的「优秀度」评分（用于扫描时挑选最值得下的种子）。
 ///
-/// 魔力分量直接采用 m-team 官方做种公式的单种贡献（`estimate_bonus_rate`：体积线性、
-/// 官方种子 S^1.5 超线性、稀缺加成），归一后与「上传量预期（leechers·折扣）」「免费加成」
-/// 按账号 `objective` 权重综合。**偏好大体积、冷门、官方的种子（集中优于分散）**。
-/// 越高越值得下载。
-pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights) -> f64 {
+/// 魔力分量采用 m-team 官方做种公式的单种贡献（基础项体积线性、官方项 S^1.5 超线性、
+/// 稀缺加成），归一后与「上传量预期（leechers·折扣）」「免费加成」按账号 `objective`
+/// 权重综合。**偏好大体积、冷门、官方的种子（集中优于分散）**。越高越值得下载。
+///
+/// `base_saturated`：账号同站做种数（含**非托管同站种子**这类「死重」）已达 50 上限时，
+/// 基础做种魔力不再随新增非官方种子增长，故折扣其基础项——此时优先官方/高上传种子。
+pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights, base_saturated: bool) -> f64 {
     let mult = mv.discount.upload_multiplier(); // 2xfree → 上传按 2 倍计入
                                                 // 上传预期 [0,2]：需求(leechers) 经 sat 归一，再乘折扣加成
     let upload_expect = sat(mv.leechers as f64, 8.0) * mult;
-    // 魔力贡献（官方公式，体积越大/越冷门/官方越高），归一到可比尺度
-    let bonus = estimate_bonus_rate(mv) / BONUS_NORM;
+    // 魔力贡献：基础项 + 官方项（官方无 50 上限）。饱和时折扣非官方基础项。
+    let (base, official) = bonus_parts(mv);
+    let base_eff = if base_saturated { base * SATURATED_BASE_FACTOR } else { base };
+    let bonus = (base_eff + official) / BONUS_NORM;
     let free = free_credit(mv);
     // 复用 w_sat 抑制「无人下载」的种子（上传预期为 0 时）
     let sat_pen = if mv.leechers == 0 { sat(mv.seeders as f64, 50.0) } else { 0.0 };
@@ -363,7 +377,7 @@ mod tests {
         let w = Objective::Balanced.weights();
         let big = mv(100.0, 0, 5, 10, true);
         let small = mv(5.0, 0, 5, 10, true);
-        assert!(candidate_score(&big, &w) > candidate_score(&small, &w));
+        assert!(candidate_score(&big, &w, false) > candidate_score(&small, &w, false));
     }
 
     #[test]
@@ -372,7 +386,19 @@ mod tests {
         let mut off = mv(50.0, 0, 5, 10, true);
         off.official = true;
         let plain = mv(50.0, 0, 5, 10, true);
-        assert!(candidate_score(&off, &w) > candidate_score(&plain, &w));
+        assert!(candidate_score(&off, &w, false) > candidate_score(&plain, &w, false));
+    }
+
+    #[test]
+    fn saturation_discounts_plain_not_official() {
+        // 做种已达 50 上限：非官方基础魔力被折扣（分降低）；官方因 P 无上限基本不受影响
+        let w = Objective::Balanced.weights();
+        let plain = mv(80.0, 0, 5, 0, false); // leech0 → 仅靠基础魔力
+        assert!(candidate_score(&plain, &w, true) < candidate_score(&plain, &w, false));
+        // 饱和后，官方种子应明显优于同体积非官方（基础被折扣、官方加成保留）
+        let mut off = mv(80.0, 0, 5, 0, false);
+        off.official = true;
+        assert!(candidate_score(&off, &w, true) > candidate_score(&plain, &w, true));
     }
 
     #[test]
@@ -428,7 +454,7 @@ mod tests {
         let w = Objective::Balanced.weights();
         let hot = mv(5.0, 0, 3, 50, true);
         let cold = mv(5.0, 0, 3, 1, true);
-        assert!(candidate_score(&hot, &w) > candidate_score(&cold, &w));
+        assert!(candidate_score(&hot, &w, false) > candidate_score(&cold, &w, false));
     }
 
     #[test]
@@ -437,7 +463,7 @@ mod tests {
         let mut twox = mv(20.0, 0, 5, 10, true);
         twox.discount = Discount::Free2x;
         let free = mv(20.0, 0, 5, 10, true);
-        assert!(candidate_score(&twox, &w) > candidate_score(&free, &w));
+        assert!(candidate_score(&twox, &w, false) > candidate_score(&free, &w, false));
     }
 
     #[test]
@@ -445,7 +471,7 @@ mod tests {
         let w = Objective::Balanced.weights();
         let free = mv(20.0, 0, 5, 10, true);
         let paid = mv(20.0, 0, 5, 10, false);
-        assert!(candidate_score(&free, &w) > candidate_score(&paid, &w));
+        assert!(candidate_score(&free, &w, false) > candidate_score(&paid, &w, false));
     }
 
     #[test]
@@ -455,7 +481,7 @@ mod tests {
         long.free_remaining_secs = 7 * 86_400;
         let mut short = mv(20.0, 0, 5, 10, true);
         short.free_remaining_secs = 3600;
-        assert!(candidate_score(&long, &w) > candidate_score(&short, &w));
+        assert!(candidate_score(&long, &w, false) > candidate_score(&short, &w, false));
     }
 
     #[test]

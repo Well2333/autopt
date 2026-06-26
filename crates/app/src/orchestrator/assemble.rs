@@ -62,6 +62,19 @@ fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams) -> ManagedV
     }
 }
 
+/// 统计「同站但非 autopt 托管」的种子（死重）：tracker 命中本站、且无 autopt 根标签。
+/// 这些种子**绝不**被 autopt 修改/删除、其体积**不计入** autopt 容量；但它们在站点照常
+/// 做种、计入魔力与 50 做种上限，故选种时需把它们算作已占用的做种额度。
+/// 返回 (数量, 总体积字节)。
+pub fn nonmanaged_same_site(list: &[DlTorrent], tracker_hosts: &[&str]) -> (usize, u64) {
+    list.iter()
+        .filter(|t| !t.tags.iter().any(|x| x == tags::ROOT))
+        .filter(|t| {
+            !t.tracker.is_empty() && tracker_hosts.iter().any(|h| t.tracker.contains(h))
+        })
+        .fold((0usize, 0u64), |(n, sz), t| (n + 1, sz + t.size))
+}
+
 /// 手动一键接管：返回所有「尚无 autopt 标签」的种子 hash。
 pub fn manual_adoption(list: &[DlTorrent]) -> Vec<String> {
     list.iter()
@@ -88,6 +101,7 @@ mod tests {
             tags: tags.iter().map(|s| s.to_string()).collect(),
             category: String::new(),
             progress: 1.0,
+            tracker: "https://tracker.m-team.cc/announce".into(),
         }
     }
 
@@ -135,5 +149,32 @@ mod tests {
             dl("c", &["other"], "/d", 0, 0.0),
         ];
         assert_eq!(manual_adoption(&list), vec!["b".to_string(), "c".to_string()]);
+    }
+
+    #[test]
+    fn nonmanaged_same_site_counts_only_untagged_same_tracker() {
+        let hosts = ["tracker.m-team.cc"];
+        let mut mteam_untagged = dl("a", &[], "/d", 0, 0.0); // 同站、未托管 → 死重
+        mteam_untagged.tracker = "https://tracker.m-team.cc/announce?x".into();
+        let mut mteam_managed = dl("b", &["autopt"], "/d", 0, 0.0); // 同站、已托管 → 不算
+        mteam_managed.tracker = "https://tracker.m-team.cc/announce?y".into();
+        let mut other_site = dl("c", &[], "/d", 0, 0.0); // 他站 → 不算
+        other_site.tracker = "https://tracker.other.org/announce".into();
+        let list = vec![mteam_untagged, mteam_managed, other_site];
+        let (n, sz) = nonmanaged_same_site(&list, &hosts);
+        assert_eq!(n, 1);
+        assert_eq!(sz, 2 * 1_073_741_824);
+    }
+
+    #[test]
+    fn assemble_never_includes_untagged_by_tag_scope() {
+        // 安全护栏：by_tag 范围下，未打 autopt 标签的种子绝不进入在管视图（故不会被删/计空间）
+        let list = vec![
+            dl("managed", &["autopt", "autopt:acct:mteam"], "/d", 0, 1.0),
+            dl("user-own", &[], "/d", 0, 1.0), // 用户自有、未托管
+        ];
+        let mv = assemble(&list, "mteam", &params());
+        assert_eq!(mv.len(), 1);
+        assert_eq!(mv[0].info_hash, "managed");
     }
 }

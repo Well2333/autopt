@@ -73,8 +73,10 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
             _ => Value::Null,
         };
         // downloaders fill
+        let tracker_hosts = rt.site.tracker_hosts();
         let mut dls = vec![];
         let mut managed = 0usize;
+        let mut nonmanaged_same_site = 0usize;
         for d in &rt.downloaders {
             let dcfg = acct_cfg.and_then(|a| a.downloader(&d.id));
             let free = d.client.free_space(None).await.ok().flatten();
@@ -88,6 +90,8 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
                             c += 1;
                         }
                     }
+                    nonmanaged_same_site +=
+                        crate::orchestrator::assemble::nonmanaged_same_site(&list, tracker_hosts).0;
                     (u, c)
                 }
                 Err(_) => (0, 0),
@@ -106,7 +110,10 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
         let reclaim = sched.get(&format!("{}:reclaim", rt.id)).copied().unwrap_or_default();
         out_accounts.push(json!({
             "id": rt.id, "kind": rt.kind, "profile": profile,
-            "managed_count": managed, "downloaders": dls,
+            "managed_count": managed,
+            "nonmanaged_same_site": nonmanaged_same_site,
+            "seed_cap": 50,
+            "downloaders": dls,
             "scan": {"last": scan.last, "next": scan.next},
             "reclaim": {"last": reclaim.last, "next": reclaim.next},
         }));

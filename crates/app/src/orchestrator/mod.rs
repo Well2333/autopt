@@ -151,13 +151,18 @@ impl Orchestrator {
         // 各下载器当前用量（本账号标签内）+ 在管视图（被动回收挑 victim 用）
         let mut dl_used: Vec<u64> = Vec::with_capacity(dl_clients.len());
         let mut dl_views: Vec<Vec<ManagedView>> = Vec::with_capacity(dl_clients.len());
+        // 同站「非托管」做种数（死重）：不计空间、绝不触碰，但计入魔力/50 做种上限。
+        let tracker_hosts = site.tracker_hosts();
+        let mut nonmanaged_seeds = 0usize;
         for (dl_id, client) in &dl_clients {
             let dl_cfg = acct.downloader(dl_id);
+            let list = client.list().await.unwrap_or_default();
             let views = if let Some(dc) = dl_cfg {
-                self.assemble_dl(client.as_ref(), &acct, dc, &st).await
+                assemble::assemble(&list, &acct.kind, &Self::assemble_params(&acct, dc, &st))
             } else {
                 vec![]
             };
+            nonmanaged_seeds += assemble::nonmanaged_same_site(&list, tracker_hosts).0;
             for v in &views {
                 if !v.torrent_id.is_empty() {
                     existing.insert(v.torrent_id.clone());
@@ -165,6 +170,21 @@ impl Orchestrator {
             }
             dl_used.push(views.iter().map(|v| v.size_bytes).sum());
             dl_views.push(views);
+        }
+
+        // 账号同站做种总数（托管 + 非托管死重）；≥50 则基础做种魔力饱和（m-team 50 上限）。
+        let managed_seeds: usize = dl_views.iter().map(|v| v.len()).sum();
+        let total_seeds = managed_seeds + nonmanaged_seeds;
+        let base_saturated = total_seeds >= 50;
+        if nonmanaged_seeds > 0 {
+            self.state.log(
+                "info",
+                format!(
+                    "账号 {} 同站做种 {}（托管 {} + 非托管死重 {}）{}",
+                    acct.id, total_seeds, managed_seeds, nonmanaged_seeds,
+                    if base_saturated { "；已达 50 做种上限，优先官方/高上传种子" } else { "" },
+                ),
+            );
         }
 
         // 搜索候选：多拉一些，规则筛选后按「优秀度」排序，挑最优的至多 N 个尝试下载。
@@ -187,7 +207,7 @@ impl Orchestrator {
             .filter(|c| !existing.contains(&c.torrent_id))
             .filter(|c| acct.admission_rules.evaluate(&serde_json::to_value(c).unwrap_or_default()).matched)
             .map(|c| {
-                let score = scoring::candidate_score(&candidate_view(&c), &w);
+                let score = scoring::candidate_score(&candidate_view(&c), &w, base_saturated);
                 (c, score)
             })
             .collect();

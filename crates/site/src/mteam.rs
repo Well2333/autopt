@@ -73,6 +73,10 @@ impl SiteAdapter for MTeamAdapter {
         Some(format!("https://kp.m-team.cc/detail/{torrent_id}"))
     }
 
+    fn tracker_hosts(&self) -> &'static [&'static str] {
+        &["tracker.m-team.cc", "m-team.cc"]
+    }
+
     async fn search(&self, q: &SearchQuery) -> anyhow::Result<Vec<TorrentView>> {
         self.search_limiter.acquire().await;
         let body = serde_json::json!({

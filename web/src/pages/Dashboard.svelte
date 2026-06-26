@@ -182,6 +182,20 @@
             <div class="num text-xs text-[var(--color-ink-faint)]">账号资料尚不可用（可能尚未首次扫描或 API 密钥未配置）。在管种子 {fmtNum(acc.managed_count)}。</div>
           {/if}
 
+          <!-- seed cap (50 做种上限) awareness：托管 + 非托管同站死重 -->
+          {#if acc.seed_cap}
+            {@const totalSeeds = acc.managed_count + (acc.nonmanaged_same_site ?? 0)}
+            {@const saturated = totalSeeds >= acc.seed_cap}
+            <div class="num flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.72rem]">
+              <span class="text-[var(--color-ink-dim)]">同站做种</span>
+              <span class="font-semibold" style="color:{saturated ? 'var(--color-warn)' : 'var(--color-ink)'}">{fmtNum(totalSeeds)} / {acc.seed_cap}</span>
+              {#if (acc.nonmanaged_same_site ?? 0) > 0}
+                <span class="text-[var(--color-ink-faint)]">（托管 {fmtNum(acc.managed_count)} + 非托管死重 {fmtNum(acc.nonmanaged_same_site)}）</span>
+              {/if}
+              {#if saturated}<span class="text-[var(--color-warn)]">· 基础魔力已饱和，优先官方/高上传种子</span>{/if}
+            </div>
+          {/if}
+
           <!-- schedule — compact inline strip -->
           <div class="num flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
             <span class="flex items-center gap-1.5">

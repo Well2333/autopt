@@ -239,6 +239,10 @@ export interface DashboardAccount {
   kind: string;
   profile: ProfileStatus | null;
   managed_count: number;
+  /** 同站但非 autopt 托管的做种数（死重：不计空间、不触碰，但计入魔力/50 上限）。 */
+  nonmanaged_same_site?: number;
+  /** 站点基础做种魔力计数上限（m-team=50）。 */
+  seed_cap?: number;
   downloaders: DashboardDownloader[];
   scan: DashboardTaskTiming;
   reclaim: DashboardTaskTiming;

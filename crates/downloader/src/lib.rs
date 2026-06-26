@@ -29,6 +29,8 @@ pub struct DlTorrent {
     pub category: String,
     /// 完成进度 0.0~1.0。
     pub progress: f64,
+    /// 主 tracker URL（用于识别种子所属站点）；可能为空。
+    pub tracker: String,
 }
 
 impl DlTorrent {
