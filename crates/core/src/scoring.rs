@@ -74,17 +74,32 @@ pub enum EvictionGranularity {
     MinOvershoot,
 }
 
-/// 做种稀缺度 [0,1]：做种人越少越高。用 sqrt 平滑（避免 1/(1+n) 在 n 小时塌得太快）。
+const SQRT2: f64 = std::f64::consts::SQRT_2;
+/// 官方种子相对基础贡献的加权系数（其加成独立、体积超线性、无 50 做种上限）。
+const OFFICIAL_K: f64 = 0.5;
+/// candidate_score 中魔力分量的归一参考（≈ 50GB 独种的基础贡献量级），
+/// 使之与上传/免费分量（0..2）尺度可比、加权才有意义。
+const BONUS_NORM: f64 = 120.0;
+
+/// 做种稀缺因子（m-team 官方公式）：`1 + √2·10^(-(N-1)/(N0-1))`，N0=7。
+/// 独种(N=1)=2.414 最大；约 13 人以上趋于下限 1。做种人越少加成越高。
 #[inline]
 fn rarity(seeders: u64) -> f64 {
-    1.0 / (1.0 + (seeders as f64).sqrt())
+    1.0 + SQRT2 * 10f64.powf(-((seeders as f64) - 1.0) / 6.0)
 }
 
-/// 魔力速率估算（≈ NexusPHP 魔力∝体积 × 做种稀缺 × 折扣加成）。
-/// **保持线性于体积**——这样 `value_per_gb` 的魔力分量只取决于稀缺/折扣，与体积无关，
-/// 回收按单位空间收益排序时体积不会双重影响。
+/// 单个种子的「魔力贡献」近似（m-team 官方公式）。越大越值得保留 / 下载。
+///
+/// 基础做种值 A 的单项 ∝ 体积 S × 稀缺(N)（**线性于体积**）；官方种子另有独立加成
+/// `P` 项 ∝ S^1.5 × 稀缺（**体积超线性、无 50 做种上限**），故官方大种价值显著更高。
+/// 时间因子（随存活时间趋于 1）在长期做种下视为饱和，略去。
 pub fn estimate_bonus_rate(mv: &ManagedView) -> f64 {
-    mv.size_gb * rarity(mv.seeders) * mv.discount.upload_multiplier()
+    let base = mv.size_gb * rarity(mv.seeders);
+    if mv.official {
+        base + OFFICIAL_K * mv.size_gb.powf(1.5) * rarity(mv.seeders)
+    } else {
+        base
+    }
 }
 
 /// 免费分 [0,1]：免费基础分 0.6，free 窗口越长加成越高（有更多时间产生上传）。
@@ -133,15 +148,16 @@ pub fn value_per_gb(mv: &ManagedView, w: &ScoringWeights) -> f64 {
 
 /// 候选种子的「优秀度」评分（用于扫描时挑选最值得下的种子）。
 ///
-/// 与在管 `value` 不同：新种尚无实际上传速率，故用 **leechers 作上传量预期**
-/// （等待者越多、越可能产生上传），并结合 **站点魔力速率** 与 **免费加成**，
-/// 各分量归一到可比尺度后用账号 `objective` 权重综合。越高越值得下载。
+/// 魔力分量直接采用 m-team 官方做种公式的单种贡献（`estimate_bonus_rate`：体积线性、
+/// 官方种子 S^1.5 超线性、稀缺加成），归一后与「上传量预期（leechers·折扣）」「免费加成」
+/// 按账号 `objective` 权重综合。**偏好大体积、冷门、官方的种子（集中优于分散）**。
+/// 越高越值得下载。
 pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights) -> f64 {
     let mult = mv.discount.upload_multiplier(); // 2xfree → 上传按 2 倍计入
                                                 // 上传预期 [0,2]：需求(leechers) 经 sat 归一，再乘折扣加成
     let upload_expect = sat(mv.leechers as f64, 8.0) * mult;
-    // 魔力速率归一 [0,~1]：体积(sat) × 稀缺 × 折扣
-    let bonus = sat(mv.size_gb, 80.0) * rarity(mv.seeders) * mult;
+    // 魔力贡献（官方公式，体积越大/越冷门/官方越高），归一到可比尺度
+    let bonus = estimate_bonus_rate(mv) / BONUS_NORM;
     let free = free_credit(mv);
     // 复用 w_sat 抑制「无人下载」的种子（上传预期为 0 时）
     let sat_pen = if mv.leechers == 0 { sat(mv.seeders as f64, 50.0) } else { 0.0 };
@@ -285,6 +301,7 @@ mod tests {
             seeders,
             leechers,
             upload_per_gb: 0.0,
+            official: false,
             site_extra: BTreeMap::new(),
         }
     }
@@ -307,6 +324,55 @@ mod tests {
         let big_rare = mv(50.0, 0, 1, 0, false);
         let small_common = mv(1.0, 0, 30, 0, false);
         assert!(estimate_bonus_rate(&big_rare) > estimate_bonus_rate(&small_common));
+    }
+
+    #[test]
+    fn rarity_matches_mteam_values() {
+        // m-team 官方：独种 ≈ 2.414，7 人 ≈ 1.14，13+ 趋近 1
+        assert!((rarity(1) - 2.4142).abs() < 0.001);
+        assert!((rarity(7) - 1.1414).abs() < 0.001);
+        assert!(rarity(20) < 1.05);
+    }
+
+    #[test]
+    fn bonus_is_linear_in_size_for_base() {
+        // 基础做种值线性于体积：100GB 贡献 ≈ 10× 10GB（同稀缺）
+        let a = estimate_bonus_rate(&mv(10.0, 0, 5, 0, false));
+        let b = estimate_bonus_rate(&mv(100.0, 0, 5, 0, false));
+        assert!((b / a - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn official_boosts_and_is_superlinear() {
+        // 官方种子加成更高，且体积超线性（大种尤甚）
+        let mut off = mv(100.0, 0, 5, 0, false);
+        off.official = true;
+        let plain = mv(100.0, 0, 5, 0, false);
+        assert!(estimate_bonus_rate(&off) > estimate_bonus_rate(&plain));
+        // 官方 1TB / 官方 100GB 的「单位体积」收益应随体积上升（S^1.5 超线性）
+        let mut big = mv(1024.0, 0, 5, 0, false);
+        big.official = true;
+        let per_gb_big = estimate_bonus_rate(&big) / big.size_gb;
+        let per_gb_small = estimate_bonus_rate(&off) / off.size_gb;
+        assert!(per_gb_big > per_gb_small);
+    }
+
+    #[test]
+    fn candidate_prefers_large_over_small_same_efficiency() {
+        // 集中优于分散：同稀缺/免费下，大种候选评分更高
+        let w = Objective::Balanced.weights();
+        let big = mv(100.0, 0, 5, 10, true);
+        let small = mv(5.0, 0, 5, 10, true);
+        assert!(candidate_score(&big, &w) > candidate_score(&small, &w));
+    }
+
+    #[test]
+    fn candidate_official_outranks_plain() {
+        let w = Objective::Balanced.weights();
+        let mut off = mv(50.0, 0, 5, 10, true);
+        off.official = true;
+        let plain = mv(50.0, 0, 5, 10, true);
+        assert!(candidate_score(&off, &w) > candidate_score(&plain, &w));
     }
 
     #[test]

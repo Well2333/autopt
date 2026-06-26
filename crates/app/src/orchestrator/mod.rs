@@ -533,6 +533,7 @@ fn candidate_view(c: &TorrentView) -> ManagedView {
         seeders: c.seeders,
         leechers: c.leechers,
         upload_per_gb: 0.0,
+        official: c.official,
         site_extra: Default::default(),
     }
 }
@@ -695,6 +696,7 @@ mod tests {
             seeders,
             leechers: 1,
             upload_per_gb: 0.0,
+            official: false,
             site_extra: Default::default(),
         }
     }

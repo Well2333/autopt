@@ -188,24 +188,35 @@ pub fn parse_torrent(t: &Value, now: i64) -> TorrentView {
         .parse::<i64>()
         .unwrap_or(0);
 
-    // site_extra：保留若干常用原始字段（冗余暴露）。
-    let mut extra: BTreeMap<String, Value> = BTreeMap::new();
-    for key in ["imdb", "douban", "labelsNew", "labels", "discountEndTime"] {
-        if let Some(v) = t.get(key).or_else(|| status.get(key)) {
-            extra.insert(key.to_string(), v.clone());
-        }
-    }
-
-    let labels = t
-        .get("labels")
+    // labelsNew 是人类可读标签数组；优先用它，回退数值 labels。
+    let labels: Vec<String> = t
+        .get("labelsNew")
+        .or_else(|| t.get("labels"))
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
 
-    TorrentView::build(
+    // 官方种子（独立魔力加成、不受 50 做种上限）：m-team 以 status.pickType 标识取种类型，
+    // 另兜底匹配标签中的「官方/official」字样。无法确证字段时优先暴露原始字段供规则匹配。
+    let pick_type = get_str(&status, "pickType");
+    let official = pick_type.eq_ignore_ascii_case("official")
+        || labels.iter().any(|l| l.contains("官方") || l.eq_ignore_ascii_case("official"));
+
+    // site_extra：保留若干常用原始字段（冗余暴露，供规则引擎按需匹配）。
+    let mut extra: BTreeMap<String, Value> = BTreeMap::new();
+    for key in ["imdb", "douban", "labelsNew", "labels", "discountEndTime", "team", "source", "standard", "medium", "msUp"] {
+        if let Some(v) = t.get(key).or_else(|| status.get(key)) {
+            extra.insert(key.to_string(), v.clone());
+        }
+    }
+    extra.insert("pickType".into(), Value::String(pick_type));
+
+    let mut tv = TorrentView::build(
         "mteam", id, name, small, size, created, seeders, leechers, completed, discount,
         discount_end, category, labels, topping, now, extra,
-    )
+    );
+    tv.official = official;
+    tv
 }
 
 /// 解析 "YYYY-MM-DD HH:MM:SS"（东八区）为 unix 秒；失败返回 0。

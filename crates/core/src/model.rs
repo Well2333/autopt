@@ -66,6 +66,9 @@ pub struct TorrentView {
     pub category: String,
     pub labels: Vec<String>,
     pub topping_level: i64,
+    /// 是否官方种子（m-team 官方种子有独立魔力加成，且不受 50 做种上限约束）。
+    #[serde(default)]
+    pub official: bool,
     /// 站点特有但未建模的原始字段（冗余）。
     pub site_extra: BTreeMap<String, serde_json::Value>,
 }
@@ -116,6 +119,7 @@ impl TorrentView {
             category: category.into(),
             labels,
             topping_level,
+            official: false,
             site_extra,
         }
     }
@@ -147,6 +151,9 @@ pub struct ManagedView {
     pub seeders: u64,
     pub leechers: u64,
     pub upload_per_gb: f64,
+    /// 是否官方种子（魔力加成更高且不受 50 做种上限约束）。
+    #[serde(default)]
+    pub official: bool,
     pub site_extra: BTreeMap<String, serde_json::Value>,
 }
 

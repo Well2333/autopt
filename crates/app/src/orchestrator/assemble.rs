@@ -57,6 +57,7 @@ fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams) -> ManagedV
         seeders: 0,
         leechers: 0,
         upload_per_gb: t.uploaded as f64 / size_gb.max(1e-6),
+        official: false,
         site_extra: Default::default(),
     }
 }

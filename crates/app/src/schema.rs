@@ -39,6 +39,7 @@ pub fn field_reference() -> Vec<Value> {
         f("free_remaining_secs", "int", "剩余 free 时长；<=0 无/过期", "41303", "secs", &[]),
         f("category", "string", "站点分区", r#""401""#, "", &[]),
         f("labels", "array<string>", "站点标签", r#"["官方","中字"]"#, "", &[]),
+        f("official", "bool", "是否官方种子（魔力加成更高、不受 50 做种上限）", "true", "", bool_opts),
         f("topping_level", "int", "置顶级别", "0", "count", &[]),
         f("imdb", "string", "site_extra：IMDb（若有）", r#""tt123""#, "", &[]),
         // ManagedView（回收场景）专有
