@@ -1,0 +1,149 @@
+<script lang="ts">
+  import type { NotifyEventSchema, NotifyEventRule, NotifyChannel, Severity } from '../lib/types';
+  import Toggle from './Toggle.svelte';
+
+  interface Props {
+    events: NotifyEventSchema[];
+    rules: Record<string, NotifyEventRule>;
+    channels: NotifyChannel[];
+    onchange: (eventId: string, rule: NotifyEventRule) => void;
+  }
+  let { events, rules, channels, onchange }: Props = $props();
+
+  const severityOpts: { v: Severity; l: string }[] = [
+    { v: 'info', l: '信息' },
+    { v: 'warning', l: '警告' },
+    { v: 'error', l: '错误' },
+  ];
+
+  // locally track which event rows have templates expanded
+  let expanded = $state<Record<string, boolean>>({});
+
+  function defaultRule(): NotifyEventRule {
+    return { enabled: false, channels: [], min_severity: 'info', title_template: null, body_template: null };
+  }
+  function ruleOf(id: string): NotifyEventRule {
+    return rules[id] ?? defaultRule();
+  }
+
+  function patch(id: string, p: Partial<NotifyEventRule>) {
+    onchange(id, { ...ruleOf(id), ...p });
+  }
+
+  function toggleChannel(id: string, channelId: string, on: boolean) {
+    const cur = ruleOf(id).channels;
+    const next = on ? [...new Set([...cur, channelId])] : cur.filter((c) => c !== channelId);
+    patch(id, { channels: next });
+  }
+
+  function resetTemplates(id: string) {
+    patch(id, { title_template: null, body_template: null });
+  }
+</script>
+
+<div class="space-y-3">
+  {#each events as ev (ev.id)}
+    {@const r = ruleOf(ev.id)}
+    {@const open = expanded[ev.id] ?? false}
+    {@const customized = !!(r.title_template || r.body_template)}
+    <div class="panel-flat p-4" style={r.enabled ? '' : 'opacity:0.7;'}>
+      <!-- header row -->
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <Toggle checked={r.enabled} onchange={(v) => patch(ev.id, { enabled: v })} />
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-semibold">{ev.label}</span>
+              {#if customized}<span class="badge b-violet">自定义模板</span>{/if}
+            </div>
+            <div class="num text-[0.7rem] text-[var(--color-ink-faint)]">{ev.id}</div>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <label class="flex items-center gap-1.5">
+            <span class="lbl">最低级别</span>
+            <select
+              class="field !w-24 !py-1.5 text-xs"
+              value={r.min_severity}
+              onchange={(e) => patch(ev.id, { min_severity: (e.currentTarget as HTMLSelectElement).value as Severity })}
+            >
+              {#each severityOpts as o (o.v)}<option value={o.v}>{o.l}</option>{/each}
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- channel routing -->
+      <div class="mt-3 border-t border-[var(--color-line-soft)] pt-3">
+        <div class="lbl mb-1.5">推送渠道</div>
+        {#if channels.length === 0}
+          <p class="text-xs text-[var(--color-ink-faint)]">尚未配置渠道。</p>
+        {:else}
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#each channels as ch (ch.id)}
+              {@const sel = r.channels.includes(ch.id)}
+              <button
+                type="button"
+                class="badge"
+                class:b-amber={sel}
+                class:b-mute={!sel}
+                onclick={() => toggleChannel(ev.id, ch.id, !sel)}
+              >
+                {ch.id}
+              </button>
+            {/each}
+          </div>
+          <p class="mt-1.5 text-[0.7rem] text-[var(--color-ink-faint)]">
+            {r.channels.length === 0 ? '未选择 = 推送到全部渠道' : `已选 ${r.channels.length} 个渠道`}
+          </p>
+        {/if}
+      </div>
+
+      <!-- templates toggle -->
+      <div class="mt-3 border-t border-[var(--color-line-soft)] pt-3">
+        <button
+          type="button"
+          class="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-ink-dim)] hover:text-[var(--color-ink)]"
+          onclick={() => (expanded = { ...expanded, [ev.id]: !open })}
+        >
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" style="transform:rotate({open ? 90 : 0}deg);transition:transform .15s;"><path d="M9 6l6 6-6 6"/></svg>
+          自定义标题 / 内容模板{customized ? '（已设置）' : ''}
+        </button>
+
+        {#if open}
+          <div class="mt-3 space-y-3">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="lbl">变量参考</span>
+              {#each ev.vars as v (v.name)}
+                <span class="badge b-info" title={v.desc}>{`{${v.name}}`}</span>
+              {/each}
+            </div>
+            <label class="flex flex-col gap-1.5">
+              <span class="lbl">标题模板</span>
+              <input
+                class="field num"
+                value={r.title_template ?? ''}
+                oninput={(e) => patch(ev.id, { title_template: (e.currentTarget as HTMLInputElement).value || null })}
+                placeholder={ev.default_title}
+              />
+            </label>
+            <label class="flex flex-col gap-1.5">
+              <span class="lbl">内容模板</span>
+              <textarea
+                class="field num"
+                rows="2"
+                value={r.body_template ?? ''}
+                oninput={(e) => patch(ev.id, { body_template: (e.currentTarget as HTMLTextAreaElement).value || null })}
+                placeholder={ev.default_body}
+              ></textarea>
+            </label>
+            <div class="flex items-center justify-between">
+              <span class="text-[0.7rem] text-[var(--color-ink-faint)]">留空则使用默认模板</span>
+              <button class="btn btn-ghost btn-xs" disabled={!customized} onclick={() => resetTemplates(ev.id)}>恢复默认</button>
+            </div>
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/each}
+</div>

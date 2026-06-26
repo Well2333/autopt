@@ -167,6 +167,56 @@ export interface Config {
   prefs: Prefs;
 }
 
+// ===== Notifications =====
+export type Severity = 'info' | 'warning' | 'error';
+
+export interface NotifyEventVar {
+  name: string;
+  desc: string;
+}
+
+export interface NotifyEventSchema {
+  id: string;
+  label: string;
+  default_title: string;
+  default_body: string;
+  vars: NotifyEventVar[];
+}
+
+export interface ChannelKindSchema {
+  kind: string;
+  label: string;
+  fields: string[];
+  secrets: string[];
+}
+
+export interface NotifySchema {
+  events: NotifyEventSchema[];
+  channel_kinds: ChannelKindSchema[];
+}
+
+export interface NotifyChannel {
+  id: string;
+  kind: string;
+  enabled: boolean;
+  settings: Record<string, unknown>;
+}
+
+export interface NotifyEventRule {
+  enabled: boolean;
+  channels: string[];
+  min_severity: Severity;
+  title_template?: string | null;
+  body_template?: string | null;
+}
+
+export interface NotifyConfig {
+  enabled: boolean;
+  channels: NotifyChannel[];
+  events: Record<string, NotifyEventRule>;
+  summary_interval_secs: number;
+}
+
 // ===== Events / Audit =====
 export interface LogEvent {
   ts: number;

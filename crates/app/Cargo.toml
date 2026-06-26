@@ -12,6 +12,7 @@ path = "src/main.rs"
 autopt-core = { workspace = true }
 autopt-site = { workspace = true }
 autopt-downloader = { workspace = true }
+autopt-notify = { workspace = true }
 tokio = { workspace = true }
 axum = { workspace = true }
 tower-http = { workspace = true }

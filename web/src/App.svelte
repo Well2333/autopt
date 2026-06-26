@@ -9,6 +9,7 @@
   import Torrents from './pages/Torrents.svelte';
   import Rules from './pages/Rules.svelte';
   import Config from './pages/Config.svelte';
+  import Notifications from './pages/Notifications.svelte';
 
   let logOpen = $state(false);
 
@@ -16,7 +17,7 @@
     events.connect();
   });
 
-  const PAGES = { dashboard: Dashboard, torrents: Torrents, rules: Rules, config: Config };
+  const PAGES = { dashboard: Dashboard, torrents: Torrents, rules: Rules, config: Config, notifications: Notifications };
   const Current = $derived(PAGES[router.current]);
   const logCount = $derived(events.logs.length);
 </script>

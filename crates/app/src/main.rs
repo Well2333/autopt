@@ -4,6 +4,7 @@ mod config;
 mod embed;
 mod events;
 mod http;
+mod notify_manager;
 mod orchestrator;
 mod schema;
 mod state;
@@ -43,9 +44,12 @@ async fn main() -> anyhow::Result<()> {
     if let Err(e) = state.rebuild_clients().await {
         tracing::warn!("初始化客户端失败: {e}");
     }
+    state.rebuild_notifiers().await;
 
     let orch = Arc::new(Orchestrator::new(state.clone()));
     orch.clone().spawn();
+    notify_manager::spawn(state.clone());
+    notify_manager::spawn_summary(state.clone());
     state.log("info", "autopt 启动完成");
 
     // 默认用嵌入二进制的前端；设 AUTOPT_WEB_DIR 则从磁盘提供（开发热更）。

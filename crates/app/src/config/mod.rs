@@ -156,6 +156,58 @@ pub struct Config {
     pub retention_rules: RuleSet,
     #[serde(default)]
     pub prefs: Prefs,
+    #[serde(default)]
+    pub notifications: NotificationConfig,
+}
+
+/// 通知配置（spec §22）。各渠道的 secret 字段以 `*_enc` 加密存储。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub channels: Vec<ChannelConfig>,
+    /// 每事件类型(kind id)的路由/模板设置；缺省用默认（启用、全渠道）。
+    #[serde(default)]
+    pub events: std::collections::BTreeMap<String, autopt_notify::RoutingSetting>,
+    #[serde(default = "default_summary_interval")]
+    pub summary_interval_secs: u64,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        NotificationConfig {
+            enabled: true,
+            channels: vec![],
+            events: Default::default(),
+            summary_interval_secs: default_summary_interval(),
+        }
+    }
+}
+
+/// 一个通知渠道。`settings` 为该渠道类型的参数（secret 字段以 `*_enc` 存）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    pub id: String,
+    pub kind: String, // telegram | webhook | bark | ntfy | smtp
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub settings: serde_json::Value,
+}
+
+fn default_summary_interval() -> u64 {
+    21_600 // 6h
+}
+
+/// 各渠道类型的明文 secret 字段名（PUT 时加密为 `<name>_enc`）。
+pub fn secret_fields(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "telegram" => &["token"],
+        "ntfy" => &["token"],
+        "smtp" => &["password"],
+        _ => &[],
+    }
 }
 
 fn yes() -> bool {

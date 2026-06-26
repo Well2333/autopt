@@ -13,9 +13,10 @@ use std::convert::Infallible;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
-use crate::config::{DownloaderConfig, Prefs, SiteConfig};
+use crate::config::{DownloaderConfig, NotificationConfig, Prefs, SiteConfig};
 use crate::orchestrator::Orchestrator;
 use crate::state::AppState;
+use autopt_notify::{RenderedMessage, Severity};
 
 /// 统一错误 -> 500。
 pub struct AppError(anyhow::Error);
@@ -45,6 +46,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/reclaim/preview", get(reclaim_preview))
         .route("/api/scan/run", post(scan_run))
         .route("/api/audit", get(audit))
+        .route("/api/notifications", get(get_notifications).put(put_notifications))
+        .route("/api/notifications/test", post(test_notification))
+        .route("/api/notifications/schema", get(notifications_schema))
         .route("/api/config", get(get_config))
         .route("/api/prefs", put(put_prefs))
         .route("/api/sites", post(upsert_site))
@@ -245,6 +249,121 @@ async fn scan_run(State(st): State<AppState>) -> R<Json<Value>> {
 async fn audit(State(st): State<AppState>) -> R<Json<Value>> {
     let log = st.store.recent_audit(100).await?;
     Ok(Json(json!(log)))
+}
+
+fn redact_channel(ch: &crate::config::ChannelConfig) -> Value {
+    let mut s = ch.settings.clone();
+    if let Some(obj) = s.as_object_mut() {
+        let enc_keys: Vec<String> = obj.keys().filter(|k| k.ends_with("_enc")).cloned().collect();
+        for k in enc_keys {
+            obj.remove(&k);
+            let base = k.trim_end_matches("_enc");
+            obj.insert(format!("has_{base}"), json!(true));
+        }
+    }
+    json!({"id": ch.id, "kind": ch.kind, "enabled": ch.enabled, "settings": s})
+}
+
+async fn get_notifications(State(st): State<AppState>) -> R<Json<Value>> {
+    let nc = st.config.read().await.notifications.clone();
+    let channels: Vec<Value> = nc.channels.iter().map(redact_channel).collect();
+    Ok(Json(json!({
+        "enabled": nc.enabled,
+        "channels": channels,
+        "events": nc.events,
+        "summary_interval_secs": nc.summary_interval_secs,
+    })))
+}
+
+async fn put_notifications(
+    State(st): State<AppState>,
+    Json(mut nc): Json<NotificationConfig>,
+) -> R<Json<Value>> {
+    let old = st.config.read().await.notifications.clone();
+    let old_map: HashMap<String, Value> = old
+        .channels
+        .iter()
+        .map(|c| (c.id.clone(), c.settings.clone()))
+        .collect();
+    for ch in nc.channels.iter_mut() {
+        let fields = crate::config::secret_fields(&ch.kind);
+        if let Some(obj) = ch.settings.as_object_mut() {
+            for base in fields {
+                let enc_key = format!("{base}_enc");
+                let plain = obj.get(*base).and_then(|v| v.as_str()).map(|s| s.to_string());
+                obj.remove(*base);
+                match plain {
+                    Some(p) if !p.is_empty() => {
+                        obj.insert(enc_key, json!(st.crypto.seal(&p)?));
+                    }
+                    _ => {
+                        // 未提供明文：保留旧密文
+                        if !obj.contains_key(&enc_key) {
+                            if let Some(old_set) = old_map.get(&ch.id) {
+                                if let Some(e) = old_set.get(&enc_key) {
+                                    obj.insert(enc_key, e.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        let mut cfg = st.config.write().await;
+        cfg.notifications = nc;
+    }
+    st.save_config().await?;
+    st.rebuild_notifiers().await;
+    st.log("info", "通知配置已更新");
+    Ok(Json(json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct TestBody {
+    channel_id: String,
+}
+
+async fn test_notification(State(st): State<AppState>, Json(b): Json<TestBody>) -> R<Json<Value>> {
+    let notifiers = st.notifiers.read().await.clone();
+    let nf = notifiers
+        .iter()
+        .find(|n| n.id() == b.channel_id)
+        .ok_or_else(|| AppError(anyhow::anyhow!("渠道未启用或不存在（请先保存配置）: {}", b.channel_id)))?;
+    let msg = RenderedMessage {
+        kind: "test".into(),
+        severity: Severity::Info,
+        title: "autopt · 测试通知".into(),
+        body: "这是一条来自 autopt 的测试通知，说明该渠道配置正确。".into(),
+        vars: Default::default(),
+        ts: crate::util::now_secs(),
+    };
+    nf.send(&msg).await?;
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn notifications_schema() -> Json<Value> {
+    let events: Vec<Value> = autopt_notify::registry()
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id, "label": m.label,
+                "default_title": m.default_title, "default_body": m.default_body,
+                "vars": m.vars.iter().map(|(n,d)| json!({"name":n,"desc":d})).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "events": events,
+        "channel_kinds": [
+            {"kind":"telegram","label":"Telegram","fields":["token","chat_ids"],"secrets":["token"]},
+            {"kind":"webhook","label":"通用 Webhook","fields":["url"],"secrets":[]},
+            {"kind":"bark","label":"Bark","fields":["base","device_key"],"secrets":[]},
+            {"kind":"ntfy","label":"ntfy","fields":["server","topic","token"],"secrets":["token"]},
+            {"kind":"smtp","label":"邮件 SMTP","fields":["host","port","username","password","from","to","starttls"],"secrets":["password"]},
+        ],
+    }))
 }
 
 async fn get_config(State(st): State<AppState>) -> R<Json<Value>> {

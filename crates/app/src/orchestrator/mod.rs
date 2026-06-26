@@ -8,6 +8,7 @@ use std::time::Duration;
 use autopt_core::model::{tags, DownloadSource, ManagedView};
 use autopt_core::scoring::{self, ScoringWeights};
 use autopt_downloader::{AddOpts, Downloader, Source};
+use autopt_notify::{Notification, NotifKind};
 use autopt_site::SearchQuery;
 use serde::Serialize;
 
@@ -91,6 +92,11 @@ impl Orchestrator {
                     "info",
                     format!("已接管 {} 个现有种子到 {}", hashes.len(), d.id()),
                 );
+                self.state.notify(
+                    Notification::new(NotifKind::Adopted, crate::util::now_secs())
+                        .var("downloader", d.id())
+                        .var("count", hashes.len().to_string()),
+                );
                 let _ = self
                     .state
                     .store
@@ -138,6 +144,7 @@ impl Orchestrator {
         let available = target.free_space(None).await.ok().flatten().unwrap_or(u64::MAX);
 
         let mut added = 0usize;
+        let mut hit_count = 0usize;
         for site in sites.iter() {
             let q = SearchQuery {
                 page: 1,
@@ -169,6 +176,7 @@ impl Orchestrator {
                 if params.evaluate(c.size_bytes) != autopt_core::admission::Admission::Admit {
                     continue;
                 }
+                hit_count += 1;
                 self.state.log(
                     "info",
                     format!("命中候选: [{}] {} ({:.2}GiB)", c.torrent_id, c.name, c.size_gb),
@@ -183,8 +191,23 @@ impl Orchestrator {
                     self.state.log("error", format!("加种失败 [{}]: {e}", c.torrent_id));
                 } else {
                     added += 1;
+                    self.state.notify(
+                        Notification::new(NotifKind::TorrentAdded, crate::util::now_secs())
+                            .var("site", site.id())
+                            .var("torrent_id", &c.torrent_id)
+                            .var("name", &c.name)
+                            .var("size_gb", format!("{:.2}", c.size_gb))
+                            .var("downloader", target.id()),
+                    );
                 }
             }
+        }
+        if hit_count > 0 || added > 0 {
+            self.state.notify(
+                Notification::new(NotifKind::ScanResult, crate::util::now_secs())
+                    .var("candidates", hit_count.to_string())
+                    .var("added", added.to_string()),
+            );
         }
         Ok(added)
     }
@@ -253,6 +276,8 @@ impl Orchestrator {
 
         // dry-run：仅展示与审计；Live 才真删（本会话 prefs 默认 DryRun）。
         if cfg.prefs.reclaim_mode == ReclaimMode::Live {
+            let mut freed = 0u64;
+            let mut done = 0usize;
             for idx in &to_delete {
                 let m = &managed[*idx];
                 if let Some(d) = dls.first() {
@@ -260,13 +285,34 @@ impl Orchestrator {
                         self.state.log("error", format!("删除失败 {}: {e}", m.name));
                     } else {
                         self.state.log("warn", format!("已回收(真删): {}", m.name));
+                        freed += m.size_bytes;
+                        done += 1;
+                        self.state.notify(
+                            Notification::new(NotifKind::TorrentDeleted, crate::util::now_secs())
+                                .var("name", &m.name)
+                                .var("size_gb", format!("{:.2}", m.size_gb))
+                                .var("reason", "空间压力 / 低单位空间收益"),
+                        );
                     }
                 }
+            }
+            if done > 0 {
+                self.state.notify(
+                    Notification::new(NotifKind::ReclaimExecuted, crate::util::now_secs())
+                        .var("count", done.to_string())
+                        .var("freed_gb", format!("{:.2}", freed as f64 / 1_073_741_824.0)),
+                );
             }
         } else if !to_delete.is_empty() {
             self.state.log(
                 "info",
                 format!("[dry-run] 若执行将回收 {} 个种子（未真删）", to_delete.len()),
+            );
+            let names: Vec<String> = to_delete.iter().take(8).map(|i| managed[*i].name.clone()).collect();
+            self.state.notify(
+                Notification::new(NotifKind::ReclaimPreview, crate::util::now_secs())
+                    .var("count", to_delete.len().to_string())
+                    .var("names", names.join("、")),
             );
         }
 

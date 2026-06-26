@@ -3,11 +3,15 @@
 use std::sync::Arc;
 
 use autopt_downloader::{qbittorrent::QbitClient, transmission::TransmissionClient, Downloader};
+use autopt_notify::adapters::{
+    BarkNotifier, NtfyNotifier, SmtpNotifier, TelegramNotifier, WebhookNotifier,
+};
+use autopt_notify::{Notification, Notifier};
 use autopt_site::{mteam::MTeamAdapter, SiteAdapter};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::config::crypto::Crypto;
-use crate::config::{Config, ConfigStore};
+use crate::config::{ChannelConfig, Config, ConfigStore};
 use crate::events::Event;
 
 #[derive(Clone)]
@@ -20,6 +24,9 @@ pub struct Inner {
     pub sites: RwLock<Vec<Arc<dyn SiteAdapter>>>,
     pub downloaders: RwLock<Vec<Arc<dyn Downloader>>>,
     pub events: broadcast::Sender<Event>,
+    /// 结构化通知总线（出站通知系统订阅）。
+    pub notifications: broadcast::Sender<Notification>,
+    pub notifiers: RwLock<Vec<Arc<dyn Notifier>>>,
     /// 最近一次回收预览（dry-run），供 WebUI 展示。
     pub reclaim_preview: RwLock<Vec<crate::orchestrator::ReclaimItem>>,
 }
@@ -35,6 +42,7 @@ impl AppState {
     pub async fn new(store: ConfigStore, crypto: Crypto) -> anyhow::Result<Self> {
         let config = store.load().await?;
         let (tx, _rx) = broadcast::channel(256);
+        let (ntx, _nrx) = broadcast::channel(256);
         let st = AppState(Arc::new(Inner {
             store,
             crypto,
@@ -42,6 +50,8 @@ impl AppState {
             sites: RwLock::new(vec![]),
             downloaders: RwLock::new(vec![]),
             events: tx,
+            notifications: ntx,
+            notifiers: RwLock::new(vec![]),
             reclaim_preview: RwLock::new(vec![]),
         }));
         Ok(st)
@@ -49,6 +59,118 @@ impl AppState {
 
     pub fn log(&self, level: &str, msg: impl Into<String>) {
         let _ = self.events.send(Event::now(level, msg));
+    }
+
+    /// 发布一个结构化通知到出站通知系统。
+    pub fn notify(&self, n: Notification) {
+        let _ = self.notifications.send(n);
+    }
+
+    /// 按配置（重新）构建出站通知渠道。
+    pub async fn rebuild_notifiers(&self) {
+        let cfg = self.config.read().await.clone();
+        let mut built: Vec<Arc<dyn Notifier>> = vec![];
+        if cfg.notifications.enabled {
+            for ch in cfg.notifications.channels.iter().filter(|c| c.enabled) {
+                match self.build_notifier(ch) {
+                    Ok(Some(n)) => built.push(n),
+                    Ok(None) => {}
+                    Err(e) => self.log("warn", format!("通知渠道 {} 构建失败: {e}", ch.id)),
+                }
+            }
+        }
+        *self.notifiers.write().await = built;
+    }
+
+    fn build_notifier(&self, ch: &ChannelConfig) -> anyhow::Result<Option<Arc<dyn Notifier>>> {
+        let s = &ch.settings;
+        let get = |k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let dec = |k: &str| -> String {
+            let enc = get(k);
+            if enc.is_empty() {
+                String::new()
+            } else {
+                self.crypto.open(&enc).unwrap_or_default()
+            }
+        };
+        let id = ch.id.clone();
+        let n: Arc<dyn Notifier> = match ch.kind.as_str() {
+            "telegram" => {
+                let token = dec("token_enc");
+                let chats: Vec<String> = s
+                    .get("chat_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if token.is_empty() || chats.is_empty() {
+                    return Ok(None);
+                }
+                Arc::new(TelegramNotifier::new(id, token, chats))
+            }
+            "webhook" => {
+                let url = get("url");
+                if url.is_empty() {
+                    return Ok(None);
+                }
+                Arc::new(WebhookNotifier::new(id, url))
+            }
+            "bark" => {
+                let base = {
+                    let b = get("base");
+                    if b.is_empty() {
+                        "https://api.day.app".to_string()
+                    } else {
+                        b
+                    }
+                };
+                let key = get("device_key");
+                if key.is_empty() {
+                    return Ok(None);
+                }
+                Arc::new(BarkNotifier::new(id, base, key))
+            }
+            "ntfy" => {
+                let server = {
+                    let s2 = get("server");
+                    if s2.is_empty() {
+                        "https://ntfy.sh".to_string()
+                    } else {
+                        s2
+                    }
+                };
+                let topic = get("topic");
+                if topic.is_empty() {
+                    return Ok(None);
+                }
+                let token = dec("token_enc");
+                let token = if token.is_empty() { None } else { Some(token) };
+                Arc::new(NtfyNotifier::new(id, server, topic, token))
+            }
+            "smtp" => {
+                let host = get("host");
+                let port = s.get("port").and_then(|v| v.as_u64()).unwrap_or(587) as u16;
+                let username = get("username");
+                let password = dec("password_enc");
+                let from = get("from");
+                let to: Vec<String> = s
+                    .get("to")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let starttls = s.get("starttls").and_then(|v| v.as_bool()).unwrap_or(true);
+                if host.is_empty() || from.is_empty() || to.is_empty() {
+                    return Ok(None);
+                }
+                Arc::new(SmtpNotifier::new(
+                    id, &host, port, username, password, from, to, starttls,
+                )?)
+            }
+            other => {
+                self.log("warn", format!("未知通知渠道类型: {other}"));
+                return Ok(None);
+            }
+        };
+        Ok(Some(n))
     }
 
     /// 按当前配置（重新）连接站点与下载器。失败的实例跳过并记日志。

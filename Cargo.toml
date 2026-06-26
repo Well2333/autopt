@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/site", "crates/downloader", "crates/app"]
+members = ["crates/core", "crates/site", "crates/downloader", "crates/notify", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,6 +30,8 @@ mime_guess = "2"
 autopt-core = { path = "crates/core" }
 autopt-site = { path = "crates/site" }
 autopt-downloader = { path = "crates/downloader" }
+autopt-notify = { path = "crates/notify" }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 
 [profile.release]
 opt-level = 2

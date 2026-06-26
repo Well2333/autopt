@@ -8,6 +8,8 @@ import type {
   Prefs,
   RuleSet,
   AuditEntry,
+  NotifySchema,
+  NotifyConfig,
 } from './types';
 
 export class ApiError extends Error {
@@ -92,6 +94,14 @@ export const api = {
 
   // audit
   audit: () => req<AuditEntry[]>('/audit'),
+
+  // notifications
+  notifySchema: () => req<NotifySchema>('/notifications/schema'),
+  notifications: () => req<NotifyConfig>('/notifications'),
+  saveNotifications: (cfg: NotifyConfig) =>
+    req<void>('/notifications', { method: 'PUT', body: JSON.stringify(cfg) }),
+  testChannel: (channel_id: string) =>
+    req<void>('/notifications/test', { method: 'POST', body: JSON.stringify({ channel_id }) }),
 };
 
 export const EVENTS_URL = BASE + '/events';

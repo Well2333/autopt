@@ -329,6 +329,18 @@ WebUI 规则编辑器内提供，降低用户写 Rhai 的门槛、并方便其�
 
 - **干跑预览**：用最近一批种子样本对脚本求值，展示命中结果与语法/运行错误，便于迭代。
 
+## 22. 通知系统（出站，可插拔多渠道）
+
+参考 nonebot2/koishi 的适配器思路，但**仅出站**（不接收指令）。
+
+- **结构化事件**：内部 `broadcast::Sender<Notification>` 总线（与 SSE 日志总线并行）。事件分类细粒度、各带变量字典供模板取值：`adopted` / `torrent_added` / `torrent_deleted` / `scan_result` / `reclaim_preview`(dry-run) / `reclaim_executed` / `error` / `warning` / `summary`(定期)。后续可继续加类型。
+- **`Notifier` trait + 适配器**（`crates/notify`）：`telegram`(sendMessage)、`webhook`(POST JSON)、`bark`、`ntfy`、`smtp`(lettre)。每个渠道可多实例，各有 id。
+- **`NotificationManager`**：订阅总线 → 按「每事件类型：开关 + 路由到哪些渠道 + 最低 severity + 自定义模板」渲染并分发；带去重/限频。
+- **自定义内容**：每事件类型一个 `{占位符}` 模板（默认值 + WebUI 可编辑 + 变量参考）；轻量渲染器。
+- **配置与安全**：`NotificationConfig`（渠道列表含加密 token/SMTP 密码 + 事件设置表 + 摘要间隔）。密钥经 AES-GCM 加密落库，绝不入库/外泄。
+- **WebUI「通知」页**：渠道开关+凭据、每事件类型开关/路由/模板编辑、每渠道「发送测试」。
+- **不做**：Telegram 入站命令（用户暂不需要）。
+
 ## 21. 风险与未决项
 
 - m-team API 限频阈值与字段细节需首次真实调用核实（规划期不调）；先按参考实现保守设限。
