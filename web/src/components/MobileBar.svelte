@@ -13,7 +13,7 @@
 </script>
 
 <header
-  class="sticky top-0 z-40 flex items-center justify-between gap-2 border-b border-[var(--color-line)] bg-[var(--color-base)]/85 px-3 py-2.5 backdrop-blur-md"
+  class="sticky top-0 z-40 flex items-center justify-between gap-2 border-b border-[var(--color-line)] bg-[var(--color-surface)]/85 px-3 py-2.5 backdrop-blur-md"
   style="padding-top: max(0.625rem, env(safe-area-inset-top));"
 >
   <button class="btn btn-ghost btn-xs !p-2" aria-label="打开菜单" onclick={() => (drawerOpen = true)}>
@@ -31,7 +31,7 @@
 {#if drawerOpen}
   <div class="fixed inset-0 z-50 md:hidden">
     <button class="absolute inset-0 bg-black/60 backdrop-blur-sm" aria-label="关闭菜单" onclick={() => (drawerOpen = false)}></button>
-    <aside class="slide-x absolute left-0 top-0 flex h-full w-[78%] max-w-72 flex-col border-r border-[var(--color-line)] bg-[var(--color-base)] px-4 py-5 shadow-2xl">
+    <aside class="slide-x absolute left-0 top-0 flex h-full w-[78%] max-w-72 flex-col border-r border-[var(--color-line)] bg-[var(--color-surface)] px-4 py-5 shadow-2xl">
       <div class="flex items-center justify-between px-1 pb-6">
         <Logo />
         <button class="btn btn-ghost btn-xs" aria-label="关闭" onclick={() => (drawerOpen = false)}>✕</button>

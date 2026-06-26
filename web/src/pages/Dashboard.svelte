@@ -44,15 +44,25 @@
     serverAnchor ? serverAnchor.server + Math.floor((nowMs - serverAnchor.localMs) / 1000) : Math.floor(nowMs / 1000),
   );
 
-  // global summary strip
+  // global summary strip — only aggregate-meaningful metrics (NOT bonus, which is
+  // per-account and meaningless summed across accounts).
+  const accountCount = $derived((data?.accounts ?? []).length);
   const totalUploaded = $derived(
     (data?.accounts ?? []).reduce((s, a) => s + (a.profile?.uploaded ?? 0), 0),
   );
-  const totalBonus = $derived(
-    (data?.accounts ?? []).reduce((s, a) => s + (a.profile?.bonus ?? 0), 0),
-  );
   const totalManaged = $derived(
     (data?.accounts ?? []).reduce((s, a) => s + a.managed_count, 0),
+  );
+  const totalFree = $derived.by(() => {
+    let any = false;
+    let sum = 0;
+    for (const a of data?.accounts ?? []) {
+      for (const d of a.downloaders) if (d.free != null) { any = true; sum += d.free; }
+    }
+    return any ? sum : null;
+  });
+  const totalDownloaders = $derived(
+    (data?.accounts ?? []).reduce((s, a) => s + a.downloaders.length, 0),
   );
 
   async function runScan(accountId: string) {
@@ -118,19 +128,23 @@
     <button class="btn btn-primary" onclick={() => router.go('accounts')}>前往「账号」配置</button>
   </EmptyState>
 {:else if data}
-  <!-- global summary strip -->
-  <div class="mb-5 grid grid-cols-3 gap-3">
+  <!-- global summary strip — synthetic, aggregate-meaningful metrics only -->
+  <div class="mb-5 grid grid-cols-2 gap-3 sm:grid-cols-4">
+    <div class="panel-flat px-4 py-3">
+      <div class="lbl">养号账号</div>
+      <div class="num mt-1 text-lg font-bold text-[var(--color-ink)]">{fmtNum(accountCount)}<span class="ml-1 text-xs font-normal text-[var(--color-ink-faint)]">个 · {fmtNum(totalDownloaders)} 下载器</span></div>
+    </div>
     <div class="panel-flat px-4 py-3">
       <div class="lbl">累计上传</div>
       <div class="num mt-1 text-lg font-bold text-[var(--color-amber)]">{fmtBytes(totalUploaded)}</div>
     </div>
     <div class="panel-flat px-4 py-3">
-      <div class="lbl">魔力合计</div>
-      <div class="num mt-1 text-lg font-bold text-[var(--color-violet)]">{fmtNum(totalBonus, 1)}</div>
-    </div>
-    <div class="panel-flat px-4 py-3">
       <div class="lbl">在管种子</div>
       <div class="num mt-1 text-lg font-bold text-[var(--color-info)]">{fmtNum(totalManaged)}</div>
+    </div>
+    <div class="panel-flat px-4 py-3">
+      <div class="lbl">合计空闲空间</div>
+      <div class="num mt-1 text-lg font-bold text-[var(--color-teal)]">{totalFree == null ? '未知' : fmtBytes(totalFree)}</div>
     </div>
   </div>
 
@@ -168,31 +182,27 @@
             <div class="num text-xs text-[var(--color-ink-faint)]">账号资料尚不可用（可能尚未首次扫描或 API 密钥未配置）。在管种子 {fmtNum(acc.managed_count)}。</div>
           {/if}
 
-          <!-- schedule -->
-          <div class="grid gap-3 sm:grid-cols-2">
-            <div class="rounded-lg border border-[var(--color-line)] p-3.5">
-              <span class="lbl">扫描（找新种）</span>
-              <div class="num mt-1.5 text-sm font-bold text-[var(--color-amber)]">
-                {nextLabel(acc.scan.next)}
-                {#if acc.scan.next > 0}<span class="ml-1 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">· {fmtTime(acc.scan.next)}</span>{/if}
-              </div>
-              <div class="num mt-0.5 text-[0.7rem] text-[var(--color-ink-faint)]">上次：{lastLabel(acc.scan.last)}</div>
-            </div>
-            <div class="rounded-lg border border-[var(--color-line)] p-3.5">
-              <span class="lbl">回收（评估删种）</span>
-              <div class="num mt-1.5 text-sm font-bold text-[var(--color-teal)]">
-                {nextLabel(acc.reclaim.next)}
-                {#if acc.reclaim.next > 0}<span class="ml-1 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">· {fmtTime(acc.reclaim.next)}</span>{/if}
-              </div>
-              <div class="num mt-0.5 text-[0.7rem] text-[var(--color-ink-faint)]">上次：{lastLabel(acc.reclaim.last)}</div>
-            </div>
+          <!-- schedule — compact inline strip -->
+          <div class="num flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
+            <span class="flex items-center gap-1.5">
+              <span class="h-1.5 w-1.5 rounded-full bg-[var(--color-amber)]"></span>
+              <span class="text-[var(--color-ink-dim)]">下次扫描</span>
+              <span class="font-semibold text-[var(--color-amber)]">{nextLabel(acc.scan.next)}</span>
+              {#if acc.scan.next > 0}<span class="text-[var(--color-ink-faint)]">· {fmtTime(acc.scan.next)}</span>{/if}
+            </span>
+            <span class="flex items-center gap-1.5">
+              <span class="h-1.5 w-1.5 rounded-full bg-[var(--color-teal)]"></span>
+              <span class="text-[var(--color-ink-dim)]">下次回收</span>
+              <span class="font-semibold text-[var(--color-teal)]">{nextLabel(acc.reclaim.next)}</span>
+              {#if acc.reclaim.next > 0}<span class="text-[var(--color-ink-faint)]">· {fmtTime(acc.reclaim.next)}</span>{/if}
+            </span>
           </div>
 
-          <!-- downloaders -->
+          <!-- downloaders — live storage monitoring -->
           {#if acc.downloaders.length}
             <div class="space-y-2.5">
               <div class="flex items-center justify-between">
-                <span class="lbl">下载器 · {acc.downloaders.length}</span>
+                <span class="lbl">下载器存储 · {acc.downloaders.length}</span>
                 <span class="num text-[0.7rem] text-[var(--color-ink-faint)]">合计占用 {fmtBytes(dlUsed(acc))} · 空闲 {dlFree(acc) == null ? '未知' : fmtBytes(dlFree(acc))}</span>
               </div>
               <div class="grid gap-3 lg:grid-cols-2">
@@ -201,8 +211,6 @@
                 {/each}
               </div>
             </div>
-          {:else}
-            <div class="num text-xs text-[var(--color-ink-faint)]">该账号尚无下载器。</div>
           {/if}
         </div>
       </section>

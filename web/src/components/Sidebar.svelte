@@ -7,7 +7,7 @@
   let { ontogglelog, logCount }: Props = $props();
 </script>
 
-<aside class="flex h-full w-60 shrink-0 flex-col border-r border-[var(--color-line)] bg-[var(--color-base)]/70 px-4 py-5 backdrop-blur">
+<aside class="flex h-full w-60 shrink-0 flex-col border-r border-[var(--color-line)] bg-[var(--color-surface)]/70 px-4 py-5 backdrop-blur">
   <div class="px-1 pb-6">
     <Logo />
   </div>

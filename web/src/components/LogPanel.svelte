@@ -52,7 +52,7 @@
   <div class="fixed inset-0 z-[90]">
     <button class="absolute inset-0 bg-black/50 backdrop-blur-[2px]" aria-label="关闭日志" onclick={onclose}></button>
     <aside
-      class="absolute right-0 top-0 flex h-full w-full max-w-md flex-col border-l border-[var(--color-line)] bg-[var(--color-base)] shadow-2xl"
+      class="absolute right-0 top-0 flex h-full w-full max-w-md flex-col border-l border-[var(--color-line)] bg-[var(--color-surface)] shadow-2xl"
       style="animation:slideIn 0.24s cubic-bezier(0.16,1,0.3,1) both;"
     >
       <header class="flex items-center justify-between border-b border-[var(--color-line)] px-4 py-3">

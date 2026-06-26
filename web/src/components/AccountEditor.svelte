@@ -373,7 +373,7 @@
           </div>
         </div>
 
-        <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-base)] p-1">
+        <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-1">
           <button class="btn btn-xs {ruleTab === 'admission' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'admission')}>准入 · {account.admission_rules.rules.length}</button>
           <button class="btn btn-xs {ruleTab === 'retention' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'retention')}>保留 · {account.retention_rules.rules.length}</button>
         </div>

@@ -13,16 +13,16 @@
 
   /* surfaces */
   --color-void: #0a0b0d;
-  --color-base: #0f1115;
+  --color-surface: #0f1115;
   --color-panel: #15181e;
   --color-panel-2: #1a1e26;
   --color-line: #262b34;
   --color-line-soft: #1d222a;
 
-  /* text */
-  --color-ink: #e8ebf0;
-  --color-ink-dim: #9aa3b2;
-  --color-ink-faint: #5b6473;
+  /* text — tuned for WCAG-AA contrast on the dark panels (#15181e–#1a1e26) */
+  --color-ink: #eef1f6;
+  --color-ink-dim: #aeb6c4;
+  --color-ink-faint: #8b94a6;
 
   /* accent — copper/amber */
   --color-amber: #f0a13c;
@@ -98,7 +98,7 @@
   .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 
   .panel {
-    background: linear-gradient(180deg, var(--color-panel), var(--color-base));
+    background: linear-gradient(180deg, var(--color-panel), var(--color-surface));
     border: 1px solid var(--color-line);
     border-radius: 14px;
   }
@@ -127,7 +127,7 @@
     outline: none;
     border-color: var(--color-amber-soft);
     box-shadow: 0 0 0 3px var(--color-amber-glow);
-    background: var(--color-base);
+    background: var(--color-surface);
   }
   select.field { font-family: var(--font-display); cursor: pointer; }
   textarea.field { resize: vertical; line-height: 1.55; }
