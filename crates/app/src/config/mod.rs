@@ -158,6 +158,60 @@ pub struct Config {
     pub prefs: Prefs,
     #[serde(default)]
     pub notifications: NotificationConfig,
+    #[serde(default)]
+    pub network: NetworkConfig,
+}
+
+/// 网络/代理配置：用户可选哪些请求走代理（spec §23）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    /// 代理地址，如 `http://127.0.0.1:7890` 或 `socks5://127.0.0.1:1080`。
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub scopes: ProxyScopes,
+}
+
+/// 代理生效范围（默认全关）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProxyScopes {
+    #[serde(default)]
+    pub telegram: bool,
+    #[serde(default)]
+    pub site: bool,
+    #[serde(default)]
+    pub downloader: bool,
+    #[serde(default)]
+    pub webhook: bool,
+    #[serde(default)]
+    pub bark: bool,
+    #[serde(default)]
+    pub ntfy: bool,
+    /// 注：SMTP 经代理当前不生效（lettre 限制）。
+    #[serde(default)]
+    pub smtp: bool,
+}
+
+impl NetworkConfig {
+    /// 若该范围启用且配置了代理，返回代理地址。
+    pub fn proxy_for(&self, scope: &str) -> Option<&str> {
+        let url = self.proxy_url.as_deref().filter(|s| !s.is_empty())?;
+        let on = match scope {
+            "telegram" => self.scopes.telegram,
+            "site" => self.scopes.site,
+            "downloader" => self.scopes.downloader,
+            "webhook" => self.scopes.webhook,
+            "bark" => self.scopes.bark,
+            "ntfy" => self.scopes.ntfy,
+            "smtp" => self.scopes.smtp,
+            _ => false,
+        };
+        if on {
+            Some(url)
+        } else {
+            None
+        }
+    }
 }
 
 /// 通知配置（spec §22）。各渠道的 secret 字段以 `*_enc` 加密存储。

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { NotifyChannel, ChannelKindSchema } from '../lib/types';
+  import { api, ApiError } from '../lib/api';
   import { toasts } from '../lib/events.svelte';
   import Modal from './Modal.svelte';
   import Field from './Field.svelte';
@@ -44,11 +45,78 @@
   let enabled = $state(true);
   // working values keyed by field name; lists/numbers/bools stored as string/number/bool
   let values = $state<Record<string, unknown>>({});
+  // optional telegram api_base (not part of kind schema fields)
+  let apiBase = $state('');
   // which secret fields already have a stored value on the server (placeholder hint)
   let hasSecret = $state<Record<string, boolean>>({});
   let saving = $state(false);
 
   const kindSchema = $derived(kinds.find((k) => k.kind === kind));
+
+  // ---- telegram pairing state ----
+  let pairing = $state(false); // request in flight (start)
+  let pairCode = $state<string | null>(null);
+  let pairExpiresMin = $state(0);
+  let pairSession = $state<string | null>(null);
+  let pairPoll: ReturnType<typeof setInterval> | null = null;
+
+  // pairing needs a saved channel whose token is already stored on the server
+  const canPair = $derived(kind === 'telegram' && isEdit && hasSecret.token === true);
+
+  function stopPair() {
+    if (pairPoll) {
+      clearInterval(pairPoll);
+      pairPoll = null;
+    }
+    pairing = false;
+    pairCode = null;
+    pairSession = null;
+  }
+
+  async function startPair() {
+    stopPair();
+    pairing = true;
+    try {
+      const r = await api.pairStart();
+      pairSession = r.session_id;
+      pairCode = r.code;
+      pairExpiresMin = Math.max(1, Math.round(r.expires_in / 60));
+      pairPoll = setInterval(pollPair, 2000);
+    } catch (e) {
+      pairing = false;
+      toasts.err(e instanceof ApiError ? (e.body || e.message) : '发起配对失败');
+    }
+  }
+
+  async function pollPair() {
+    const sid = pairSession;
+    if (!sid) return;
+    try {
+      const r = await api.pairStatus(sid);
+      if (r.status === 'paired' && r.chat_id) {
+        const cid = String(r.chat_id);
+        const cur = String(values.chat_ids ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (!cur.includes(cid)) cur.push(cid);
+        setVal('chat_ids', cur.join(', '));
+        toasts.ok(`✅ 已获取 Chat ID: ${cid}`);
+        stopPair();
+      } else if (r.status === 'expired') {
+        toasts.err('配对码已过期，请重试');
+        stopPair();
+      }
+    } catch (e) {
+      toasts.err(e instanceof ApiError ? (e.body || e.message) : '配对状态查询失败');
+      stopPair();
+    }
+  }
+
+  // stop polling whenever the form closes
+  $effect(() => {
+    if (!open) stopPair();
+  });
 
   function listToText(v: unknown): string {
     return Array.isArray(v) ? v.join(', ') : '';
@@ -85,6 +153,7 @@
     }
     values = v;
     hasSecret = hs;
+    apiBase = typeof s.api_base === 'string' ? s.api_base : '';
   }
 
   let lastId = $state<string | null>(null);
@@ -111,6 +180,8 @@
       }
     }
     values = v;
+    apiBase = '';
+    stopPair();
   }
 
   function setVal(f: string, val: unknown) {
@@ -141,6 +212,11 @@
       } else {
         out[f] = String(raw ?? '').trim();
       }
+    }
+    // telegram-only optional custom API base
+    if (ks.kind === 'telegram') {
+      const ab = apiBase.trim();
+      if (ab) out.api_base = ab;
     }
     return out;
   }
@@ -206,6 +282,41 @@
           </Field>
         {/if}
       {/each}
+    {/if}
+
+    {#if kind === 'telegram'}
+      <Field label="自定义 API 基址（可选）" hint="当 api.telegram.org 无法直连时使用；留空走默认">
+        <input class="field" value={apiBase} oninput={(e) => (apiBase = (e.currentTarget as HTMLInputElement).value)} placeholder="https://api.telegram.org" />
+      </Field>
+
+      <div class="rounded-lg border border-[var(--color-line)] p-3.5">
+        <div class="flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <div class="text-sm font-semibold">配对（自动获取 Chat ID）</div>
+            <div class="text-xs text-[var(--color-ink-faint)]">无需手动填写 Chat ID，向 bot 发送验证码即可自动获取</div>
+          </div>
+          <button class="btn btn-ghost btn-xs shrink-0" disabled={!canPair || pairing} onclick={startPair}>
+            {pairing ? '配对中…' : '配对获取 Chat ID'}
+          </button>
+        </div>
+
+        {#if !canPair}
+          <p class="mt-2 text-[0.7rem] text-[var(--color-warn)]">请先填 token 并保存渠道，再配对。</p>
+        {/if}
+
+        {#if pairCode}
+          <div class="mt-3 hairline space-y-2 pt-3">
+            <p class="text-xs text-[var(--color-ink-dim)]">
+              在 Telegram 里给你的 bot 发送这串验证码（{pairExpiresMin} 分钟内有效）：
+            </p>
+            <div class="num select-all text-center text-2xl font-bold tracking-[0.35em] text-[var(--color-amber)]">{pairCode}</div>
+            <div class="flex items-center justify-center gap-2 text-xs text-[var(--color-ink-faint)]">
+              <svg class="animate-spin" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"/></svg>
+              等待配对…
+            </div>
+          </div>
+        {/if}
+      </div>
     {/if}
 
     <div class="flex items-center justify-between">

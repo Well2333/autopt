@@ -161,10 +161,26 @@ export interface DownloaderCfg {
   has_password: boolean;
 }
 
+export interface NetworkScopes {
+  telegram: boolean;
+  site: boolean;
+  downloader: boolean;
+  webhook: boolean;
+  bark: boolean;
+  ntfy: boolean;
+  smtp: boolean;
+}
+
+export interface NetworkConfig {
+  proxy_url: string | null;
+  scopes: NetworkScopes;
+}
+
 export interface Config {
   sites: SiteCfg[];
   downloaders: DownloaderCfg[];
   prefs: Prefs;
+  network: NetworkConfig;
 }
 
 // ===== Notifications =====

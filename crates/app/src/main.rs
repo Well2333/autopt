@@ -8,6 +8,7 @@ mod notify_manager;
 mod orchestrator;
 mod schema;
 mod state;
+mod telegram;
 mod util;
 
 use std::sync::Arc;

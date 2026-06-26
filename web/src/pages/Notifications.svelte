@@ -26,6 +26,10 @@
   let deleteTarget = $state<NotifyChannel | null>(null);
   let testing = $state<string | null>(null);
 
+  // telegram tunnel (informational)
+  let tunnel = $state<{ active: boolean; url?: string; expires_at?: number } | null>(null);
+  const hasTelegram = $derived(!!cfg?.channels.some((c) => c.kind === 'telegram'));
+
   const dirty = $derived(cfg ? JSON.stringify($state.snapshot(cfg)) !== baseline : false);
 
   function kindLabel(kind: string): string {
@@ -52,6 +56,8 @@
       baseline = JSON.stringify($state.snapshot(c));
       syncSummaryInputs();
       error = null;
+      // best-effort tunnel status; ignore failures
+      api.tunnel().then((t) => (tunnel = t)).catch(() => (tunnel = null));
     } catch (e) {
       error = e instanceof Error ? e.message : '加载失败';
     } finally {
@@ -258,6 +264,15 @@
               </div>
             </div>
           {/each}
+        </div>
+      {/if}
+      {#if hasTelegram}
+        <div class="hairline px-5 py-3.5 text-xs leading-relaxed text-[var(--color-ink-faint)]">
+          <span class="font-semibold text-[var(--color-ink-dim)]">提示：</span>
+          Telegram bot 支持 <code class="num rounded bg-[var(--color-void)] px-1 py-0.5 text-[var(--color-amber)]">/tunnel</code> 命令，可生成临时访问链接以远程打开本控制台。
+          {#if tunnel?.active && tunnel.url}
+            <span class="ml-1">当前临时链接：<a class="num break-all text-[var(--color-info)] underline" href={tunnel.url} target="_blank" rel="noreferrer">{tunnel.url}</a></span>
+          {/if}
         </div>
       {/if}
     </section>

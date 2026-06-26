@@ -1,4 +1,4 @@
-//! 出站渠道适配器（spec §22）。
+//! 出站渠道适配器（spec §22）。支持可选代理与自定义 Telegram API 基址。
 
 use async_trait::async_trait;
 use lettre::transport::smtp::authentication::Credentials;
@@ -6,12 +6,20 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::{Notifier, RenderedMessage, Severity};
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+pub const TELEGRAM_DEFAULT_BASE: &str = "https://api.telegram.org";
+
+/// 构造 HTTP 客户端，可选 HTTP/SOCKS 代理。
+pub fn http_client(proxy: Option<&str>) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
         .user_agent("autopt/0.1")
-        .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap_or_default()
+        .timeout(std::time::Duration::from_secs(20));
+    if let Some(p) = proxy.filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(p) {
+            Ok(px) => b = b.proxy(px),
+            Err(e) => tracing::warn!("代理地址无效 {p}: {e}"),
+        }
+    }
+    b.build().unwrap_or_default()
 }
 
 fn clamp(s: &str, max: usize) -> String {
@@ -26,15 +34,28 @@ fn clamp(s: &str, max: usize) -> String {
 pub struct TelegramNotifier {
     id: String,
     client: reqwest::Client,
+    api_base: String,
     token: String,
     chat_ids: Vec<String>,
 }
 
 impl TelegramNotifier {
-    pub fn new(id: impl Into<String>, token: impl Into<String>, chat_ids: Vec<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        api_base: Option<&str>,
+        token: impl Into<String>,
+        chat_ids: Vec<String>,
+        proxy: Option<&str>,
+    ) -> Self {
+        let api_base = api_base
+            .filter(|s| !s.is_empty())
+            .unwrap_or(TELEGRAM_DEFAULT_BASE)
+            .trim_end_matches('/')
+            .to_string();
         TelegramNotifier {
             id: id.into(),
-            client: http_client(),
+            client: http_client(proxy),
+            api_base,
             token: token.into(),
             chat_ids,
         }
@@ -47,7 +68,7 @@ impl Notifier for TelegramNotifier {
         &self.id
     }
     async fn send(&self, msg: &RenderedMessage) -> anyhow::Result<()> {
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.token);
+        let url = format!("{}/bot{}/sendMessage", self.api_base, self.token);
         let text = clamp(&format!("{}\n\n{}", msg.title, msg.body), 3800);
         for chat in &self.chat_ids {
             let resp = self
@@ -73,10 +94,10 @@ pub struct WebhookNotifier {
 }
 
 impl WebhookNotifier {
-    pub fn new(id: impl Into<String>, url: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<String>, url: impl Into<String>, proxy: Option<&str>) -> Self {
         WebhookNotifier {
             id: id.into(),
-            client: http_client(),
+            client: http_client(proxy),
             url: url.into(),
         }
     }
@@ -107,10 +128,15 @@ pub struct BarkNotifier {
 }
 
 impl BarkNotifier {
-    pub fn new(id: impl Into<String>, base: impl Into<String>, device_key: impl Into<String>) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        base: impl Into<String>,
+        device_key: impl Into<String>,
+        proxy: Option<&str>,
+    ) -> Self {
         BarkNotifier {
             id: id.into(),
-            client: http_client(),
+            client: http_client(proxy),
             base: base.into().trim_end_matches('/').to_string(),
             device_key: device_key.into(),
         }
@@ -153,10 +179,11 @@ impl NtfyNotifier {
         server: impl Into<String>,
         topic: impl Into<String>,
         token: Option<String>,
+        proxy: Option<&str>,
     ) -> Self {
         NtfyNotifier {
             id: id.into(),
-            client: http_client(),
+            client: http_client(proxy),
             server: server.into().trim_end_matches('/').to_string(),
             topic: topic.into(),
             token,
@@ -170,7 +197,6 @@ impl Notifier for NtfyNotifier {
         &self.id
     }
     async fn send(&self, msg: &RenderedMessage) -> anyhow::Result<()> {
-        // 标题含非 ASCII 时放进正文，避免 HTTP 头编码问题。
         let priority = match msg.severity {
             Severity::Error => "5",
             Severity::Warning => "4",
@@ -210,6 +236,7 @@ impl SmtpNotifier {
         to: Vec<String>,
         starttls: bool,
     ) -> anyhow::Result<Self> {
+        // 注：lettre 暂不支持经代理发送，SMTP 代理范围当前不生效（见 README）。
         let builder = if starttls {
             AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)?
         } else {
@@ -252,10 +279,25 @@ mod tests {
 
     #[test]
     fn constructors_set_id() {
-        assert_eq!(TelegramNotifier::new("tg", "tok", vec![]).id(), "tg");
-        assert_eq!(WebhookNotifier::new("wh", "http://x").id(), "wh");
-        assert_eq!(BarkNotifier::new("bk", "https://api.day.app/", "k").id(), "bk");
-        assert_eq!(NtfyNotifier::new("nf", "https://ntfy.sh", "t", None).id(), "nf");
+        assert_eq!(
+            TelegramNotifier::new("tg", None, "tok", vec![], None).id(),
+            "tg"
+        );
+        assert_eq!(WebhookNotifier::new("wh", "http://x", None).id(), "wh");
+        assert_eq!(
+            BarkNotifier::new("bk", "https://api.day.app/", "k", None).id(),
+            "bk"
+        );
+        assert_eq!(
+            NtfyNotifier::new("nf", "https://ntfy.sh", "t", None, None).id(),
+            "nf"
+        );
+    }
+
+    #[test]
+    fn telegram_custom_base_trimmed() {
+        let n = TelegramNotifier::new("tg", Some("https://tg.example.com/"), "t", vec![], None);
+        assert_eq!(n.api_base, "https://tg.example.com");
     }
 
     #[test]
@@ -277,5 +319,12 @@ mod tests {
             true,
         );
         assert!(n.is_ok());
+    }
+
+    #[test]
+    fn http_client_with_bad_proxy_still_builds() {
+        // 无效代理不应 panic，退回无代理客户端
+        let _ = http_client(Some("not a url"));
+        let _ = http_client(Some("socks5://127.0.0.1:1080"));
     }
 }

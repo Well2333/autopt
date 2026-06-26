@@ -23,6 +23,7 @@ impl TransmissionClient {
         base: &str,
         username: Option<&str>,
         password: Option<&str>,
+        proxy: Option<&str>,
     ) -> anyhow::Result<Self> {
         let base = base.trim_end_matches('/');
         let endpoint = if base.ends_with("/rpc") {
@@ -30,10 +31,16 @@ impl TransmissionClient {
         } else {
             format!("{base}/transmission/rpc")
         };
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent("autopt/0.1")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(p) = proxy.filter(|s| !s.is_empty()) {
+            match reqwest::Proxy::all(p) {
+                Ok(px) => builder = builder.proxy(px),
+                Err(e) => tracing::warn!("Transmission 代理无效 {p}: {e}"),
+            }
+        }
+        let client = builder.build()?;
         let me = TransmissionClient {
             client,
             endpoint,

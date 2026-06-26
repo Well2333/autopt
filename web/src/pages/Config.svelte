@@ -7,6 +7,7 @@
   import SiteForm from '../components/SiteForm.svelte';
   import DownloaderForm from '../components/DownloaderForm.svelte';
   import PrefsForm from '../components/PrefsForm.svelte';
+  import NetworkForm from '../components/NetworkForm.svelte';
   import Modal from '../components/Modal.svelte';
   import EmptyState from '../components/EmptyState.svelte';
 
@@ -145,6 +146,9 @@
         </div>
       {/if}
     </section>
+
+    <!-- Network / Proxy -->
+    <NetworkForm initial={cfg.network} onsaved={(net) => { if (cfg) cfg = { ...cfg, network: net }; }} />
 
     <!-- Prefs -->
     <PrefsForm initial={cfg.prefs} onsaved={(p) => { if (cfg) cfg = { ...cfg, prefs: p }; }} />

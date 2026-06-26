@@ -13,7 +13,11 @@
 - **管理护栏**：`by_tag`(默认) / `by_path` / `off`，可「首次自动接管」或「一键接管」现有种子（均带警告）。
 - **PT 收益经济学回收**：上传量 × 魔力值价值评分（权重可配 + Rhai 钩子覆盖），可配回收时机/淘汰粒度/HnR 守卫。**默认回收 dry-run**（只算不删）。
 - **出站通知**（可插拔多渠道）：Telegram / 通用 Webhook / Bark / ntfy / 邮件 SMTP；按事件类型（接管/加种/回收/错误/摘要等）配置开关、路由、最低 severity 与 `{占位符}` 自定义模板；WebUI 可编辑并「发送测试」。token/密码加密落库。
+- **Telegram 增强**：配对（2FA 式生成验证码 → 在 bot 内回发即自动获取 chat_id）；`/tunnel` 指令用内置 **cloudflared** 生成临时外网访问链接（限时、白名单）；支持**自定义第三方 Bot API 基址**（api.telegram.org 不可达时）。
+- **代理（按范围可选）**：HTTP/SOCKS5 代理，用户自选生效范围（Telegram / PT 站点 / 下载器 / Webhook / Bark / ntfy）。
 - **WebUI**：精美、响应式、移动端适配；REST + SSE 实时日志。单一二进制（前端 `rust-embed` 嵌入）。
+
+> **cloudflared 内置**：Docker 镜像已打包 cloudflared，无需用户另装。原生部署时：把 `cloudflared` 放到数据目录或与 `autopt` 同目录，或设 `AUTOPT_CLOUDFLARED=/path/to/cloudflared`，或用 `--features embed-cloudflared`（需放置 `crates/app/assets/cloudflared`）将其嵌入二进制。
 
 ## 构建
 

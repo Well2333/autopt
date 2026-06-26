@@ -29,6 +29,12 @@ pub struct Inner {
     pub notifiers: RwLock<Vec<Arc<dyn Notifier>>>,
     /// 最近一次回收预览（dry-run），供 WebUI 展示。
     pub reclaim_preview: RwLock<Vec<crate::orchestrator::ReclaimItem>>,
+    /// Telegram 配对会话（内存态，短时）。
+    pub pairing: RwLock<std::collections::HashMap<String, crate::telegram::PairSession>>,
+    /// Telegram 入站监听句柄。
+    pub tg_listener: tokio::sync::Mutex<Option<crate::telegram::TgListenerHandle>>,
+    /// 当前临时隧道句柄。
+    pub tg_tunnel: tokio::sync::Mutex<Option<crate::telegram::TunnelHandle>>,
 }
 
 impl std::ops::Deref for AppState {
@@ -53,6 +59,9 @@ impl AppState {
             notifications: ntx,
             notifiers: RwLock::new(vec![]),
             reclaim_preview: RwLock::new(vec![]),
+            pairing: RwLock::new(std::collections::HashMap::new()),
+            tg_listener: tokio::sync::Mutex::new(None),
+            tg_tunnel: tokio::sync::Mutex::new(None),
         }));
         Ok(st)
     }
@@ -66,13 +75,13 @@ impl AppState {
         let _ = self.notifications.send(n);
     }
 
-    /// 按配置（重新）构建出站通知渠道。
-    pub async fn rebuild_notifiers(&self) {
+    /// 仅（重新）构建出站通知渠道（不触碰入站监听，避免自重启循环）。
+    pub async fn rebuild_outbound(&self) {
         let cfg = self.config.read().await.clone();
         let mut built: Vec<Arc<dyn Notifier>> = vec![];
         if cfg.notifications.enabled {
             for ch in cfg.notifications.channels.iter().filter(|c| c.enabled) {
-                match self.build_notifier(ch) {
+                match self.build_notifier(ch, &cfg.network) {
                     Ok(Some(n)) => built.push(n),
                     Ok(None) => {}
                     Err(e) => self.log("warn", format!("通知渠道 {} 构建失败: {e}", ch.id)),
@@ -82,7 +91,11 @@ impl AppState {
         *self.notifiers.write().await = built;
     }
 
-    fn build_notifier(&self, ch: &ChannelConfig) -> anyhow::Result<Option<Arc<dyn Notifier>>> {
+    fn build_notifier(
+        &self,
+        ch: &ChannelConfig,
+        net: &crate::config::NetworkConfig,
+    ) -> anyhow::Result<Option<Arc<dyn Notifier>>> {
         let s = &ch.settings;
         let get = |k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let dec = |k: &str| -> String {
@@ -105,14 +118,21 @@ impl AppState {
                 if token.is_empty() || chats.is_empty() {
                     return Ok(None);
                 }
-                Arc::new(TelegramNotifier::new(id, token, chats))
+                let api_base = s.get("api_base").and_then(|v| v.as_str());
+                Arc::new(TelegramNotifier::new(
+                    id,
+                    api_base,
+                    token,
+                    chats,
+                    net.proxy_for("telegram"),
+                ))
             }
             "webhook" => {
                 let url = get("url");
                 if url.is_empty() {
                     return Ok(None);
                 }
-                Arc::new(WebhookNotifier::new(id, url))
+                Arc::new(WebhookNotifier::new(id, url, net.proxy_for("webhook")))
             }
             "bark" => {
                 let base = {
@@ -127,7 +147,7 @@ impl AppState {
                 if key.is_empty() {
                     return Ok(None);
                 }
-                Arc::new(BarkNotifier::new(id, base, key))
+                Arc::new(BarkNotifier::new(id, base, key, net.proxy_for("bark")))
             }
             "ntfy" => {
                 let server = {
@@ -144,7 +164,13 @@ impl AppState {
                 }
                 let token = dec("token_enc");
                 let token = if token.is_empty() { None } else { Some(token) };
-                Arc::new(NtfyNotifier::new(id, server, topic, token))
+                Arc::new(NtfyNotifier::new(
+                    id,
+                    server,
+                    topic,
+                    token,
+                    net.proxy_for("ntfy"),
+                ))
             }
             "smtp" => {
                 let host = get("host");
@@ -173,6 +199,12 @@ impl AppState {
         Ok(Some(n))
     }
 
+    /// 重建出站通知渠道 + 同步 Telegram 入站监听。
+    pub async fn rebuild_notifiers(&self) {
+        self.rebuild_outbound().await;
+        crate::telegram::ensure_listener(self).await;
+    }
+
     /// 按当前配置（重新）连接站点与下载器。失败的实例跳过并记日志。
     pub async fn rebuild_clients(&self) -> anyhow::Result<()> {
         let cfg = self.config.read().await.clone();
@@ -184,10 +216,8 @@ impl AppState {
                 if key.is_empty() {
                     continue;
                 }
-                let built = match &s.base {
-                    Some(b) => MTeamAdapter::with_base(&key, b),
-                    None => MTeamAdapter::new(&key),
-                };
+                let base = s.base.as_deref().unwrap_or("https://api.m-team.cc");
+                let built = MTeamAdapter::with_base(&key, base, cfg.network.proxy_for("site"));
                 match built {
                     Ok(a) => sites.push(Arc::new(a)),
                     Err(e) => self.log("warn", format!("站点 {} 初始化失败: {e}", s.id)),
@@ -201,7 +231,8 @@ impl AppState {
             let pass = self.crypto.open(&d.password_enc).unwrap_or_default();
             match d.kind.as_str() {
                 "qbittorrent" => {
-                    match QbitClient::connect(&d.name, &d.url, &d.username, &pass).await {
+                    let proxy = cfg.network.proxy_for("downloader");
+                    match QbitClient::connect(&d.name, &d.url, &d.username, &pass, proxy).await {
                         Ok(c) => {
                             self.log("info", format!("已连接 qBittorrent: {}", d.name));
                             dls.push(Arc::new(c));
@@ -215,7 +246,9 @@ impl AppState {
                     } else {
                         Some(d.username.as_str())
                     };
-                    match TransmissionClient::connect(&d.name, &d.url, user, Some(&pass)).await {
+                    let proxy = cfg.network.proxy_for("downloader");
+                    match TransmissionClient::connect(&d.name, &d.url, user, Some(&pass), proxy).await
+                    {
                         Ok(c) => dls.push(Arc::new(c)),
                         Err(e) => self.log("error", format!("连接 {} 失败: {e}", d.name)),
                     }

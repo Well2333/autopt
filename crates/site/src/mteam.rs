@@ -28,17 +28,23 @@ pub struct MTeamAdapter {
 
 impl MTeamAdapter {
     pub fn new(api_key: &str) -> anyhow::Result<Self> {
-        Self::with_base(api_key, DEFAULT_BASE)
+        Self::with_base(api_key, DEFAULT_BASE, None)
     }
 
-    pub fn with_base(api_key: &str, base: &str) -> anyhow::Result<Self> {
+    pub fn with_base(api_key: &str, base: &str, proxy: Option<&str>) -> anyhow::Result<Self> {
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", HeaderValue::from_str(api_key)?);
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
             .user_agent("autopt/0.1")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(p) = proxy.filter(|s| !s.is_empty()) {
+            match reqwest::Proxy::all(p) {
+                Ok(px) => builder = builder.proxy(px),
+                Err(e) => tracing::warn!("m-team 代理无效 {p}: {e}"),
+            }
+        }
+        let client = builder.build()?;
         Ok(MTeamAdapter {
             client,
             base: base.trim_end_matches('/').to_string(),

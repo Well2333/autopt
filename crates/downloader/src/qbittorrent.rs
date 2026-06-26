@@ -18,14 +18,21 @@ impl QbitClient {
         base: &str,
         username: &str,
         password: &str,
+        proxy: Option<&str>,
     ) -> anyhow::Result<Self> {
         let base = base.trim_end_matches('/').to_string();
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .cookie_store(true)
             .danger_accept_invalid_certs(false)
             .user_agent("autopt/0.1")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(p) = proxy.filter(|s| !s.is_empty()) {
+            match reqwest::Proxy::all(p) {
+                Ok(px) => builder = builder.proxy(px),
+                Err(e) => tracing::warn!("qBittorrent 代理无效 {p}: {e}"),
+            }
+        }
+        let client = builder.build()?;
         let me = QbitClient {
             client,
             base,

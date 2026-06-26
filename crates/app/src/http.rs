@@ -49,8 +49,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/notifications", get(get_notifications).put(put_notifications))
         .route("/api/notifications/test", post(test_notification))
         .route("/api/notifications/schema", get(notifications_schema))
+        .route("/api/notifications/telegram/pair/start", post(pair_start))
+        .route("/api/notifications/telegram/pair/status/:sid", get(pair_status))
         .route("/api/config", get(get_config))
         .route("/api/prefs", put(put_prefs))
+        .route("/api/network", put(put_network))
+        .route("/api/notifications/telegram/tunnel", get(tunnel_status))
         .route("/api/sites", post(upsert_site))
         .route("/api/downloaders", post(upsert_downloader))
         .route("/api/downloaders/:id/adopt", post(adopt))
@@ -343,6 +347,49 @@ async fn test_notification(State(st): State<AppState>, Json(b): Json<TestBody>) 
     Ok(Json(json!({"ok": true})))
 }
 
+async fn pair_start(State(st): State<AppState>) -> R<Json<Value>> {
+    use rand::Rng;
+    // 需已配置含 token 的 Telegram 渠道
+    if crate::telegram::current_telegram_conn(&st).await.is_none() {
+        return Err(AppError(anyhow::anyhow!(
+            "请先保存含 token 的 Telegram 渠道，再进行配对"
+        )));
+    }
+    let (code, sid) = {
+        let mut rng = rand::thread_rng();
+        let code = format!("{:06}", rng.gen_range(0..1_000_000));
+        let sid: String = (0..12)
+            .map(|_| char::from_digit(rng.gen_range(0..16), 16).unwrap())
+            .collect();
+        (code, sid)
+    };
+    let session = crate::telegram::PairSession {
+        code: code.clone(),
+        status: "waiting".into(),
+        chat_id: None,
+        expires_at: crate::util::now_secs() + crate::telegram::PAIR_TTL_SECS,
+    };
+    st.pairing.write().await.insert(sid.clone(), session);
+    crate::telegram::ensure_listener(&st).await;
+    st.log("info", "已生成 Telegram 配对验证码，等待用户在 bot 内发送");
+    Ok(Json(json!({
+        "session_id": sid, "code": code, "expires_in": crate::telegram::PAIR_TTL_SECS
+    })))
+}
+
+async fn pair_status(State(st): State<AppState>, Path(sid): Path<String>) -> R<Json<Value>> {
+    let p = st.pairing.read().await;
+    let s = p
+        .get(&sid)
+        .ok_or_else(|| AppError(anyhow::anyhow!("配对会话不存在或已清理")))?;
+    let status = if s.status == "waiting" && s.expires_at < crate::util::now_secs() {
+        "expired"
+    } else {
+        s.status.as_str()
+    };
+    Ok(Json(json!({ "status": status, "chat_id": s.chat_id })))
+}
+
 async fn notifications_schema() -> Json<Value> {
     let events: Vec<Value> = autopt_notify::registry()
         .iter()
@@ -380,7 +427,31 @@ async fn get_config(State(st): State<AppState>) -> R<Json<Value>> {
         .map(|d| json!({"id": d.id, "kind": d.kind, "name": d.name, "url": d.url,
             "username": d.username, "enabled": d.enabled, "has_password": !d.password_enc.is_empty()}))
         .collect();
-    Ok(Json(json!({ "sites": sites, "downloaders": dls, "prefs": cfg.prefs })))
+    Ok(Json(json!({ "sites": sites, "downloaders": dls, "prefs": cfg.prefs, "network": cfg.network })))
+}
+
+async fn put_network(
+    State(st): State<AppState>,
+    Json(net): Json<crate::config::NetworkConfig>,
+) -> R<Json<Value>> {
+    {
+        let mut cfg = st.config.write().await;
+        cfg.network = net;
+    }
+    st.save_config().await?;
+    // 代理影响所有客户端，重建之。
+    let _ = st.rebuild_clients().await;
+    st.rebuild_notifiers().await;
+    st.log("info", "网络/代理配置已更新");
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn tunnel_status(State(st): State<AppState>) -> R<Json<Value>> {
+    let g = st.tg_tunnel.lock().await;
+    match g.as_ref() {
+        Some(t) => Ok(Json(json!({"active": true, "url": t.url, "expires_at": t.expires_at}))),
+        None => Ok(Json(json!({"active": false}))),
+    }
 }
 
 async fn put_prefs(State(st): State<AppState>, Json(p): Json<Prefs>) -> R<Json<Value>> {

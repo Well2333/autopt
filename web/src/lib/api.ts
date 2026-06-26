@@ -10,6 +10,7 @@ import type {
   AuditEntry,
   NotifySchema,
   NotifyConfig,
+  NetworkConfig,
 } from './types';
 
 export class ApiError extends Error {
@@ -102,6 +103,25 @@ export const api = {
     req<void>('/notifications', { method: 'PUT', body: JSON.stringify(cfg) }),
   testChannel: (channel_id: string) =>
     req<void>('/notifications/test', { method: 'POST', body: JSON.stringify({ channel_id }) }),
+
+  // telegram pairing (auto Chat ID)
+  pairStart: () =>
+    req<{ session_id: string; code: string; expires_in: number }>(
+      '/notifications/telegram/pair/start',
+      { method: 'POST' },
+    ),
+  pairStatus: (sid: string) =>
+    req<{ status: string; chat_id: string | null }>(
+      `/notifications/telegram/pair/status/${encodeURIComponent(sid)}`,
+    ),
+  tunnel: () =>
+    req<{ active: boolean; url?: string; expires_at?: number }>(
+      '/notifications/telegram/tunnel',
+    ),
+
+  // network / proxy
+  saveNetwork: (net: NetworkConfig) =>
+    req<void>('/network', { method: 'PUT', body: JSON.stringify(net) }),
 };
 
 export const EVENTS_URL = BASE + '/events';

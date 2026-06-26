@@ -17,7 +17,7 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("QBIT_PASS"),
     ) {
         println!("== qBittorrent: 连接 {url} ==");
-        let qb = QbitClient::connect("test", &url, &user, &pass).await?;
+        let qb = QbitClient::connect("test", &url, &user, &pass, None).await?;
         let list = qb.list().await?;
         let managed = list
             .iter()
