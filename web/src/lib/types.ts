@@ -98,7 +98,6 @@ export interface DownloaderCfg {
   /** 被动回收：加种时空间不足以旧换新。默认开。 */
   passive_reclaim: boolean;
   paused_on_add: boolean;
-  adopt_existing_on_first_attach: boolean;
   enabled: boolean;
 }
 

@@ -61,18 +61,6 @@ fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams) -> ManagedV
     }
 }
 
-/// 首次自动接管：当启用、列表非空、且无任何 autopt 标签时，返回需打标签的全部 hash。
-pub fn first_attach_adoption(list: &[DlTorrent], enabled: bool) -> Option<Vec<String>> {
-    if !enabled || list.is_empty() {
-        return None;
-    }
-    let any_managed = list.iter().any(|t| t.tags.iter().any(|x| x == tags::ROOT));
-    if any_managed {
-        return None;
-    }
-    Some(list.iter().map(|t| t.hash.clone()).collect())
-}
-
 /// 手动一键接管：返回所有「尚无 autopt 标签」的种子 hash。
 pub fn manual_adoption(list: &[DlTorrent]) -> Vec<String> {
     list.iter()
@@ -136,22 +124,6 @@ mod tests {
         let list = vec![dl("a", &["autopt", "autopt:protected"], "/d", 2000, 2.0)];
         let mv = assemble(&list, "mteam", &params());
         assert!(mv[0].protected);
-    }
-
-    #[test]
-    fn first_attach_only_when_no_autopt_tags() {
-        let none = vec![dl("a", &[], "/d", 0, 0.0), dl("b", &[], "/d", 0, 0.0)];
-        assert_eq!(
-            first_attach_adoption(&none, true),
-            Some(vec!["a".into(), "b".into()])
-        );
-        // 已有 autopt 标签 -> 不自动接管
-        let some = vec![dl("a", &["autopt"], "/d", 0, 0.0), dl("b", &[], "/d", 0, 0.0)];
-        assert_eq!(first_attach_adoption(&some, true), None);
-        // 未启用
-        assert_eq!(first_attach_adoption(&none, false), None);
-        // 空列表
-        assert_eq!(first_attach_adoption(&[], true), None);
     }
 
     #[test]

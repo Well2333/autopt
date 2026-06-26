@@ -16,7 +16,7 @@ use autopt_site::SearchQuery;
 use serde::Serialize;
 
 use crate::config::{AccountConfig, DownloaderConfig, SiteTypeConfig};
-use crate::orchestrator::assemble::{assemble, first_attach_adoption, AssembleParams};
+use crate::orchestrator::assemble::{assemble, AssembleParams};
 use crate::state::AppState;
 
 /// 回收预览项（dry-run 安全）。
@@ -63,15 +63,6 @@ impl Orchestrator {
                 self.state.log("error", format!("列举 {}/{} 失败: {e}", acct.id, dl.id));
                 return vec![];
             }
-        };
-        // 首次自动接管
-        if let Some(hashes) = first_attach_adoption(&list, dl.adopt_existing_on_first_attach) {
-            self.adopt(client, &hashes, acct).await;
-        }
-        let list = if dl.adopt_existing_on_first_attach {
-            client.list().await.unwrap_or(list)
-        } else {
-            list
         };
         assemble(&list, &acct.kind, &Self::assemble_params(acct, dl, st))
     }
@@ -664,7 +655,6 @@ mod tests {
             active_reclaim: false,
             passive_reclaim: true,
             paused_on_add: true,
-            adopt_existing_on_first_attach: false,
             enabled: true,
         }
     }

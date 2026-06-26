@@ -223,9 +223,6 @@ pub struct DownloaderConfig {
     pub passive_reclaim: bool,
     #[serde(default = "yes")]
     pub paused_on_add: bool,
-    /// 首次自动接管：新下载器若无任何 autopt 标签则整体纳管。
-    #[serde(default)]
-    pub adopt_existing_on_first_attach: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
@@ -572,7 +569,6 @@ mod tests {
                 active_reclaim: false,
                 passive_reclaim: true,
                 paused_on_add: true,
-                adopt_existing_on_first_attach: false,
                 enabled: true,
             }],
         };

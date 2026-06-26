@@ -131,7 +131,6 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         active_reclaim: false,
         passive_reclaim: true,
         paused_on_add: true,
-        adopt_existing_on_first_attach: true,
         enabled: true,
     });
     cfg.accounts.push(acct);

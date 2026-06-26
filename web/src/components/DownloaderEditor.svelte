@@ -38,7 +38,6 @@
       active_reclaim: false,
       passive_reclaim: true,
       paused_on_add: true,
-      adopt_existing_on_first_attach: false,
       enabled: true,
     };
   }
@@ -263,14 +262,6 @@
       <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
         <div><div class="text-sm font-semibold">添加后暂停 paused_on_add</div><div class="text-xs text-[var(--color-ink-faint)]">加种后先暂停，不立即开始下载。</div></div>
         <Toggle checked={d.paused_on_add} onchange={(v) => (d = { ...d, paused_on_add: v })} />
-      </div>
-
-      <div class="rounded-lg border p-3.5" style="border-color:{d.adopt_existing_on_first_attach ? 'rgba(231,185,74,0.45)' : 'var(--color-line)'};background:{d.adopt_existing_on_first_attach ? 'rgba(231,185,74,0.06)' : 'transparent'};">
-        <div class="flex items-center justify-between gap-3">
-          <div><div class="text-sm font-semibold">首次连接自动接管 adopt_existing_on_first_attach</div><div class="text-xs text-[var(--color-ink-faint)]">首次连接时把下载器里全部现有种子打标签纳管。</div></div>
-          <Toggle checked={d.adopt_existing_on_first_attach} onchange={(v) => (d = { ...d, adopt_existing_on_first_attach: v })} />
-        </div>
-        {#if d.adopt_existing_on_first_attach}<p class="mt-2 text-[0.7rem] text-[var(--color-warn)]">⚠ 将接管该下载器内已有的全部种子并纳入回收范围。</p>{/if}
       </div>
 
       <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
