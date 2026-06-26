@@ -154,13 +154,13 @@
       <div class="rounded-lg border p-3.5" style="border-color:{p.reclaim_mode === 'live' ? 'rgba(240,86,106,0.4)' : 'var(--color-line)'};background:{p.reclaim_mode === 'live' ? 'rgba(240,86,106,0.06)' : 'transparent'};">
         <div class="flex items-center justify-between gap-3">
           <div>
-            <div class="text-sm font-semibold">回收模式 (reclaim_mode)</div>
-            <div class="text-xs text-[var(--color-ink-faint)]">实盘模式会真实删除种子与磁盘文件</div>
+            <div class="text-sm font-semibold">回收方式</div>
+            <div class="text-xs text-[var(--color-ink-faint)]">开启「实际删除」后会真实删除种子与磁盘文件；关闭则只模拟、不动数据</div>
           </div>
-          <Toggle checked={p.reclaim_mode === 'live'} danger onchange={onReclaimMode} label={p.reclaim_mode === 'live' ? '实盘 LIVE' : '干跑 DRY-RUN'} />
+          <Toggle checked={p.reclaim_mode === 'live'} danger onchange={onReclaimMode} label={p.reclaim_mode === 'live' ? '实际删除（会真删）' : '仅模拟（不删除）'} />
         </div>
         {#if p.reclaim_mode === 'live'}
-          <p class="mt-2 text-[0.7rem] text-[var(--color-danger)]">⚠ 已启用实盘删除，请确认你的保留规则正确无误。</p>
+          <p class="mt-2 text-[0.7rem] text-[var(--color-danger)]">⚠ 已开启实际删除，请确认你的保留规则正确无误。</p>
         {/if}
       </div>
 

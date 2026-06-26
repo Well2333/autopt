@@ -83,6 +83,10 @@ export interface SchemaField {
   type: string;
   desc: string;
   example: string;
+  /** 值单位提示："secs" | "bytes" | "gib" | "count" | "" */
+  unit?: string;
+  /** 有限取值集合（如 bool、折扣枚举），前端渲染为下拉 */
+  options?: string[];
 }
 
 export interface RulesSchema {

@@ -10,7 +10,17 @@
 
   let payload = $state<RulesPayload | null>(null);
   let schema = $state<RulesSchema | null>(null);
+  let siteIds = $state<string[]>([]);
   let loading = $state(true);
+
+  // 把已配置的站点 id 注入 site_id 字段，作为下拉选项（避免手输出错）。
+  const enrichedFields = $derived(
+    schema
+      ? schema.fields.map((f) =>
+          f.name === 'site_id' && siteIds.length ? { ...f, options: siteIds } : f
+        )
+      : []
+  );
   let saving = $state(false);
   let error = $state<string | null>(null);
 
@@ -23,7 +33,10 @@
   async function load() {
     loading = true;
     try {
-      [payload, schema] = await Promise.all([api.rules(), api.rulesSchema()]);
+      const [p, s, cfg] = await Promise.all([api.rules(), api.rulesSchema(), api.config()]);
+      payload = p;
+      schema = s;
+      siteIds = (cfg.sites ?? []).map((x: { id: string }) => x.id);
       error = null;
     } catch (e) {
       error = e instanceof Error ? e.message : '加载失败';
@@ -54,9 +67,14 @@
   }
   function addRule() {
     if (!activeSet || !schema) return;
+    const hasSizeGb = schema.fields.some((f) => f.name === 'size_gb');
     const blank: Rule = {
       name: `规则 ${activeSet.rules.length + 1}`,
-      conditions: [{ field: schema.fields[0]?.name ?? 'size_gb', op: 'lt', value: '' }],
+      conditions: [
+        hasSizeGb
+          ? { field: 'size_gb', op: 'lt', value: '' }
+          : { field: schema.fields[0]?.name ?? 'size_gb', op: 'eq', value: '' },
+      ],
       combine: 'and',
       rhai: null,
       enabled: true,
@@ -93,7 +111,7 @@
       }
       dryResult = res.sample;
     } catch (e) {
-      dryError = e instanceof ApiError ? (e.body || e.message) : '干跑失败';
+      dryError = e instanceof ApiError ? (e.body || e.message) : '试运行失败';
     } finally {
       dryLoading = false;
     }
@@ -102,7 +120,7 @@
 
 <PageHeader title="规则" subtitle="编辑准入与保留规则 · 支持结构化条件与 Rhai 表达式">
   {#snippet actions()}
-    <button class="btn btn-ghost" onclick={() => runDry('set')} disabled={!payload || dryLoading}>干跑当前规则集</button>
+    <button class="btn btn-ghost" onclick={() => runDry('set')} disabled={!payload || dryLoading}>试运行当前规则集</button>
     <button class="btn btn-primary" onclick={save} disabled={!payload || saving}>
       {saving ? '保存中…' : '保存规则'}
     </button>
@@ -149,7 +167,7 @@
           {#each activeSet.rules as rule, i (i)}
             <RuleEditor
               {rule}
-              fields={schema.fields}
+              fields={enrichedFields}
               index={i}
               onchange={(r) => updateRule(i, r)}
               onremove={() => removeRule(i)}

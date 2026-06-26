@@ -24,3 +24,6 @@ node_modules/
 /web/dist/
 /web/.svelte-kit/
 *.log
+
+# 用户拖入的临时截图
+*_d.png

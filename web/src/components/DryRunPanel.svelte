@@ -17,7 +17,7 @@
   <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] px-4 py-3">
     <div class="flex items-center gap-2">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--color-teal)" stroke-width="2" stroke-linecap="round"><path d="M9 11l3 3 8-8M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-      <h3 class="text-sm font-bold">干跑预览</h3>
+      <h3 class="text-sm font-bold">试运行预览（匹配测试）</h3>
     </div>
     {#if result}
       <span class="num text-xs text-[var(--color-ink-faint)]">
@@ -36,8 +36,8 @@
   {:else if !result}
     <div class="flex flex-col items-center gap-2 px-4 py-10 text-center text-sm text-[var(--color-ink-faint)]">
       <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-      <p>点击「干跑预览」对站点实时种子列表试运行规则</p>
-      <p class="text-[0.7rem]">只读操作，不会下载或删除任何内容</p>
+      <p>点击「试运行」用站点实时种子列表测试规则会命中哪些</p>
+      <p class="text-[0.7rem]">只是预览匹配结果，不会下载或删除任何内容</p>
     </div>
   {:else if result.length === 0}
     <div class="px-4 py-10 text-center text-sm text-[var(--color-ink-faint)]">站点未返回任何样本种子</div>

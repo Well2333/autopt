@@ -15,6 +15,12 @@
     if (e.key === 'Escape') onclose();
   }
 
+  // 把弹窗挂到 <body>，避免被有 transform 的页面容器（.fade-up）劫持 position:fixed 的定位。
+  function portal(node: HTMLElement) {
+    document.body.appendChild(node);
+    return { destroy: () => node.remove() };
+  }
+
   const accent = $derived(
     tone === 'danger' ? 'var(--color-danger)' : tone === 'warn' ? 'var(--color-warn)' : 'var(--color-amber)'
   );
@@ -24,6 +30,7 @@
 
 {#if open}
   <div
+    use:portal
     class="fixed inset-0 z-[100] flex items-center justify-center p-4"
     role="dialog"
     aria-modal="true"

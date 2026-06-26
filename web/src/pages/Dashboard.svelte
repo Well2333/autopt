@@ -56,9 +56,9 @@
   <!-- status badges -->
   <div class="mb-4 flex flex-wrap items-center gap-2">
     {#if data.reclaim_mode === 'dry_run'}
-      <Badge tone="info" dot>回收模式 · 干跑 (DRY-RUN)</Badge>
+      <Badge tone="info" dot>回收 · 仅模拟（不会删除）</Badge>
     {:else}
-      <Badge tone="danger" dot>回收模式 · 实盘 (LIVE)</Badge>
+      <Badge tone="danger" dot>回收 · 实际删除（会真删）</Badge>
     {/if}
     {#if data.auto_download}
       <Badge tone="teal" dot>自动下载 · 开启</Badge>
