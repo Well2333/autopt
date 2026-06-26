@@ -61,7 +61,6 @@
       allow_break_hnr: false,
       objective: 'balanced',
       eviction: 'preserve_large',
-      reclaim_timing: 'on_pressure',
       max_add_per_cycle: 5,
       enabled: true,
       downloaders: [],

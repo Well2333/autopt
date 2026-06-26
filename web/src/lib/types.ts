@@ -7,7 +7,6 @@
 // ===== shared enums =====
 export type Objective = 'balanced' | 'max_upload' | 'max_bonus';
 export type Eviction = 'preserve_large' | 'fewest_deletions' | 'min_overshoot';
-export type ReclaimTiming = 'on_pressure' | 'eager_buffer' | 'replace_on_better';
 export type ScopeMode = 'by_tag' | 'by_path' | 'by_tag_and_path' | 'off';
 export type DownloaderKind = 'qbittorrent' | 'transmission';
 
@@ -126,7 +125,6 @@ export interface AccountCfg {
   // scoring
   objective: Objective;
   eviction: Eviction;
-  reclaim_timing: ReclaimTiming;
   max_add_per_cycle: number;
   enabled: boolean;
 

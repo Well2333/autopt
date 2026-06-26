@@ -61,11 +61,6 @@
     { v: 'fewest_deletions', l: '最少删除数' },
     { v: 'min_overshoot', l: '最小超额' },
   ];
-  const timingOpts = [
-    { v: 'on_pressure', l: '空间压力时' },
-    { v: 'eager_buffer', l: '积极预留缓冲' },
-    { v: 'replace_on_better', l: '更优时替换' },
-  ];
   const OBJECTIVE_DESC: Record<string, string> = {
     balanced: '均衡：上传量与魔力值并重，适合多数人。',
     max_upload: '上传量优先：偏好热门、有下载者的种，冲分享率/追上传量。',
@@ -76,15 +71,40 @@
     fewest_deletions: '少删几个：优先删一个大种覆盖所需空间。',
     min_overshoot: '刚好够用：挑「刚好腾够」的组合，最小化误删体量。',
   };
-  const TIMING_DESC: Record<string, string> = {
-    on_pressure: '空间不足才回收：低于「预留空间」时才删。',
-    eager_buffer: '提前留缓冲：始终多留空闲，提前清低价值种。',
-    replace_on_better: '有更好的就替换：用更高价值新种替换现有最低价值种。',
-  };
 
   // ---- rules ----
+  // 规则改动只写入本地草稿，需点击「保存规则」才持久化（避免误操作经即时保存丢失）。
   let ruleTab = $state<'admission' | 'retention'>('admission');
-  const activeSet = $derived(ruleTab === 'admission' ? account.admission_rules : account.retention_rules);
+
+  function rulesSig(a: RuleSet, r: RuleSet): string {
+    return JSON.stringify(a) + '|' + JSON.stringify(r);
+  }
+  function cloneRules(a: AccountCfg): { admission: RuleSet; retention: RuleSet } {
+    return {
+      admission: structuredClone($state.snapshot(a.admission_rules)) as RuleSet,
+      retention: structuredClone($state.snapshot(a.retention_rules)) as RuleSet,
+    };
+  }
+  // svelte-ignore state_referenced_locally
+  let draft = $state(cloneRules(account));
+  // svelte-ignore state_referenced_locally
+  let syncedSig = $state(rulesSig(account.admission_rules, account.retention_rules));
+  // account 的规则在本编辑器外被改动（如重新加载/保存后回写）且本地草稿无未保存改动时，重新同步草稿
+  $effect(() => {
+    const accSig = rulesSig(account.admission_rules, account.retention_rules);
+    if (accSig !== syncedSig) {
+      if (rulesSig(draft.admission, draft.retention) === syncedSig) {
+        draft = cloneRules(account);
+      }
+      syncedSig = accSig;
+    }
+  });
+
+  const activeSet = $derived(ruleTab === 'admission' ? draft.admission : draft.retention);
+  const rulesDirty = $derived(
+    rulesSig(draft.admission, draft.retention) !== rulesSig(account.admission_rules, account.retention_rules),
+  );
+  let savingRules = $state(false);
 
   const enrichedFields = $derived(
     schema
@@ -93,8 +113,24 @@
   );
 
   function updateSet(next: RuleSet) {
-    if (ruleTab === 'admission') patch({ admission_rules: next });
-    else patch({ retention_rules: next });
+    if (ruleTab === 'admission') draft = { ...draft, admission: next };
+    else draft = { ...draft, retention: next };
+  }
+
+  async function saveRules() {
+    if (savingRules) return;
+    savingRules = true;
+    patch({ admission_rules: draft.admission, retention_rules: draft.retention });
+    const ok = await onsavenow();
+    savingRules = false;
+    if (ok) {
+      syncedSig = rulesSig(draft.admission, draft.retention);
+      toasts.ok('规则已保存');
+    }
+  }
+  function revertRules() {
+    draft = cloneRules(account);
+    toasts.ok('已撤销未保存的规则改动');
   }
   function updateRule(i: number, r: Rule) {
     updateSet({ rules: activeSet.rules.map((x, j) => (j === i ? r : x)) });
@@ -149,7 +185,7 @@
 
   async function exportRules() {
     const data = JSON.stringify(
-      { admission_rules: account.admission_rules, retention_rules: account.retention_rules },
+      { admission_rules: draft.admission, retention_rules: draft.retention },
       null,
       2,
     );
@@ -190,14 +226,16 @@
       return;
     }
     if (importMode === 'replace') {
-      patch({ admission_rules: { rules: adm }, retention_rules: { rules: ret } });
+      draft = { admission: { rules: adm }, retention: { rules: ret } };
     } else {
-      patch({
-        admission_rules: { rules: [...account.admission_rules.rules, ...adm] },
-        retention_rules: { rules: [...account.retention_rules.rules, ...ret] },
-      });
+      draft = {
+        admission: { rules: [...draft.admission.rules, ...adm] },
+        retention: { rules: [...draft.retention.rules, ...ret] },
+      };
     }
-    toasts.ok(importMode === 'replace' ? '已覆盖导入规则' : '已追加导入规则');
+    toasts.ok(
+      (importMode === 'replace' ? '已覆盖导入规则' : '已追加导入规则') + '（记得点「保存规则」生效）',
+    );
     importOpen = false;
     importText = '';
   }
@@ -353,19 +391,16 @@
             </select>
             <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{EVICTION_DESC[account.eviction]}</p>
           </Field>
-          <Field label="回收时机 reclaim_timing">
-            <select class="field" value={account.reclaim_timing} onchange={(e) => patch({ reclaim_timing: (e.currentTarget as HTMLSelectElement).value as AccountCfg['reclaim_timing'] })}>
-              {#each timingOpts as o (o.v)}<option value={o.v}>{o.l}</option>{/each}
-            </select>
-            <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{TIMING_DESC[account.reclaim_timing]}</p>
-          </Field>
         </div>
       </section>
 
       <!-- rules -->
       <section class="hairline space-y-4 pt-6">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-info)]">规则</h4>
+          <div class="flex items-center gap-2">
+            <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-info)]">规则</h4>
+            {#if rulesDirty}<Badge tone="warn" dot>未保存</Badge>{/if}
+          </div>
           <div class="flex items-center gap-2">
             <button class="btn btn-ghost btn-xs" onclick={exportRules}>导出</button>
             <button class="btn btn-ghost btn-xs" onclick={() => { importOpen = true; importText = ''; }}>导入</button>
@@ -373,9 +408,25 @@
           </div>
         </div>
 
+        <!-- 规则需显式保存（与其它即时保存的设置不同），防止误操作丢规则 -->
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5"
+          style="border-color:{rulesDirty ? 'rgba(231,185,74,0.45)' : 'var(--color-line)'};background:{rulesDirty ? 'rgba(231,185,74,0.06)' : 'transparent'};">
+          <div class="text-[0.72rem] leading-snug text-[var(--color-ink-dim)]">
+            {#if rulesDirty}规则有未保存的改动——点「保存规则」才会生效（其余设置仍即时保存）。{:else}规则改动需点击保存；其余设置即时自动保存。{/if}
+          </div>
+          <div class="flex items-center gap-2">
+            {#if rulesDirty}
+              <button class="btn btn-ghost btn-xs" onclick={revertRules} disabled={savingRules}>撤销</button>
+            {/if}
+            <button class="btn btn-primary btn-xs" onclick={saveRules} disabled={!rulesDirty || savingRules}>
+              {savingRules ? '保存中…' : '保存规则'}
+            </button>
+          </div>
+        </div>
+
         <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-1">
-          <button class="btn btn-xs {ruleTab === 'admission' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'admission')}>准入 · {account.admission_rules.rules.length}</button>
-          <button class="btn btn-xs {ruleTab === 'retention' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'retention')}>保留 · {account.retention_rules.rules.length}</button>
+          <button class="btn btn-xs {ruleTab === 'admission' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'admission')}>准入 · {draft.admission.rules.length}</button>
+          <button class="btn btn-xs {ruleTab === 'retention' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'retention')}>保留 · {draft.retention.rules.length}</button>
         </div>
 
         <div class="grid gap-4 lg:grid-cols-[1fr_20rem]">
