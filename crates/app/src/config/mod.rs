@@ -283,7 +283,7 @@ fn default_reclaim_interval() -> u64 {
     300
 }
 fn default_max_add() -> u32 {
-    3
+    5
 }
 
 /// 审计事件（可选历史，spec §14）。

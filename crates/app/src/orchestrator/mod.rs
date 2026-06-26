@@ -322,13 +322,18 @@ impl Orchestrator {
 
     /// 启动调度循环。
     pub fn spawn(self: Arc<Self>) {
+        use std::sync::atomic::Ordering;
         let scan = self.clone();
         tokio::spawn(async move {
             loop {
                 let secs = scan.state.config.read().await.prefs.scan_interval_secs.max(30);
+                scan.state.last_scan_at.store(crate::util::now_secs(), Ordering::Relaxed);
                 if let Err(e) = scan.scan_cycle().await {
                     scan.state.log("error", format!("扫描周期出错: {e}"));
                 }
+                scan.state
+                    .next_scan_at
+                    .store(crate::util::now_secs() + secs as i64, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
         });
@@ -336,9 +341,14 @@ impl Orchestrator {
         tokio::spawn(async move {
             loop {
                 let secs = reclaim.state.config.read().await.prefs.reclaim_interval_secs.max(30);
+                reclaim.state.last_reclaim_at.store(crate::util::now_secs(), Ordering::Relaxed);
                 if let Err(e) = reclaim.reclaim_cycle().await {
                     reclaim.state.log("error", format!("回收周期出错: {e}"));
                 }
+                reclaim
+                    .state
+                    .next_reclaim_at
+                    .store(crate::util::now_secs() + secs as i64, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
         });

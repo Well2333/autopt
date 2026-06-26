@@ -94,6 +94,7 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
             "capacity_cap": cfg.prefs.capacity_cap,
         }));
     }
+    use std::sync::atomic::Ordering;
     Ok(Json(json!({
         "profile": profile,
         "pools": pools,
@@ -102,6 +103,17 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
         "uploaded_total": uploaded_total,
         "reclaim_mode": cfg.prefs.reclaim_mode,
         "auto_download": cfg.prefs.auto_download,
+        "server_now": crate::util::now_secs(),
+        "scan": {
+            "last": st.last_scan_at.load(Ordering::Relaxed),
+            "next": st.next_scan_at.load(Ordering::Relaxed),
+            "interval_secs": cfg.prefs.scan_interval_secs,
+        },
+        "reclaim": {
+            "last": st.last_reclaim_at.load(Ordering::Relaxed),
+            "next": st.next_reclaim_at.load(Ordering::Relaxed),
+            "interval_secs": cfg.prefs.reclaim_interval_secs,
+        },
     })))
 }
 

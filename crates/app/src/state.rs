@@ -35,6 +35,11 @@ pub struct Inner {
     pub tg_listener: tokio::sync::Mutex<Option<crate::telegram::TgListenerHandle>>,
     /// 当前临时隧道句柄。
     pub tg_tunnel: tokio::sync::Mutex<Option<crate::telegram::TunnelHandle>>,
+    /// 各后台任务的上次 / 下次运行时间（unix 秒，0=未知），供主页展示。
+    pub last_scan_at: std::sync::atomic::AtomicI64,
+    pub next_scan_at: std::sync::atomic::AtomicI64,
+    pub last_reclaim_at: std::sync::atomic::AtomicI64,
+    pub next_reclaim_at: std::sync::atomic::AtomicI64,
 }
 
 impl std::ops::Deref for AppState {
@@ -62,6 +67,10 @@ impl AppState {
             pairing: RwLock::new(std::collections::HashMap::new()),
             tg_listener: tokio::sync::Mutex::new(None),
             tg_tunnel: tokio::sync::Mutex::new(None),
+            last_scan_at: std::sync::atomic::AtomicI64::new(0),
+            next_scan_at: std::sync::atomic::AtomicI64::new(0),
+            last_reclaim_at: std::sync::atomic::AtomicI64::new(0),
+            next_reclaim_at: std::sync::atomic::AtomicI64::new(0),
         }));
         Ok(st)
     }
