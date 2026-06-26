@@ -54,7 +54,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/config", get(get_config))
         .route("/api/prefs", put(put_prefs))
         .route("/api/network", put(put_network))
-        .route("/api/notifications/telegram/tunnel", get(tunnel_status))
+        .route("/api/notifications/telegram/tunnel", get(tunnel_status).post(create_tunnel_ep))
         .route("/api/sites", post(upsert_site))
         .route("/api/downloaders", post(upsert_downloader))
         .route("/api/downloaders/:id/adopt", post(adopt))
@@ -444,6 +444,11 @@ async fn put_network(
     st.rebuild_notifiers().await;
     st.log("info", "网络/代理配置已更新");
     Ok(Json(json!({"ok": true})))
+}
+
+async fn create_tunnel_ep(State(st): State<AppState>) -> R<Json<Value>> {
+    let (url, ttl) = crate::telegram::create_tunnel(&st).await?;
+    Ok(Json(json!({"url": url, "ttl_secs": ttl})))
 }
 
 async fn tunnel_status(State(st): State<AppState>) -> R<Json<Value>> {

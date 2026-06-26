@@ -327,22 +327,42 @@ pub async fn create_tunnel(state: &AppState) -> anyhow::Result<(String, u64)> {
     let program = resolve_cloudflared();
     let mut child = TokioCommand::new(&program)
         .args(["tunnel", "--url", &target, "--no-autoupdate"])
-        .stdout(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| anyhow::anyhow!("无法启动 cloudflared（{program}）: {e}"))?;
 
+    use tokio::io::{AsyncBufReadExt, BufReader};
     let stderr = child
         .stderr
         .take()
         .ok_or_else(|| anyhow::anyhow!("无法读取 cloudflared 输出"))?;
-    let url = read_url(stderr, Duration::from_secs(30)).await?;
+    let mut lines = BufReader::new(stderr).lines();
+
+    // 读到链接为止（限时）。
+    let find = async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(u) = extract_tunnel_url(&line) {
+                return Some(u);
+            }
+        }
+        None
+    };
+    let url = match tokio::time::timeout(Duration::from_secs(30), find).await {
+        Ok(Some(u)) => u,
+        Ok(None) => anyhow::bail!("cloudflared 退出前未输出链接"),
+        Err(_) => anyhow::bail!("cloudflared 超时未输出链接"),
+    };
 
     let ttl = TUNNEL_TTL_SECS;
+    // 关键：持续排空 cloudflared 的输出，否则管道写满/读端关闭会让其崩溃；
+    // 同时在 TTL 到点后杀掉进程。
     let kill = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(ttl)).await;
-        let _ = child.kill().await;
+        tokio::select! {
+            _ = async { while let Ok(Some(_)) = lines.next_line().await {} } => {}
+            _ = tokio::time::sleep(Duration::from_secs(ttl)) => { let _ = child.kill().await; }
+        }
     });
     *state.tg_tunnel.lock().await = Some(TunnelHandle {
         url: url.clone(),
@@ -399,27 +419,6 @@ fn extract_embedded_cloudflared(dest: &str) -> Option<String> {
         std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).ok();
     }
     Some(dest.to_string())
-}
-
-async fn read_url<R>(reader: R, dur: Duration) -> anyhow::Result<String>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut lines = BufReader::new(reader).lines();
-    let fut = async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(u) = extract_tunnel_url(&line) {
-                return Some(u);
-            }
-        }
-        None
-    };
-    match tokio::time::timeout(dur, fut).await {
-        Ok(Some(u)) => Ok(u),
-        Ok(None) => anyhow::bail!("未从 cloudflared 输出解析到链接"),
-        Err(_) => anyhow::bail!("cloudflared 超时未输出链接"),
-    }
 }
 
 #[cfg(test)]

@@ -96,8 +96,8 @@ pub struct Prefs {
     pub category: Option<String>,
     #[serde(default = "yes")]
     pub paused_on_add: bool,
-    /// 是否自动加种（默认关：仅记录候选，避免意外占用下载器）。
-    #[serde(default)]
+    /// 是否自动加种。autopt 的核心功能，**默认开启**；关闭则只在日志/通知列出候选、不实际加种。
+    #[serde(default = "yes")]
     pub auto_download: bool,
     /// 每轮最多加种数。
     #[serde(default = "default_max_add")]
@@ -129,7 +129,7 @@ impl Default for Prefs {
             save_path: None,
             category: None,
             paused_on_add: true,
-            auto_download: false,
+            auto_download: true,
             max_add_per_cycle: default_max_add(),
             scan_interval_secs: default_scan_interval(),
             monitor_interval_secs: default_monitor_interval(),
