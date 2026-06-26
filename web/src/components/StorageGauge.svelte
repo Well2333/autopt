@@ -1,61 +1,65 @@
 <script lang="ts">
-  import type { PoolStatus } from '../lib/types';
+  import type { DashboardDownloader } from '../lib/types';
   import { fmtBytes } from '../lib/format';
 
-  interface Props { pool: PoolStatus; delay?: number; }
-  let { pool, delay = 0 }: Props = $props();
+  interface Props { dl: DashboardDownloader; }
+  let { dl }: Props = $props();
 
-  // Total reference = free + used_by_autopt (what's observable). capacity_cap is the
+  const free = $derived(dl.free); // may be null (unknown)
+  // Total reference = free + used (what's observable). capacity_cap is the
   // self-imposed ceiling autopt won't exceed.
-  const total = $derived(Math.max(pool.free + pool.used_by_autopt, 1));
-  const usedPct = $derived((pool.used_by_autopt / total) * 100);
-  const freePct = $derived((pool.free / total) * 100);
-  // cap marker position relative to total (may exceed 100% -> clamp)
+  const total = $derived(Math.max((free ?? 0) + dl.used, 1));
+  const usedPct = $derived(free == null ? 0 : (dl.used / total) * 100);
+  const freePct = $derived(free == null ? 0 : ((free ?? 0) / total) * 100);
   const capPct = $derived(
-    pool.capacity_cap != null ? Math.min((pool.capacity_cap / total) * 100, 100) : null
+    free != null && dl.capacity_cap != null ? Math.min((dl.capacity_cap / total) * 100, 100) : null,
   );
   const capUsedPct = $derived(
-    pool.capacity_cap != null && pool.capacity_cap > 0
-      ? (pool.used_by_autopt / pool.capacity_cap) * 100
-      : null
+    dl.capacity_cap != null && dl.capacity_cap > 0 ? (dl.used / dl.capacity_cap) * 100 : null,
   );
 </script>
 
-<div class="panel fade-up p-5" style="animation-delay:{delay}ms;">
-  <div class="flex items-center justify-between">
+<div class="rounded-lg border border-[var(--color-line)] p-4">
+  <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex items-center gap-2">
-      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--color-amber)" stroke-width="2" stroke-linecap="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
-      <h3 class="text-sm font-bold">下载器 · <span class="num">{pool.name}</span></h3>
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="var(--color-amber)" stroke-width="2" stroke-linecap="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+      <h4 class="text-sm font-bold"><span class="num">{dl.id}</span></h4>
+      <span class="num text-[0.65rem] text-[var(--color-ink-faint)]">权重 {dl.weight}</span>
     </div>
-    {#if capUsedPct != null}
-      <span class="num text-xs text-[var(--color-ink-faint)]">占用上限 {capUsedPct.toFixed(1)}%</span>
-    {/if}
+    <div class="num flex items-center gap-2 text-[0.65rem] text-[var(--color-ink-faint)]">
+      <span>{dl.count} 个</span>
+      {#if capUsedPct != null}<span>· 占用上限 {capUsedPct.toFixed(1)}%</span>{/if}
+    </div>
   </div>
 
   <!-- stacked bar -->
-  <div class="relative mt-4 h-5 w-full overflow-hidden rounded-md bg-[var(--color-void)] ring-1 ring-inset ring-[var(--color-line)]">
-    <div class="absolute inset-y-0 left-0 transition-[width] duration-700" style="width:{usedPct}%;background:linear-gradient(90deg,var(--color-amber),var(--color-amber-soft));"></div>
-    <div class="absolute inset-y-0 transition-[width,left] duration-700" style="left:{usedPct}%;width:{freePct}%;background:repeating-linear-gradient(135deg, var(--color-line-soft) 0 6px, var(--color-panel) 6px 12px);"></div>
-    {#if capPct != null && capPct < 100}
-      <div class="absolute inset-y-0 w-0.5" style="left:{capPct}%;background:var(--color-teal);box-shadow:0 0 6px var(--color-teal);" title="autopt 容量上限"></div>
+  <div class="relative mt-3 h-4 w-full overflow-hidden rounded-md bg-[var(--color-void)] ring-1 ring-inset ring-[var(--color-line)]">
+    {#if free == null}
+      <div class="absolute inset-0" style="background:repeating-linear-gradient(135deg, var(--color-line-soft) 0 6px, var(--color-panel) 6px 12px);"></div>
+    {:else}
+      <div class="absolute inset-y-0 left-0 transition-[width] duration-700" style="width:{usedPct}%;background:linear-gradient(90deg,var(--color-amber),var(--color-amber-soft));"></div>
+      <div class="absolute inset-y-0 transition-[width,left] duration-700" style="left:{usedPct}%;width:{freePct}%;background:repeating-linear-gradient(135deg, var(--color-line-soft) 0 6px, var(--color-panel) 6px 12px);"></div>
+      {#if capPct != null && capPct < 100}
+        <div class="absolute inset-y-0 w-0.5" style="left:{capPct}%;background:var(--color-teal);box-shadow:0 0 6px var(--color-teal);" title="autopt 容量上限"></div>
+      {/if}
     {/if}
   </div>
 
-  <div class="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-3">
-    <div class="flex items-center gap-2">
-      <span class="h-2.5 w-2.5 rounded-sm" style="background:var(--color-amber);"></span>
-      <span class="text-[var(--color-ink-faint)]">autopt 占用</span>
-      <span class="num ml-auto font-semibold sm:ml-0">{fmtBytes(pool.used_by_autopt)}</span>
+  <div class="num mt-2.5 grid grid-cols-3 gap-2 text-[0.7rem]">
+    <div class="flex items-center gap-1.5">
+      <span class="h-2 w-2 rounded-sm" style="background:var(--color-amber);"></span>
+      <span class="text-[var(--color-ink-faint)]">占用</span>
+      <span class="ml-auto font-semibold">{fmtBytes(dl.used)}</span>
     </div>
-    <div class="flex items-center gap-2">
-      <span class="h-2.5 w-2.5 rounded-sm" style="background:var(--color-line);"></span>
+    <div class="flex items-center gap-1.5">
+      <span class="h-2 w-2 rounded-sm" style="background:var(--color-line);"></span>
       <span class="text-[var(--color-ink-faint)]">空闲</span>
-      <span class="num ml-auto font-semibold sm:ml-0">{fmtBytes(pool.free)}</span>
+      <span class="ml-auto font-semibold">{free == null ? '未知' : fmtBytes(free)}</span>
     </div>
-    <div class="flex items-center gap-2">
-      <span class="h-2.5 w-2.5 rounded-sm" style="background:var(--color-teal);"></span>
-      <span class="text-[var(--color-ink-faint)]">容量上限</span>
-      <span class="num ml-auto font-semibold sm:ml-0">{pool.capacity_cap != null ? fmtBytes(pool.capacity_cap) : '无限制'}</span>
+    <div class="flex items-center gap-1.5">
+      <span class="h-2 w-2 rounded-sm" style="background:var(--color-teal);"></span>
+      <span class="text-[var(--color-ink-faint)]">上限</span>
+      <span class="ml-auto font-semibold">{dl.capacity_cap != null ? fmtBytes(dl.capacity_cap) : '无限'}</span>
     </div>
   </div>
 </div>

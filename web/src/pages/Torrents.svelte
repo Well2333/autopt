@@ -14,7 +14,10 @@
   let error = $state<string | null>(null);
   let query = $state('');
   let filter = $state<'all' | 'protected' | 'hnr' | 'free'>('all');
+  let accountFilter = $state<string>('all');
   let busy = $state(new Set<string>());
+
+  const accounts = $derived([...new Set(all.map((t) => t.account_id))].sort());
 
   let delTarget = $state<ManagedView | null>(null);
   let deleting = $state(false);
@@ -38,7 +41,8 @@
   const filtered = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return all.filter((t) => {
-      if (q && !t.name.toLowerCase().includes(q) && !t.site_id.toLowerCase().includes(q)) return false;
+      if (accountFilter !== 'all' && t.account_id !== accountFilter) return false;
+      if (q && !t.name.toLowerCase().includes(q) && !t.site_id.toLowerCase().includes(q) && !t.account_id.toLowerCase().includes(q) && !t.downloader_id.toLowerCase().includes(q)) return false;
       if (filter === 'protected' && !t.protected) return false;
       if (filter === 'hnr' && t.hnr_satisfied) return false;
       if (filter === 'free' && !t.is_free) return false;
@@ -109,8 +113,14 @@
 <div class="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center">
   <div class="relative flex-1">
     <svg class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--color-ink-faint)" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-    <input class="field !pl-9" placeholder="搜索种子名称或站点…" bind:value={query} />
+    <input class="field !pl-9" placeholder="搜索种子名称 / 站点 / 账号 / 下载器…" bind:value={query} />
   </div>
+  {#if accounts.length > 1}
+    <select class="field !w-auto" bind:value={accountFilter}>
+      <option value="all">全部账号</option>
+      {#each accounts as a (a)}<option value={a}>{a}</option>{/each}
+    </select>
+  {/if}
   <div class="flex gap-1.5 overflow-x-auto">
     {#each filters as f (f.id)}
       <button class="btn btn-xs {filter === f.id ? 'btn-primary' : 'btn-ghost'}" onclick={() => (filter = f.id)}>{f.label}</button>

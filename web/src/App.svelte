@@ -7,9 +7,9 @@
   import Toasts from './components/Toasts.svelte';
   import Dashboard from './pages/Dashboard.svelte';
   import Torrents from './pages/Torrents.svelte';
-  import Rules from './pages/Rules.svelte';
-  import Config from './pages/Config.svelte';
-  import Notifications from './pages/Notifications.svelte';
+  import Accounts from './pages/Accounts.svelte';
+  import SiteTypes from './pages/SiteTypes.svelte';
+  import Global from './pages/Global.svelte';
 
   let logOpen = $state(false);
 
@@ -17,7 +17,7 @@
     events.connect();
   });
 
-  const PAGES = { dashboard: Dashboard, torrents: Torrents, rules: Rules, config: Config, notifications: Notifications };
+  const PAGES = { dashboard: Dashboard, torrents: Torrents, accounts: Accounts, 'site-types': SiteTypes, global: Global };
   const Current = $derived(PAGES[router.current]);
   const logCount = $derived(events.logs.length);
 </script>

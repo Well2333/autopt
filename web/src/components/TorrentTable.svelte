@@ -19,8 +19,8 @@
     <table class="w-full border-collapse text-sm">
       <thead>
         <tr class="border-b border-[var(--color-line)] text-left">
-          {#each ['名称', '大小', '状态', '已做种', '分享率', '上传量', 'HnR', '保护', ''] as h, i (i)}
-            <th class="lbl whitespace-nowrap px-3 py-3 font-semibold" class:text-right={i >= 1 && i <= 5}>{h}</th>
+          {#each ['名称', '账号 / 下载器', '大小', '状态', '已做种', '分享率', '上传量', 'HnR', '保护', ''] as h, i (i)}
+            <th class="lbl whitespace-nowrap px-3 py-3 font-semibold" class:text-right={i >= 2 && i <= 6}>{h}</th>
           {/each}
         </tr>
       </thead>
@@ -37,6 +37,7 @@
                 {#if t.upload_speed > 0}<span style="color:var(--color-amber)">↑ {fmtRate(t.upload_speed)}</span>{/if}
               </div>
             </td>
+            <td class="num whitespace-nowrap px-3 py-3 text-xs text-[var(--color-ink-dim)]">{t.account_id} / {t.downloader_id}</td>
             <td class="num whitespace-nowrap px-3 py-3 text-right">{fmtGiB(t.size_gb)}</td>
             <td class="px-3 py-3 text-right"><Badge tone={sm.tone}>{sm.label}</Badge></td>
             <td class="num whitespace-nowrap px-3 py-3 text-right">{fmtDuration(t.seeding_secs)}</td>
@@ -73,7 +74,7 @@
         <div class="min-w-0 flex-1">
           <div class="break-words text-sm font-semibold leading-snug">{t.name}</div>
           <div class="num mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.68rem] text-[var(--color-ink-faint)]">
-            <span>{t.site_id}</span>
+            <span>{t.account_id} / {t.downloader_id}</span>
             {#if t.is_free}<span style="color:var(--color-teal)">FREE</span>{/if}
             {#if t.upload_speed > 0}<span style="color:var(--color-amber)">↑ {fmtRate(t.upload_speed)}</span>{/if}
           </div>

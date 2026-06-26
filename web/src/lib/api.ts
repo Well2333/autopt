@@ -1,16 +1,14 @@
 import type {
   Dashboard,
   ManagedView,
-  RulesPayload,
   RulesSchema,
   DryRunResult,
   Config,
-  Prefs,
   RuleSet,
   AuditEntry,
   NotifySchema,
-  NotifyConfig,
-  NetworkConfig,
+  CronPreview,
+  ReclaimPreviewItem,
 } from './types';
 
 export class ApiError extends Error {
@@ -32,7 +30,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
       ...init,
     });
-  } catch (e) {
+  } catch {
     throw new ApiError(0, '网络错误，无法连接到后端');
   }
   const text = await res.text();
@@ -48,10 +46,15 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  // dashboard
+  // ===== config (THE single config read/write) =====
+  config: () => req<Config>('/config'),
+  saveConfig: (cfg: Config) =>
+    req<void>('/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+
+  // ===== dashboard =====
   dashboard: () => req<Dashboard>('/dashboard'),
 
-  // torrents
+  // ===== torrents =====
   torrents: () => req<ManagedView[]>('/torrents'),
   protect: (hash: string) =>
     req<void>(`/torrents/${encodeURIComponent(hash)}/protect`, { method: 'POST' }),
@@ -60,50 +63,46 @@ export const api = {
   deleteTorrent: (hash: string) =>
     req<void>(`/torrents/${encodeURIComponent(hash)}/delete?confirm=true`, { method: 'POST' }),
 
-  // rules
-  rules: () => req<RulesPayload>('/rules'),
+  // ===== rules (schema unchanged; dry-run is account-scoped) =====
   rulesSchema: () => req<RulesSchema>('/rules/schema'),
-  saveRules: (payload: RulesPayload) =>
-    req<void>('/rules', { method: 'PUT', body: JSON.stringify(payload) }),
-  dryRunRhai: (rhai: string) =>
-    req<DryRunResult>('/rules/dry-run', { method: 'POST', body: JSON.stringify({ rhai }) }),
-  dryRunRuleSet: (ruleset: RuleSet) =>
-    req<DryRunResult>('/rules/dry-run', { method: 'POST', body: JSON.stringify({ ruleset }) }),
+  dryRunRuleSet: (account: string, ruleset: RuleSet) =>
+    req<DryRunResult>('/rules/dry-run', {
+      method: 'POST',
+      body: JSON.stringify({ account, ruleset }),
+    }),
+  dryRunRhai: (account: string, rhai: string) =>
+    req<DryRunResult>('/rules/dry-run', {
+      method: 'POST',
+      body: JSON.stringify({ account, rhai }),
+    }),
 
-  // config
-  config: () => req<Config>('/config'),
-  savePrefs: (prefs: Prefs) =>
-    req<void>('/prefs', { method: 'PUT', body: JSON.stringify(prefs) }),
-  saveSite: (site: {
-    id: string;
-    kind: string;
-    api_key?: string;
-    base?: string | null;
-    enabled: boolean;
-  }) => req<void>('/sites', { method: 'POST', body: JSON.stringify(site) }),
-  saveDownloader: (dl: {
-    id: string;
-    kind: string;
-    name: string;
-    url: string;
-    username: string;
-    password?: string;
-    enabled: boolean;
-  }) => req<void>('/downloaders', { method: 'POST', body: JSON.stringify(dl) }),
-  adopt: (id: string) =>
-    req<void>(`/downloaders/${encodeURIComponent(id)}/adopt`, { method: 'POST' }),
+  // ===== scan =====
+  scanRun: (account?: string) =>
+    req<{ ok: boolean; added: number }>(
+      account ? `/scan/run?account=${encodeURIComponent(account)}` : '/scan/run',
+      { method: 'POST' },
+    ),
 
-  // scan / run-now
-  scanRun: () => req<{ ok: boolean; added: number }>('/scan/run', { method: 'POST' }),
+  // ===== cron preview =====
+  cronPreview: (expr: string) =>
+    req<CronPreview>(`/cron/preview?expr=${encodeURIComponent(expr)}`),
 
-  // audit
+  // ===== adopt (account/downloader scoped) =====
+  adopt: (accountId: string, downloaderId: string) =>
+    req<{ ok: boolean; adopted: number }>(
+      `/accounts/${encodeURIComponent(accountId)}/downloaders/${encodeURIComponent(downloaderId)}/adopt`,
+      { method: 'POST' },
+    ),
+
+  // ===== reclaim preview =====
+  reclaimPreview: (account: string) =>
+    req<ReclaimPreviewItem[]>(`/reclaim/preview?account=${encodeURIComponent(account)}`),
+
+  // ===== audit =====
   audit: () => req<AuditEntry[]>('/audit'),
 
-  // notifications
+  // ===== notifications =====
   notifySchema: () => req<NotifySchema>('/notifications/schema'),
-  notifications: () => req<NotifyConfig>('/notifications'),
-  saveNotifications: (cfg: NotifyConfig) =>
-    req<void>('/notifications', { method: 'PUT', body: JSON.stringify(cfg) }),
   testChannel: (channel_id: string) =>
     req<void>('/notifications/test', { method: 'POST', body: JSON.stringify({ channel_id }) }),
 
@@ -121,10 +120,6 @@ export const api = {
     req<{ active: boolean; url?: string; expires_at?: number }>(
       '/notifications/telegram/tunnel',
     ),
-
-  // network / proxy
-  saveNetwork: (net: NetworkConfig) =>
-    req<void>('/network', { method: 'PUT', body: JSON.stringify(net) }),
 };
 
 export const EVENTS_URL = BASE + '/events';

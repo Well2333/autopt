@@ -5,11 +5,14 @@
     open: boolean;
     title: string;
     tone?: 'default' | 'danger' | 'warn';
+    size?: 'md' | 'lg' | 'xl';
     onclose: () => void;
     children: Snippet;
     footer?: Snippet;
   }
-  let { open, title, tone = 'default', onclose, children, footer }: Props = $props();
+  let { open, title, tone = 'default', size = 'md', onclose, children, footer }: Props = $props();
+
+  const maxW = $derived(size === 'xl' ? 'max-w-3xl' : size === 'lg' ? 'max-w-2xl' : 'max-w-lg');
 
   function onkey(e: KeyboardEvent) {
     if (e.key === 'Escape') onclose();
@@ -42,14 +45,14 @@
       onclick={onclose}
     ></button>
     <div
-      class="panel scale-in relative w-full max-w-lg overflow-hidden shadow-2xl"
+      class="panel scale-in relative flex max-h-[90vh] w-full {maxW} flex-col overflow-hidden shadow-2xl"
       style="border-top: 3px solid {accent};"
     >
       <header class="flex items-center justify-between px-5 py-4">
         <h3 class="text-base font-bold tracking-tight">{title}</h3>
         <button class="btn btn-ghost btn-xs" onclick={onclose} aria-label="关闭">✕</button>
       </header>
-      <div class="hairline px-5 py-4 text-sm leading-relaxed text-[var(--color-ink-dim)]">
+      <div class="hairline flex-1 overflow-y-auto px-5 py-4 text-sm leading-relaxed text-[var(--color-ink-dim)]">
         {@render children()}
       </div>
       {#if footer}

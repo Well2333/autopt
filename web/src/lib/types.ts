@@ -1,66 +1,20 @@
-// ===== Dashboard =====
-export interface PoolStatus {
-  name: string;
-  free: number;
-  used_by_autopt: number;
-  capacity_cap: number | null;
-}
+// ============================================================
+// autopt v2 — account-centric data model
+// 3 levels: Global (infra) → Site-types (per-kind defaults) → Accounts (养号 core),
+// each account OWNS nested downloaders.
+// ============================================================
 
-export interface ProfileStatus {
-  uploaded: number;
-  downloaded: number;
-  ratio: number;
-  bonus: number;
-}
+// ===== shared enums =====
+export type ReclaimMode = 'dry_run' | 'live';
+export type Objective = 'balanced' | 'max_upload' | 'max_bonus';
+export type Eviction = 'preserve_large' | 'fewest_deletions' | 'min_overshoot';
+export type ReclaimTiming = 'on_pressure' | 'eager_buffer' | 'replace_on_better';
+export type ScopeMode = 'by_tag' | 'by_path' | 'by_tag_and_path' | 'off';
+export type DownloaderKind = 'qbittorrent' | 'transmission';
 
-export interface TaskTiming {
-  /** unix secs, 0 = unknown / not yet run */
-  last: number;
-  /** unix secs, 0 = unknown */
-  next: number;
-  interval_secs: number;
-}
-
-export interface Dashboard {
-  auto_download: boolean;
-  managed_count: number;
-  pools: PoolStatus[];
-  profile: ProfileStatus;
-  reclaim_mode: ReclaimMode;
-  uploaded_total: number;
-  used_by_autopt: number;
-  /** unix secs (server clock) */
-  server_now?: number;
-  scan?: TaskTiming;
-  reclaim?: TaskTiming;
-}
-
-// ===== Torrents =====
-export interface ManagedView {
-  info_hash: string;
-  torrent_id: string;
-  site_id: string;
-  name: string;
-  save_path: string;
-  state: string;
-  size_bytes: number;
-  size_gb: number;
-  uploaded_bytes: number;
-  upload_speed: number;
-  upload_per_gb: number;
-  ratio: number;
-  target_ratio: number;
-  seeding_secs: number;
-  min_seed_secs: number;
-  idle_secs: number;
-  seeders: number;
-  leechers: number;
-  is_free: boolean;
-  discount: string;
-  free_remaining_secs: number;
-  hnr_satisfied: boolean;
-  protected: boolean;
-  site_extra: Record<string, unknown>;
+export interface ManagementScope {
+  mode: ScopeMode;
+  prefixes?: string[];
 }
 
 // ===== Rules =====
@@ -83,11 +37,6 @@ export interface Rule {
 
 export interface RuleSet {
   rules: Rule[];
-}
-
-export interface RulesPayload {
-  admission_rules: RuleSet;
-  retention_rules: RuleSet;
 }
 
 export interface SchemaField {
@@ -122,61 +71,77 @@ export interface DryRunResult {
   sample: DryRunSample[];
 }
 
-// ===== Config =====
-export type ReclaimMode = 'dry_run' | 'live';
-export type Objective = 'balanced' | 'max_upload' | 'max_bonus';
-export type Eviction = 'preserve_large' | 'fewest_deletions' | 'min_overshoot';
-export type ReclaimTiming = 'on_pressure' | 'eager_buffer' | 'replace_on_better';
-export type ScopeMode = 'by_tag' | 'by_path' | 'by_tag_and_path' | 'off';
-
-export interface ManagementScope {
-  mode: ScopeMode;
-  prefixes?: string[];
+// ===== Config: Downloader (nested in account) =====
+export interface DownloaderCfg {
+  id: string;
+  kind: DownloaderKind;
+  url: string;
+  username: string;
+  /** redacted marker; plaintext `password` is sent only on change */
+  has_password?: boolean;
+  /** plaintext, only present when the user enters a new secret */
+  password?: string;
+  capacity_cap: number | null;
+  save_path: string | null;
+  category: string | null;
+  management_scope: ManagementScope;
+  weight: number;
+  reserve_bytes: number;
+  buffer_bytes: number;
+  auto_download: boolean;
+  reclaim_mode: ReclaimMode;
+  paused_on_add: boolean;
+  adopt_existing_on_first_attach: boolean;
+  enabled: boolean;
 }
 
-export interface Prefs {
+// ===== Config: Account (the core 养号 unit) =====
+export interface AccountCfg {
+  id: string;
+  kind: string;
+  /** redacted marker; plaintext `api_key` sent only on change */
+  has_api_key?: boolean;
+  /** plaintext, only present when the user enters a new key */
+  api_key?: string;
+
+  // schedule — null = inherit site-type default
+  scan_cron: string | null;
+  reclaim_cron: string | null;
+  monitor_cron: string | null;
+
+  admission_rules: RuleSet;
+  retention_rules: RuleSet;
+
+  // HnR — null = inherit site-type default
+  min_seed_secs: number | null;
+  target_ratio: number | null;
+  allow_break_hnr: boolean;
+
+  // scoring
   objective: Objective;
   eviction: Eviction;
   reclaim_timing: ReclaimTiming;
-  reclaim_mode: ReclaimMode;
-  management_scope: ManagementScope;
-  adopt_existing_on_first_attach: boolean;
-  reserve_bytes: number;
-  buffer_bytes: number;
-  capacity_cap: number | null;
-  min_seed_secs: number;
-  target_ratio: number;
-  allow_break_hnr: boolean;
-  save_path: string | null;
-  category: string | null;
-  paused_on_add: boolean;
-  auto_download: boolean;
   max_add_per_cycle: number;
-  scan_interval_secs: number;
-  monitor_interval_secs: number;
-  reclaim_interval_secs: number;
+  enabled: boolean;
+
   weights_override?: unknown;
-  [key: string]: unknown;
+
+  downloaders: DownloaderCfg[];
 }
 
-export interface SiteCfg {
-  id: string;
+// ===== Config: Site-type (per-kind defaults) =====
+export interface SiteTypeCfg {
   kind: string;
-  base: string | null;
-  enabled: boolean;
-  has_key: boolean;
+  api_base: string | null;
+  scan_cron: string;
+  reclaim_cron: string;
+  monitor_cron: string;
+  hnr_min_seed_secs: number;
+  hnr_target_ratio: number;
+  use_proxy: boolean;
 }
 
-export interface DownloaderCfg {
-  id: string;
-  kind: string;
-  name: string;
-  url: string;
-  username: string;
-  enabled: boolean;
-  has_password: boolean;
-}
-
+// ===== Config: Global =====
 export interface NetworkScopes {
   telegram: boolean;
   site: boolean;
@@ -192,16 +157,142 @@ export interface NetworkConfig {
   scopes: NetworkScopes;
 }
 
-export interface Config {
-  sites: SiteCfg[];
-  downloaders: DownloaderCfg[];
-  prefs: Prefs;
-  network: NetworkConfig;
+export interface TunnelConfig {
+  named_hostname: string;
+  /** redacted marker; plaintext `named_token` sent only on change */
+  has_named_token?: boolean;
+  /** plaintext, only present when the user enters a new token */
+  named_token?: string;
 }
 
-// ===== Notifications =====
 export type Severity = 'info' | 'warning' | 'error';
 
+export interface NotifyChannel {
+  id: string;
+  kind: string;
+  enabled: boolean;
+  settings: Record<string, unknown>;
+}
+
+export interface NotifyEventRule {
+  enabled: boolean;
+  channels: string[];
+  min_severity: Severity;
+  title_template?: string | null;
+  body_template?: string | null;
+}
+
+export interface NotifyConfig {
+  enabled: boolean;
+  channels: NotifyChannel[];
+  events: Record<string, NotifyEventRule>;
+  summary_interval_secs: number;
+}
+
+export interface GlobalConfig {
+  network: NetworkConfig;
+  notifications: NotifyConfig;
+  tunnel: TunnelConfig;
+}
+
+// ===== Top-level config =====
+export interface Config {
+  global: GlobalConfig;
+  site_types: SiteTypeCfg[];
+  accounts: AccountCfg[];
+  same_ip_warnings: string[];
+}
+
+// ===== Dashboard =====
+export interface ProfileStatus {
+  uploaded: number;
+  downloaded: number;
+  ratio: number;
+  bonus: number;
+}
+
+export interface DashboardDownloader {
+  id: string;
+  free: number | null;
+  used: number;
+  count: number;
+  capacity_cap: number | null;
+  weight: number;
+  reclaim_mode: string;
+  auto_download: boolean;
+}
+
+export interface DashboardTaskTiming {
+  /** unix secs, 0 = unknown / not yet run */
+  last: number;
+  /** unix secs, 0 = unknown */
+  next: number;
+}
+
+export interface DashboardAccount {
+  id: string;
+  kind: string;
+  profile: ProfileStatus | null;
+  managed_count: number;
+  downloaders: DashboardDownloader[];
+  scan: DashboardTaskTiming;
+  reclaim: DashboardTaskTiming;
+}
+
+export interface Dashboard {
+  server_now: number;
+  accounts: DashboardAccount[];
+}
+
+// ===== Torrents =====
+export interface ManagedView {
+  account_id: string;
+  downloader_id: string;
+  info_hash: string;
+  torrent_id: string;
+  site_id: string;
+  name: string;
+  save_path: string;
+  state: string;
+  size_bytes: number;
+  size_gb: number;
+  uploaded_bytes: number;
+  upload_speed: number;
+  upload_per_gb: number;
+  ratio: number;
+  target_ratio: number;
+  seeding_secs: number;
+  min_seed_secs: number;
+  idle_secs: number;
+  seeders: number;
+  leechers: number;
+  is_free: boolean;
+  discount: string;
+  free_remaining_secs: number;
+  hnr_satisfied: boolean;
+  protected: boolean;
+  site_extra: Record<string, unknown>;
+}
+
+// ===== Reclaim preview =====
+export interface ReclaimPreviewItem {
+  account_id: string;
+  downloader_id: string;
+  info_hash: string;
+  name: string;
+  size_bytes: number;
+  value_per_gb: number;
+  reason: string;
+  would_delete: boolean;
+}
+
+// ===== Cron preview =====
+export interface CronPreview {
+  valid: boolean;
+  next: number[];
+}
+
+// ===== Notifications schema =====
 export interface NotifyEventVar {
   name: string;
   desc: string;
@@ -225,28 +316,6 @@ export interface ChannelKindSchema {
 export interface NotifySchema {
   events: NotifyEventSchema[];
   channel_kinds: ChannelKindSchema[];
-}
-
-export interface NotifyChannel {
-  id: string;
-  kind: string;
-  enabled: boolean;
-  settings: Record<string, unknown>;
-}
-
-export interface NotifyEventRule {
-  enabled: boolean;
-  channels: string[];
-  min_severity: Severity;
-  title_template?: string | null;
-  body_template?: string | null;
-}
-
-export interface NotifyConfig {
-  enabled: boolean;
-  channels: NotifyChannel[];
-  events: Record<string, NotifyEventRule>;
-  summary_interval_secs: number;
 }
 
 // ===== Events / Audit =====
