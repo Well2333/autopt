@@ -1,9 +1,10 @@
 <script lang="ts">
   import type { NetworkConfig, NetworkScopes } from '../lib/types';
-  import { api, ApiError } from '../lib/api';
-  import { toasts } from '../lib/events.svelte';
+  import { api } from '../lib/api';
+  import { AutoSaver } from '../lib/autosave.svelte';
   import Field from './Field.svelte';
   import Toggle from './Toggle.svelte';
+  import SaveStatus from './SaveStatus.svelte';
 
   interface Props { initial: NetworkConfig; onsaved: (n: NetworkConfig) => void; }
   let { initial, onsaved }: Props = $props();
@@ -16,7 +17,6 @@
   }
 
   let n = $state<NetworkConfig>(clone());
-  let saving = $state(false);
 
   let baseline = $state(initialSig());
   $effect(() => {
@@ -27,7 +27,18 @@
     }
   });
 
-  const dirty = $derived(JSON.stringify($state.snapshot(n)) !== baseline);
+  const saver = new AutoSaver<NetworkConfig>(async (snap) => {
+    await api.saveNetwork(snap);
+    baseline = JSON.stringify(snap);
+    onsaved(snap);
+  });
+  $effect(() => () => saver.dispose());
+
+  function autosave() {
+    const snap = structuredClone($state.snapshot(n)) as NetworkConfig;
+    if (JSON.stringify(snap) === baseline) return;
+    saver.schedule(snap);
+  }
 
   const SCOPES: { key: keyof NetworkScopes; label: string }[] = [
     { key: 'telegram', label: 'Telegram' },
@@ -42,24 +53,11 @@
   function setProxy(v: string) {
     const t = v.trim();
     n = { ...n, proxy_url: t ? t : null };
+    autosave();
   }
   function setScope(key: keyof NetworkScopes, v: boolean) {
     n = { ...n, scopes: { ...n.scopes, [key]: v } };
-  }
-
-  async function doSave() {
-    saving = true;
-    try {
-      const snap = structuredClone($state.snapshot(n)) as NetworkConfig;
-      await api.saveNetwork(snap);
-      toasts.ok('网络 / 代理配置已保存');
-      baseline = JSON.stringify(snap);
-      onsaved(snap);
-    } catch (e) {
-      toasts.err(e instanceof ApiError ? (e.body || e.message) : '保存失败');
-    } finally {
-      saving = false;
-    }
+    autosave();
   }
 </script>
 
@@ -70,8 +68,7 @@
       <h3 class="text-sm font-bold">网络 / 代理</h3>
     </div>
     <div class="flex items-center gap-2">
-      {#if dirty}<span class="badge b-warn badge-dot">未保存</span>{/if}
-      <button class="btn btn-primary btn-xs" disabled={!dirty || saving} onclick={doSave}>{saving ? '保存中…' : '保存网络配置'}</button>
+      <SaveStatus status={saver.status} />
     </div>
   </div>
 

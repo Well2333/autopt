@@ -25,7 +25,7 @@
   <div class="flex items-center justify-between">
     <div class="flex items-center gap-2">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--color-amber)" stroke-width="2" stroke-linecap="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
-      <h3 class="text-sm font-bold">存储池 · <span class="num">{pool.name}</span></h3>
+      <h3 class="text-sm font-bold">下载器 · <span class="num">{pool.name}</span></h3>
     </div>
     {#if capUsedPct != null}
       <span class="num text-xs text-[var(--color-ink-faint)]">占用上限 {capUsedPct.toFixed(1)}%</span>

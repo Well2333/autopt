@@ -1,11 +1,12 @@
 <script lang="ts">
   import type { Prefs, ScopeMode } from '../lib/types';
-  import { api, ApiError } from '../lib/api';
-  import { toasts } from '../lib/events.svelte';
+  import { api } from '../lib/api';
   import { fmtBytes, bytesToBigUnit, bigUnitToBytes } from '../lib/format';
+  import { AutoSaver } from '../lib/autosave.svelte';
   import Field from './Field.svelte';
   import Toggle from './Toggle.svelte';
   import Modal from './Modal.svelte';
+  import SaveStatus from './SaveStatus.svelte';
 
   interface Props { initial: Prefs; onsaved: (p: Prefs) => void; }
   let { initial, onsaved }: Props = $props();
@@ -18,7 +19,6 @@
     return JSON.stringify($state.snapshot(initial));
   }
   let p = $state<Prefs>(cloneInitial());
-  let saving = $state(false);
 
   // reset working copy if a fresh initial arrives (after reload)
   let baseline = $state(initialSig());
@@ -30,13 +30,28 @@
     }
   });
 
-  const dirty = $derived(JSON.stringify($state.snapshot(p)) !== baseline);
+  // debounced auto-save
+  const saver = new AutoSaver<Prefs>(async (snap) => {
+    await api.savePrefs(snap);
+    baseline = JSON.stringify(snap);
+    onsaved(snap);
+  });
+  $effect(() => () => saver.dispose());
 
   // confirm modal for switching reclaim_mode -> live
   let liveConfirm = $state(false);
+  // confirm modal for enabling adopt_existing_on_first_attach
+  let adoptConfirm = $state(false);
+
+  function autosave() {
+    const snap = structuredClone($state.snapshot(p)) as Prefs;
+    if (JSON.stringify(snap) === baseline) return;
+    saver.schedule(snap);
+  }
 
   function set<K extends keyof Prefs>(k: K, v: Prefs[K]) {
     p = { ...p, [k]: v };
+    autosave();
   }
 
   // capacity_cap as GiB/TiB
@@ -114,24 +129,14 @@
     off: '管理全部（危险）：管下载器里所有种子，包括你手动加的！仅在专用于 autopt 的下载器使用。',
   };
 
-  async function doSave() {
-    saving = true;
-    try {
-      const snap = structuredClone($state.snapshot(p)) as Prefs;
-      await api.savePrefs(snap);
-      toasts.ok('偏好设置已保存');
-      baseline = JSON.stringify(snap);
-      onsaved(snap);
-    } catch (e) {
-      toasts.err(e instanceof ApiError ? (e.body || e.message) : '保存失败');
-    } finally {
-      saving = false;
-    }
-  }
-
   function onReclaimMode(live: boolean) {
     if (live) liveConfirm = true;
     else set('reclaim_mode', 'dry_run');
+  }
+
+  function onAdopt(on: boolean) {
+    if (on) adoptConfirm = true;
+    else set('adopt_existing_on_first_attach', false);
   }
 </script>
 
@@ -142,8 +147,7 @@
       <p class="mt-0.5 text-xs text-[var(--color-ink-faint)]">控制养种策略、空间回收与运行节奏</p>
     </div>
     <div class="flex items-center gap-2">
-      {#if dirty}<span class="badge b-warn badge-dot">未保存</span>{/if}
-      <button class="btn btn-primary" disabled={!dirty || saving} onclick={doSave}>{saving ? '保存中…' : '保存设置'}</button>
+      <SaveStatus status={saver.status} />
     </div>
   </div>
 
@@ -206,7 +210,7 @@
 
       <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
         <div><div class="text-sm font-semibold">首次自动接管 (adopt_existing_on_first_attach)</div><div class="text-xs text-[var(--color-ink-faint)]">新加入的下载器若没有任何 autopt 标签种子，就把它里面全部现有种子打标签纳管。默认关——开启会接管该下载器里你已有的所有种子。</div></div>
-        <Toggle checked={p.adopt_existing_on_first_attach} onchange={(v) => set('adopt_existing_on_first_attach', v)} />
+        <Toggle checked={p.adopt_existing_on_first_attach} onchange={onAdopt} />
       </div>
       {#if p.adopt_existing_on_first_attach}<p class="text-[0.7rem] text-[var(--color-warn)]">⚠ 首次连接下载器时会自动接管全部现有种子并纳入管理。</p>{/if}
     </section>
@@ -307,9 +311,18 @@
 <!-- live mode confirm -->
 <Modal open={liveConfirm} title="切换到实盘模式？" tone="danger" onclose={() => (liveConfirm = false)}>
   <p>实盘 (LIVE) 模式下，autopt 将<strong class="text-[var(--color-danger)]">真实删除种子及其磁盘源文件</strong>以回收空间。请确认你的保留规则已正确配置。</p>
-  <p class="mt-2 text-xs text-[var(--color-ink-faint)]">此更改在你点击「保存设置」后才会生效。</p>
+  <p class="mt-2 text-xs text-[var(--color-ink-faint)]">确认后将自动保存。</p>
   {#snippet footer()}
     <button class="btn btn-ghost" onclick={() => (liveConfirm = false)}>取消</button>
     <button class="btn btn-danger-solid" onclick={() => { set('reclaim_mode', 'live'); liveConfirm = false; }}>我已了解，切换为实盘</button>
+  {/snippet}
+</Modal>
+
+<!-- adopt-on-first-attach confirm -->
+<Modal open={adoptConfirm} title="开启首次自动接管？" tone="warn" onclose={() => (adoptConfirm = false)}>
+  <p>新加入的下载器若没有任何 autopt 标签种子，会自动给它里面<strong class="text-[var(--color-warn)]">全部现有种子</strong>打标签并纳入 autopt 管理（受保留规则与回收策略影响）。确认开启？</p>
+  {#snippet footer()}
+    <button class="btn btn-ghost" onclick={() => (adoptConfirm = false)}>取消</button>
+    <button class="btn btn-primary" onclick={() => { set('adopt_existing_on_first_attach', true); adoptConfirm = false; }}>确认开启</button>
   {/snippet}
 </Modal>

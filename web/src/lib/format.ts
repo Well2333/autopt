@@ -93,6 +93,35 @@ export function bigUnitToBytes(value: number | null, unit: 'GiB' | 'TiB'): numbe
   return Math.round(value * mult);
 }
 
+/** Short human duration, e.g. "15 分钟"、"2 小时"、"1 天 3 小时"、"30 秒". */
+export function fmtDurationShort(secs: number | null | undefined): string {
+  if (secs == null || isNaN(secs) || secs <= 0) return '—';
+  const s = Math.floor(secs);
+  if (s < 60) return `${s} 秒`;
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const parts: string[] = [];
+  if (d) parts.push(`${d} 天`);
+  if (h) parts.push(`${h} 小时`);
+  if (m && !d) parts.push(`${m} 分钟`);
+  return parts.slice(0, 2).join(' ') || `${s} 秒`;
+}
+
+/** Future relative time from a remaining-seconds delta, e.g. "约 8 分钟后". ≤0 -> "即将运行". */
+export function fmtRelFuture(deltaSecs: number | null | undefined): string {
+  if (deltaSecs == null || isNaN(deltaSecs)) return '—';
+  if (deltaSecs <= 0) return '即将运行';
+  return `约 ${fmtDurationShort(deltaSecs)}后`;
+}
+
+/** Past relative time from an elapsed-seconds delta, e.g. "5 分钟前". <=0 -> "刚刚". */
+export function fmtRelPast(deltaSecs: number | null | undefined): string {
+  if (deltaSecs == null || isNaN(deltaSecs)) return '—';
+  if (deltaSecs <= 0) return '刚刚';
+  return `${fmtDurationShort(deltaSecs)}前`;
+}
+
 export function clsx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ');
 }

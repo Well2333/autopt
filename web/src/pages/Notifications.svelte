@@ -2,10 +2,12 @@
   import { api, ApiError } from '../lib/api';
   import type { NotifySchema, NotifyConfig, NotifyChannel, NotifyEventRule } from '../lib/types';
   import { toasts } from '../lib/events.svelte';
+  import { AutoSaver } from '../lib/autosave.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import Badge from '../components/Badge.svelte';
   import Field from '../components/Field.svelte';
   import Toggle from '../components/Toggle.svelte';
+  import SaveStatus from '../components/SaveStatus.svelte';
   import EmptyState from '../components/EmptyState.svelte';
   import ChannelForm from '../components/ChannelForm.svelte';
   import EventRulesEditor from '../components/EventRulesEditor.svelte';
@@ -15,7 +17,6 @@
   let cfg = $state<NotifyConfig | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
-  let saving = $state(false);
   let baseline = $state('');
 
   // summary interval friendly input
@@ -30,16 +31,52 @@
   let tunnel = $state<{ active: boolean; url?: string; expires_at?: number } | null>(null);
   const hasTelegram = $derived(!!cfg?.channels.some((c) => c.kind === 'telegram'));
 
-  const dirty = $derived(cfg ? JSON.stringify($state.snapshot(cfg)) !== baseline : false);
-
   function kindLabel(kind: string): string {
     return schema?.channel_kinds.find((k) => k.kind === kind)?.label ?? kind;
+  }
+
+  // ---- persistence ----
+  // PUT the full config. Strip has_<secret> markers (server expects plaintext or omission).
+  async function persist(snap: NotifyConfig): Promise<void> {
+    const out = structuredClone(snap) as NotifyConfig;
+    for (const ch of out.channels) {
+      for (const k of Object.keys(ch.settings)) {
+        if (k.startsWith('has_')) delete ch.settings[k];
+      }
+    }
+    await api.saveNotifications(out);
+    baseline = JSON.stringify($state.snapshot(cfg));
+  }
+
+  // debounced auto-save for global toggle / summary interval / event rules
+  const saver = new AutoSaver<NotifyConfig>((snap) => persist(snap));
+  $effect(() => () => saver.dispose());
+
+  function autosave() {
+    if (!cfg) return;
+    const snap = structuredClone($state.snapshot(cfg)) as NotifyConfig;
+    if (JSON.stringify(snap) === baseline) return;
+    saver.schedule(snap);
+  }
+
+  // explicit immediate save (channel add/edit/delete modals)
+  async function persistNow() {
+    if (!cfg) return;
+    const snap = structuredClone($state.snapshot(cfg)) as NotifyConfig;
+    try {
+      await persist(snap);
+      await load();
+    } catch (e) {
+      toasts.err(e instanceof ApiError ? (e.body || e.message) : '保存失败');
+      throw e;
+    }
   }
 
   function applySummary() {
     if (!cfg) return;
     const secs = Math.max(0, Math.round((summaryHours || 0) * 3600 + (summaryMins || 0) * 60));
     cfg = { ...cfg, summary_interval_secs: secs };
+    autosave();
   }
   function syncSummaryInputs() {
     const secs = cfg?.summary_interval_secs ?? 0;
@@ -67,8 +104,10 @@
 
   $effect(() => { load(); });
 
-  // ---- channels ----
-  function saveChannel(ch: NotifyChannel) {
+  // ---- channels (explicit, immediate persistence) ----
+  let deleting = $state(false);
+
+  async function saveChannel(ch: NotifyChannel) {
     if (!cfg) return;
     const idx = cfg.channels.findIndex((c) => c.id === ch.id);
     const channels = [...cfg.channels];
@@ -84,12 +123,27 @@
       channels.push(ch);
     }
     cfg = { ...cfg, channels };
+    try {
+      await persistNow();
+      toasts.ok(idx >= 0 ? '渠道已更新' : '渠道已添加');
+    } catch {
+      /* toast already shown; load() not reached, local state retained for retry */
+    }
   }
 
-  function confirmDelete() {
+  async function confirmDelete() {
     if (!cfg || !deleteTarget) return;
+    deleting = true;
     cfg = { ...cfg, channels: cfg.channels.filter((c) => c.id !== deleteTarget!.id) };
     deleteTarget = null;
+    try {
+      await persistNow();
+      toasts.ok('渠道已删除');
+    } catch {
+      /* toast already shown */
+    } finally {
+      deleting = false;
+    }
   }
 
   function channelSummary(ch: NotifyChannel): string {
@@ -128,8 +182,8 @@
   }
 
   async function testChannel(ch: NotifyChannel) {
-    if (dirty) {
-      toasts.info('有未保存的更改，请先保存后再发送测试');
+    if (saver.status === 'saving') {
+      toasts.info('正在保存更改，请稍候再发送测试');
       return;
     }
     testing = ch.id;
@@ -147,39 +201,23 @@
   function setEventRule(eventId: string, rule: NotifyEventRule) {
     if (!cfg) return;
     cfg = { ...cfg, events: { ...cfg.events, [eventId]: rule } };
+    autosave();
   }
 
-  async function doSave() {
+  function setEnabled(v: boolean) {
     if (!cfg) return;
-    saving = true;
-    try {
-      const snap = structuredClone($state.snapshot(cfg)) as NotifyConfig;
-      // strip has_<secret> markers before PUT (server expects plaintext or omission)
-      for (const ch of snap.channels) {
-        for (const k of Object.keys(ch.settings)) {
-          if (k.startsWith('has_')) delete ch.settings[k];
-        }
-      }
-      await api.saveNotifications(snap);
-      toasts.ok('通知配置已保存');
-      // reload to pick up fresh redacted secrets
-      await load();
-    } catch (e) {
-      toasts.err(e instanceof ApiError ? (e.body || e.message) : '保存失败');
-    } finally {
-      saving = false;
-    }
+    cfg = { ...cfg, enabled: v };
+    autosave();
   }
 </script>
 
 <PageHeader title="通知" subtitle="渠道、事件规则与推送策略">
   {#snippet actions()}
-    {#if dirty}<Badge tone="warn" dot>未保存</Badge>{/if}
+    <SaveStatus status={saver.status} />
     <button class="btn btn-ghost" onclick={load}>
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7M21 3v5h-5"/></svg>
       刷新
     </button>
-    <button class="btn btn-primary" disabled={!cfg || !dirty || saving} onclick={doSave}>{saving ? '保存中…' : '保存配置'}</button>
   {/snippet}
 </PageHeader>
 
@@ -209,7 +247,7 @@
             <div class="text-sm font-semibold">启用通知 (enabled)</div>
             <div class="text-xs text-[var(--color-ink-faint)]">通知系统总开关，关闭后所有渠道与事件均不推送。</div>
           </div>
-          <Toggle checked={cfg.enabled} onchange={(v) => { if (cfg) cfg = { ...cfg, enabled: v }; }} label={cfg.enabled ? '已启用' : '已停用'} />
+          <Toggle checked={cfg.enabled} onchange={setEnabled} label={cfg.enabled ? '已启用' : '已停用'} />
         </div>
 
         <div class="grid gap-4 sm:grid-cols-2">
@@ -292,10 +330,6 @@
         />
       </div>
     </section>
-
-    <div class="flex justify-end">
-      <button class="btn btn-primary" disabled={!dirty || saving} onclick={doSave}>{saving ? '保存中…' : '保存配置'}</button>
-    </div>
   </div>
 {/if}
 
@@ -310,13 +344,13 @@
   />
 {/if}
 
-<Modal open={!!deleteTarget} title="删除该渠道？" tone="danger" onclose={() => (deleteTarget = null)}>
+<Modal open={!!deleteTarget} title="删除该渠道？" tone="danger" onclose={() => { if (!deleting) deleteTarget = null; }}>
   {#if deleteTarget}
     <p>将删除渠道 <strong class="text-[var(--color-danger)]">「{deleteTarget.id}」</strong>。该渠道在事件规则中的引用也会失效。</p>
-    <p class="mt-2 text-xs text-[var(--color-ink-faint)]">此更改在你点击「保存配置」后才会生效。</p>
+    <p class="mt-2 text-xs text-[var(--color-ink-faint)]">删除将立即保存生效。</p>
   {/if}
   {#snippet footer()}
-    <button class="btn btn-ghost" onclick={() => (deleteTarget = null)}>取消</button>
-    <button class="btn btn-danger-solid" onclick={confirmDelete}>删除</button>
+    <button class="btn btn-ghost" disabled={deleting} onclick={() => (deleteTarget = null)}>取消</button>
+    <button class="btn btn-danger-solid" disabled={deleting} onclick={confirmDelete}>{deleting ? '删除中…' : '删除'}</button>
   {/snippet}
 </Modal>

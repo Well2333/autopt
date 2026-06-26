@@ -93,6 +93,9 @@ export const api = {
   adopt: (id: string) =>
     req<void>(`/downloaders/${encodeURIComponent(id)}/adopt`, { method: 'POST' }),
 
+  // scan / run-now
+  scanRun: () => req<{ ok: boolean; added: number }>('/scan/run', { method: 'POST' }),
+
   // audit
   audit: () => req<AuditEntry[]>('/audit'),
 

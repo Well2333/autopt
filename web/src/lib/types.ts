@@ -13,6 +13,14 @@ export interface ProfileStatus {
   bonus: number;
 }
 
+export interface TaskTiming {
+  /** unix secs, 0 = unknown / not yet run */
+  last: number;
+  /** unix secs, 0 = unknown */
+  next: number;
+  interval_secs: number;
+}
+
 export interface Dashboard {
   auto_download: boolean;
   managed_count: number;
@@ -21,6 +29,10 @@ export interface Dashboard {
   reclaim_mode: ReclaimMode;
   uploaded_total: number;
   used_by_autopt: number;
+  /** unix secs (server clock) */
+  server_now?: number;
+  scan?: TaskTiming;
+  reclaim?: TaskTiming;
 }
 
 // ===== Torrents =====

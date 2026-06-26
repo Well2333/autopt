@@ -10,6 +10,7 @@
   import NetworkForm from '../components/NetworkForm.svelte';
   import Modal from '../components/Modal.svelte';
   import EmptyState from '../components/EmptyState.svelte';
+  import SetupWizard from '../components/SetupWizard.svelte';
 
   let cfg = $state<Config | null>(null);
   let loading = $state(true);
@@ -21,11 +22,20 @@
   let adoptTarget = $state<DownloaderCfg | null>(null);
   let adopting = $state(false);
 
+  // setup wizard
+  let wizardOpen = $state(false);
+  let autoOpened = $state(false);
+
   async function load() {
     loading = true;
     try {
       cfg = await api.config();
       error = null;
+      // auto-open the wizard once when no downloaders are configured
+      if (!autoOpened && cfg.downloaders.length === 0) {
+        autoOpened = true;
+        wizardOpen = true;
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : '加载失败';
     } finally {
@@ -52,6 +62,10 @@
 
 <PageHeader title="配置" subtitle="站点、下载器与全局偏好设置">
   {#snippet actions()}
+    <button class="btn btn-ghost" onclick={() => (wizardOpen = true)}>
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3v4M3 5h4M6 17v4M4 19h4M13 3l2.5 6.5L22 12l-6.5 2.5L13 21l-2.5-6.5L4 12l6.5-2.5z"/></svg>
+      设置向导
+    </button>
     <button class="btn btn-ghost" onclick={load}>
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7M21 3v5h-5"/></svg>
       刷新
@@ -154,6 +168,8 @@
     <PrefsForm initial={cfg.prefs} onsaved={(p) => { if (cfg) cfg = { ...cfg, prefs: p }; }} />
   </div>
 {/if}
+
+<SetupWizard open={wizardOpen} onclose={() => (wizardOpen = false)} ondone={load} />
 
 <SiteForm open={siteForm.open} site={siteForm.site} onclose={() => (siteForm = { open: false, site: null })} onsaved={load} />
 <DownloaderForm open={dlForm.open} dl={dlForm.dl} onclose={() => (dlForm = { open: false, dl: null })} onsaved={load} />
