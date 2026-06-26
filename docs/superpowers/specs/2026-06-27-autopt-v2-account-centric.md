@@ -38,7 +38,9 @@ accounts: [ SiteAccount ]          // 账号实例 = 养号核心单元
       id、kind(qbit/tr)、连接(url/user/pass 加密)、
       capacity_cap、save_path、management_scope(隔离标签/路径)、
       weight(账号内多下载器加权分配)、reserve_bytes、buffer_bytes、
-      auto_download、reclaim_mode(仅模拟/实删)、paused_on_add
+      dry_run(模拟运行总开关：合并自 auto_download+自动删除)、
+      active_reclaim(主动回收，默认关)、passive_reclaim(被动回收，默认开)、
+      paused_on_add
 ```
 
 字段归属总表：
@@ -48,7 +50,22 @@ accounts: [ SiteAccount ]          // 账号实例 = 养号核心单元
 | proxy / 代理范围、notifications、cf tunnel | 全局 |
 | kind、api_base、默认 cron、HnR 默认、分区表 | 全局站点类型 |
 | api_key、scan/reclaim/monitor cron、优选规则、保种规则、HnR、objective/eviction/评分、max_add | 账号 |
-| 连接、capacity_cap、save_path、隔离标签、weight、reserve/buffer、auto_download、reclaim_mode、paused_on_add | 下载器（账号下设） |
+| 连接、capacity_cap、save_path、隔离标签、weight、reserve/buffer、dry_run(模拟运行)、active_reclaim、passive_reclaim、paused_on_add | 下载器（账号下设） |
+
+### 回收的两种类型 + 模拟运行（2026-06-27 修订）
+
+「自动下载」与「自动删除」合并为单一**模拟运行 `dry_run`** 总开关（默认开、UI 最显眼）：
+开=只预览不执行（既不加种也不删种），关=实际加种/删种。避免用户不知设置而无法加种。
+
+回收分两种独立开关（取代原 `reclaim_mode`/`reclaim_timing`）：
+
+- **被动回收 `passive_reclaim`（默认开）**：加种时触发。扫到值得加的新种但空间不足时，
+  就地删「单位空间收益更低」的旧种腾位（以旧换新）；**仅当新种单位收益严格高于被删旧种**
+  才换（防抖动护栏）。滚动更新的核心，不下新种不触发。
+- **主动回收 `active_reclaim`（默认关）**：定时（reclaim cron）触发，与加种无关。剩余空间低于
+  `reserve` 即删低效种维持预留（多删到 `reserve+buffer`），始终留好 headroom。
+
+两者都受 `dry_run` 约束（开=仅预览），都按账号 `eviction` 驱逐策略挑 victim、受 HnR 守卫保护。
 
 > objective/eviction/评分**绑定到账号**（每账号不同养种风格）；空间/路径/加种开关**绑定到下载器**（账号下每个 IP 各自管）。
 
@@ -68,7 +85,7 @@ autopt 不再假设与下载器/种子文件同机，**移除一切本机相关�
 
 1. **ScanJob(account)**：按账号 `scan cron` 触发 → 搜其站点(分区/关键词) → 归一化 → 用账号**优选规则**筛 → 准入(空间/配额) → 选下载器(§5) → genDlToken → 加种（打账号专属标签 `autopt:acct:<accountId>` + `tid:<id>`）。
 2. **MonitorJob(account)**：按 `monitor cron` 实时读下载器、算 HnR、刷新视图（无状态）。
-3. **ReclaimJob(account)**：按 `reclaim cron` 用账号**保种规则 + HnR 守卫** 评估回收；`reclaim_mode` 在绑定级（仅模拟/实删）。
+3. **ReclaimJob(account)**：按 `reclaim cron` 触发**主动回收**（仅对 `active_reclaim` 开的下载器），用账号**保种规则 + HnR 守卫** 评估、维持 `reserve` 预留；是否实删由 `dry_run` 决定。**被动回收**则在 ScanJob 内即时触发（见 §5）。
 
 去重、归属、HnR 仍按 v1 无状态原则：实时查下载器（按账号标签过滤）+ 站点 API。
 
@@ -76,7 +93,7 @@ autopt 不再假设与下载器/种子文件同机，**移除一切本机相关�
 
 账号拥有多个下载器时，每个下载器有 `weight`（目标填充率，0–1+）与 `capacity_cap`。
 定义某下载器当前**积分值** = `已用(本账号标签内) / capacity_cap`（即填充率）。
-加种时在**符合条件**（有空间、auto_download 开）的下载器中，选 `weight − 积分值` 最大者（最欠填、离目标最远），加过去；使各下载器填充率收敛到各自权重。
+加种时在**所有启用**的下载器中，选 `weight − 积分值` 最大者（最欠填、离目标最远），加过去；使各下载器填充率收敛到各自权重。放不下时若该下载器 `passive_reclaim` 开，则触发被动回收以旧换新（§回收两种类型）。是否实际加种由 `dry_run` 决定。
 
 ```
 candidate 下载器评分 = weight_i − used_i / capacity_cap_i      // 越大越优先
@@ -91,7 +108,7 @@ candidate 下载器评分 = weight_i − used_i / capacity_cap_i      // 越大�
 2. **HnR 守卫**（按账号）：未满足 `min_seed_secs`/`target_ratio` 的种子禁止回收；`allow_break_hnr` 仅在下载器级显式开启且空间危急时告警。
 3. **容量约束**：每下载器 `capacity_cap` 限制该（账号的）下载器用量；准入校验 `已用 + 候选 ≤ capacity_cap` 且 `≥ reserve`。
 4. **删除前实时对账**：只删带本账号标签 `autopt:acct:<id>` 的种子；与下载器实时列表核对，绝不误删手动/他账号种子。
-5. **回收默认 dry-run**（下载器级），实删需显式切换 + 二次确认。
+5. **模拟运行默认开**（下载器级 `dry_run`）：默认只预览不执行（不加种不删种），实际运行需用户显式关闭这个最显眼的总开关。
 
 ## 7. 调度：cron + 友好预设 UI
 
@@ -118,7 +135,7 @@ candidate 下载器评分 = weight_i − used_i / capacity_cap_i      // 越大�
 - **站点类型**页：每个站点类型的默认（api_base、默认 scan/reclaim/monitor cron、HnR 默认、分区表）。
 - **账号**页（核心）：账号列表；每个账号一张卡 / 详情面板：
   - 凭据(api_key)、scan/reclaim/monitor cron（**友好预设 UI**，§7）、优选规则、保种规则、HnR、评分、规则**导入/导出**；
-  - **其下设的下载器**（增删改，内联）：连接、capacity_cap、save_path、weight、隔离标签、auto_download、reclaim_mode、paused_on_add；
+  - **其下设的下载器**（增删改，内联）：**模拟运行 dry_run（最显眼总开关，放最前）**、连接、capacity_cap、save_path、weight、隔离标签、active_reclaim、passive_reclaim、paused_on_add；
   - 软校验：若该账号某下载器 URL 与另一同类型账号的下载器相同 → 醒目告警。
 - **仪表盘**：按**账号**展示（上传/魔力/分享率/HnR 风险/下一轮 cron 时间/在管数/账号下各下载器填充率）+ 全局汇总 + 立即运行（按账号）。
 

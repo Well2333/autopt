@@ -8,14 +8,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autopt_core::model::{tags, DownloadSource, ManagedView};
+use autopt_core::model::{tags, DownloadSource, ManagedView, TorrentView};
 use autopt_core::scoring;
 use autopt_downloader::{AddOpts, Downloader, Source};
 use autopt_notify::{Notification, NotifKind};
 use autopt_site::SearchQuery;
 use serde::Serialize;
 
-use crate::config::{AccountConfig, DownloaderConfig, ReclaimMode, SiteTypeConfig};
+use crate::config::{AccountConfig, DownloaderConfig, SiteTypeConfig};
 use crate::orchestrator::assemble::{assemble, first_attach_adoption, AssembleParams};
 use crate::state::AppState;
 
@@ -138,6 +138,7 @@ impl Orchestrator {
         let Some(st) = cfg.site_type(&acct.kind).cloned() else {
             return Ok(0);
         };
+        let w = acct.weights();
 
         // 取该账号运行态快照
         let (site, dl_clients): (Arc<dyn autopt_site::SiteAdapter>, Vec<(String, Arc<dyn Downloader>)>) = {
@@ -156,8 +157,9 @@ impl Orchestrator {
 
         // 现有 tid（跨该账号所有下载器）用于去重
         let mut existing: HashSet<String> = HashSet::new();
-        // 各下载器当前用量（本账号标签内）+ 容量
+        // 各下载器当前用量（本账号标签内）+ 在管视图（被动回收挑 victim 用）
         let mut dl_used: Vec<u64> = Vec::with_capacity(dl_clients.len());
+        let mut dl_views: Vec<Vec<ManagedView>> = Vec::with_capacity(dl_clients.len());
         for (dl_id, client) in &dl_clients {
             let dl_cfg = acct.downloader(dl_id);
             let views = if let Some(dc) = dl_cfg {
@@ -171,6 +173,7 @@ impl Orchestrator {
                 }
             }
             dl_used.push(views.iter().map(|v| v.size_bytes).sum());
+            dl_views.push(views);
         }
 
         // 搜索候选
@@ -205,12 +208,12 @@ impl Orchestrator {
             if added >= acct.max_add_per_cycle as usize {
                 continue;
             }
-            // 加权选下载器（仅 auto_download 开、有空间者）
+            // 加权选下载器（所有启用下载器都参与；执行与否由各自 dry_run 决定）
             let bindings: Vec<alloc::Binding> = acct
                 .downloaders
                 .iter()
                 .enumerate()
-                .filter(|(_, d)| d.enabled && d.auto_download)
+                .filter(|(_, d)| d.enabled)
                 .map(|(i, d)| alloc::Binding {
                     index: i,
                     weight: d.weight,
@@ -219,29 +222,92 @@ impl Orchestrator {
                     reserve: d.reserve_bytes,
                 })
                 .collect();
-            let Some(pick) = alloc::select(&bindings, c.size_bytes) else {
-                continue; // 无可用下载器
+
+            // 先尝试直接放下；放不下再走被动回收（以旧换新）
+            let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes) {
+                Some(i) => (i, vec![]),
+                None => {
+                    match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
+                        Some(plan) => plan,
+                        None => continue, // 无处可放，且不满足被动回收条件
+                    }
+                }
             };
             let dl_cfg = &acct.downloaders[pick];
             let Some((_, client)) = dl_clients.iter().find(|(id, _)| id == &dl_cfg.id) else {
                 continue;
             };
-            match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref()).await {
-                Ok(_) => {
-                    added += 1;
-                    if let Some(u) = dl_used.get_mut(idx_of(&dl_clients, &dl_cfg.id)) {
-                        *u += c.size_bytes;
+            let di = idx_of(&dl_clients, &dl_cfg.id);
+
+            // —— 被动回收：先腾位（dry_run 仅预览）——
+            if !victims.is_empty() {
+                let names: Vec<String> = victims.iter().take(8).map(|v| v.name.clone()).collect();
+                let freed: u64 = victims.iter().map(|v| v.size_bytes).sum();
+                if dl_cfg.dry_run {
+                    self.state.log(
+                        "info",
+                        format!(
+                            "[模拟] 账号 {} 被动回收：为换入 {} 将删 {} 个旧种（腾 {:.2}GiB）",
+                            acct.id, c.name, victims.len(), freed as f64 / 1_073_741_824.0
+                        ),
+                    );
+                    self.state.notify(
+                        Notification::new(NotifKind::ReclaimPreview, crate::util::now_secs())
+                            .var("count", victims.len().to_string())
+                            .var("names", names.join("、")),
+                    );
+                } else {
+                    for v in &victims {
+                        if let Err(e) = client.delete(&v.info_hash, true).await {
+                            self.state.log("error", format!("被动回收删除失败 {}: {e}", v.name));
+                        } else {
+                            self.state.log("warn", format!("已被动回收(真删) {}", v.name));
+                        }
                     }
                     self.state.notify(
-                        Notification::new(NotifKind::TorrentAdded, crate::util::now_secs())
-                            .var("site", &acct.kind)
-                            .var("torrent_id", &c.torrent_id)
-                            .var("name", &c.name)
-                            .var("size_gb", format!("{:.2}", c.size_gb))
-                            .var("downloader", &dl_cfg.id),
+                        Notification::new(NotifKind::ReclaimExecuted, crate::util::now_secs())
+                            .var("count", victims.len().to_string())
+                            .var("freed_gb", format!("{:.2}", freed as f64 / 1_073_741_824.0)),
                     );
                 }
-                Err(e) => self.state.log("error", format!("加种失败 [{}]: {e}", c.torrent_id)),
+                // 本地投影：扣掉被删容量
+                if let Some(u) = dl_used.get_mut(di) {
+                    *u = u.saturating_sub(freed);
+                }
+                let vics: HashSet<&str> = victims.iter().map(|v| v.info_hash.as_str()).collect();
+                if let Some(views) = dl_views.get_mut(di) {
+                    views.retain(|v| !vics.contains(v.info_hash.as_str()));
+                }
+            }
+
+            // —— 加种（dry_run 仅预览）——
+            if dl_cfg.dry_run {
+                self.state.log(
+                    "info",
+                    format!("[模拟] 账号 {} 将加种 [{}] {} @ {}", acct.id, c.torrent_id, c.name, dl_cfg.id),
+                );
+                added += 1;
+                if let Some(u) = dl_used.get_mut(di) {
+                    *u += c.size_bytes;
+                }
+            } else {
+                match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref()).await {
+                    Ok(_) => {
+                        added += 1;
+                        if let Some(u) = dl_used.get_mut(di) {
+                            *u += c.size_bytes;
+                        }
+                        self.state.notify(
+                            Notification::new(NotifKind::TorrentAdded, crate::util::now_secs())
+                                .var("site", &acct.kind)
+                                .var("torrent_id", &c.torrent_id)
+                                .var("name", &c.name)
+                                .var("size_gb", format!("{:.2}", c.size_gb))
+                                .var("downloader", &dl_cfg.id),
+                        );
+                    }
+                    Err(e) => self.state.log("error", format!("加种失败 [{}]: {e}", c.torrent_id)),
+                }
             }
         }
         if hit > 0 {
@@ -304,6 +370,10 @@ impl Orchestrator {
         let mut preview: Vec<ReclaimItem> = vec![];
         for (dl_id, client) in &dl_clients {
             let Some(dl) = acct.downloader(dl_id) else { continue };
+            // 主动回收：仅对显式开启者执行定时维持预留的回收
+            if !dl.active_reclaim {
+                continue;
+            }
             let managed = self.assemble_dl(client.as_ref(), &acct, dl, &st).await;
             let available = client.free_space(None).await.ok().flatten().unwrap_or(0);
             let need = compute_need_bytes(dl, available);
@@ -335,7 +405,7 @@ impl Orchestrator {
                 });
             }
 
-            if dl.reclaim_mode == ReclaimMode::Live {
+            if !dl.dry_run {
                 let mut freed = 0u64;
                 let mut done = 0usize;
                 for &i in &to_delete {
@@ -431,6 +501,132 @@ pub fn compute_need_bytes(dl: &DownloaderConfig, available: u64) -> u64 {
     target.saturating_sub(available)
 }
 
+/// 把搜索候选近似成 ManagedView，用于按同一评分体系算其「单位空间收益」。
+/// 仅填评分关心的字段（size/seeders/leechers/discount/free），其余取中性默认。
+fn candidate_view(c: &TorrentView) -> ManagedView {
+    ManagedView {
+        site_id: c.site_id.clone(),
+        torrent_id: c.torrent_id.clone(),
+        info_hash: String::new(),
+        name: c.name.clone(),
+        size_bytes: c.size_bytes,
+        size_gb: c.size_gb,
+        save_path: String::new(),
+        state: String::new(),
+        uploaded_bytes: 0,
+        ratio: 0.0,
+        upload_speed: 0,
+        seeding_secs: 0,
+        idle_secs: 0,
+        min_seed_secs: 0,
+        target_ratio: 0.0,
+        hnr_satisfied: true,
+        protected: false,
+        discount: c.discount.clone(),
+        is_free: c.is_free,
+        free_remaining_secs: c.free_remaining_secs,
+        seeders: c.seeders,
+        leechers: c.leechers,
+        upload_per_gb: 0.0,
+        site_extra: Default::default(),
+    }
+}
+
+/// 一个可被动回收的下载器快照（纯逻辑入参）。
+pub struct PassiveCand<'a> {
+    /// account.downloaders 下标。
+    pub idx: usize,
+    pub cap: u64,
+    pub used: u64,
+    pub reserve: u64,
+    pub weight: f64,
+    pub views: &'a [ManagedView],
+}
+
+/// 被动回收规划（纯逻辑，可单测）：在各候选下载器里挑「单位空间收益严格低于候选」的
+/// 旧种，按收益升序累计直到腾够 cap 缺口；多个可行者选 `weight − 腾位后填充率` 最大者。
+/// 腾不够或无更劣旧种则 None。返回 (downloaders 下标, 待删 victim 视图)。
+pub fn plan_passive(
+    cands: &[PassiveCand],
+    c_size: u64,
+    c_val: f64,
+    allow_break_hnr: bool,
+    w: &scoring::ScoringWeights,
+) -> Option<(usize, Vec<ManagedView>)> {
+    let mut best: Option<(usize, Vec<ManagedView>, f64)> = None; // (idx, victims, score)
+    for cand in cands {
+        // 要让 used' + size + reserve ≤ cap，需腾出的字节
+        let deficit = cand
+            .used
+            .saturating_add(c_size)
+            .saturating_add(cand.reserve)
+            .saturating_sub(cand.cap);
+        if deficit == 0 {
+            continue;
+        }
+        // victim：可回收 + 单位收益严格低于新种，按收益升序
+        let mut vics: Vec<&ManagedView> = cand
+            .views
+            .iter()
+            .filter(|v| scoring::reclaim_eligible(v, allow_break_hnr) && scoring::value_per_gb(v, w) < c_val)
+            .collect();
+        vics.sort_by(|a, b| {
+            scoring::value_per_gb(a, w)
+                .partial_cmp(&scoring::value_per_gb(b, w))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut freed = 0u64;
+        let mut victims: Vec<ManagedView> = vec![];
+        for v in vics {
+            if freed >= deficit {
+                break;
+            }
+            freed += v.size_bytes;
+            victims.push(v.clone());
+        }
+        if freed < deficit {
+            continue; // 腾不够
+        }
+        let used_after = cand.used.saturating_sub(freed);
+        let fill = if cand.cap > 0 { used_after as f64 / cand.cap as f64 } else { 0.0 };
+        let score = cand.weight - fill;
+        if best.as_ref().map(|(_, _, s)| score > *s).unwrap_or(true) {
+            best = Some((cand.idx, victims, score));
+        }
+    }
+    best.map(|(i, victims, _)| (i, victims))
+}
+
+/// 被动回收入口：从运行态拼出候选下载器快照，委托 `plan_passive`。
+fn try_passive_evict(
+    c: &TorrentView,
+    acct: &AccountConfig,
+    dl_clients: &[(String, Arc<dyn Downloader>)],
+    dl_used: &[u64],
+    dl_views: &[Vec<ManagedView>],
+    w: &scoring::ScoringWeights,
+) -> Option<(usize, Vec<ManagedView>)> {
+    let c_val = scoring::value_per_gb(&candidate_view(c), w);
+    let cands: Vec<PassiveCand> = acct
+        .downloaders
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.enabled && d.passive_reclaim && d.capacity_cap.is_some())
+        .map(|(i, d)| {
+            let di = idx_of(dl_clients, &d.id);
+            PassiveCand {
+                idx: i,
+                cap: d.capacity_cap.unwrap_or(0),
+                used: dl_used.get(di).copied().unwrap_or(0),
+                reserve: d.reserve_bytes,
+                weight: d.weight,
+                views: dl_views.get(di).map(|v| v.as_slice()).unwrap_or(&[]),
+            }
+        })
+        .collect();
+    plan_passive(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,8 +646,9 @@ mod tests {
             weight: 1.0,
             reserve_bytes: reserve,
             buffer_bytes: buffer,
-            auto_download: true,
-            reclaim_mode: ReclaimMode::DryRun,
+            dry_run: true,
+            active_reclaim: false,
+            passive_reclaim: true,
             paused_on_add: true,
             adopt_existing_on_first_attach: false,
             enabled: true,
@@ -465,5 +662,76 @@ mod tests {
         assert_eq!(compute_need_bytes(&dl(10 * GB, 0), 5 * GB), 5 * GB);
         assert_eq!(compute_need_bytes(&dl(10 * GB, 0), 100 * GB), 0);
         assert_eq!(compute_need_bytes(&dl(10 * GB, 5 * GB), 12 * GB), 3 * GB);
+    }
+
+    // ---- 被动回收规划 plan_passive ----
+
+    fn mview(name: &str, size_gb: f64, seeders: u64, protected: bool) -> ManagedView {
+        ManagedView {
+            site_id: "mteam".into(),
+            torrent_id: name.into(),
+            info_hash: name.into(),
+            name: name.into(),
+            size_bytes: (size_gb * GB as f64) as u64,
+            size_gb,
+            save_path: String::new(),
+            state: "seeding".into(),
+            uploaded_bytes: 0,
+            ratio: 1.0,
+            upload_speed: 0,
+            seeding_secs: 0,
+            idle_secs: 0,
+            min_seed_secs: 0,
+            target_ratio: 0.0,
+            hnr_satisfied: true,
+            protected,
+            discount: autopt_core::model::Discount::Normal,
+            is_free: false,
+            free_remaining_secs: 0,
+            seeders,
+            leechers: 1,
+            upload_per_gb: 0.0,
+            site_extra: Default::default(),
+        }
+    }
+
+    fn weights() -> scoring::ScoringWeights {
+        scoring::Objective::default().weights()
+    }
+
+    #[test]
+    fn passive_evicts_enough_lower_value() {
+        let w = weights();
+        let views = vec![mview("a", 6.0, 100, false), mview("b", 6.0, 100, false)];
+        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
+        // 缺口 = 100+10+0-100 = 10GB；c_val 极大 → 旧种都更劣
+        let (idx, victims) = plan_passive(&cands, 10 * GB, 1e9, false, &w).expect("应可腾位");
+        assert_eq!(idx, 0);
+        assert_eq!(victims.len(), 2); // 两个 6GB 凑够 10GB
+    }
+
+    #[test]
+    fn passive_guard_blocks_when_new_not_better() {
+        let w = weights();
+        let views = vec![mview("a", 6.0, 100, false)];
+        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
+        // c_val = 0 → 没有「严格更劣」的旧种可换 → 不换（防抖动护栏）
+        assert!(plan_passive(&cands, 10 * GB, 0.0, false, &w).is_none());
+    }
+
+    #[test]
+    fn passive_none_when_cannot_free_enough() {
+        let w = weights();
+        let views = vec![mview("a", 3.0, 100, false)]; // 仅 3GB 可腾
+        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
+        assert!(plan_passive(&cands, 10 * GB, 1e9, false, &w).is_none());
+    }
+
+    #[test]
+    fn passive_skips_protected_victims() {
+        let w = weights();
+        let views = vec![mview("a", 20.0, 100, true)]; // 够大但受保护
+        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
+        assert!(plan_passive(&cands, 10 * GB, 1e9, false, &w).is_none());
     }
 }

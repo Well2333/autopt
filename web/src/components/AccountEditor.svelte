@@ -419,7 +419,7 @@
                     <div class="flex items-center gap-2">
                       <span class="num font-semibold">{dl.id}</span>
                       {#if dl.enabled}<Badge tone="teal" dot>启用</Badge>{:else}<Badge tone="mute">停用</Badge>{/if}
-                      {#if dl.reclaim_mode === 'live'}<Badge tone="danger">实删</Badge>{:else}<Badge tone="info">模拟</Badge>{/if}
+                      {#if dl.dry_run}<Badge tone="info">模拟运行</Badge>{:else}<Badge tone="danger">实际运行</Badge>{/if}
                     </div>
                     <div class="num mt-1 space-y-0.5 text-xs text-[var(--color-ink-faint)]">
                       <div>{dl.kind} · 权重 {dl.weight}</div>

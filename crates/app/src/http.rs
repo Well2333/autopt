@@ -97,8 +97,9 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
                 "id": d.id, "free": free, "used": used, "count": cnt,
                 "capacity_cap": dcfg.and_then(|d| d.capacity_cap),
                 "weight": dcfg.map(|d| d.weight).unwrap_or(1.0),
-                "reclaim_mode": dcfg.map(|d| d.reclaim_mode),
-                "auto_download": dcfg.map(|d| d.auto_download).unwrap_or(true),
+                "dry_run": dcfg.map(|d| d.dry_run).unwrap_or(true),
+                "active_reclaim": dcfg.map(|d| d.active_reclaim).unwrap_or(false),
+                "passive_reclaim": dcfg.map(|d| d.passive_reclaim).unwrap_or(true),
             }));
         }
         let scan = sched.get(&format!("{}:scan", rt.id)).copied().unwrap_or_default();

@@ -5,7 +5,6 @@
 // ============================================================
 
 // ===== shared enums =====
-export type ReclaimMode = 'dry_run' | 'live';
 export type Objective = 'balanced' | 'max_upload' | 'max_bonus';
 export type Eviction = 'preserve_large' | 'fewest_deletions' | 'min_overshoot';
 export type ReclaimTiming = 'on_pressure' | 'eager_buffer' | 'replace_on_better';
@@ -88,8 +87,12 @@ export interface DownloaderCfg {
   weight: number;
   reserve_bytes: number;
   buffer_bytes: number;
-  auto_download: boolean;
-  reclaim_mode: ReclaimMode;
+  /** 模拟运行：开=只预览不执行（合并自原 auto_download + auto-delete）。 */
+  dry_run: boolean;
+  /** 主动回收：定时维持预留空间。默认关。 */
+  active_reclaim: boolean;
+  /** 被动回收：加种时空间不足以旧换新。默认开。 */
+  passive_reclaim: boolean;
   paused_on_add: boolean;
   adopt_existing_on_first_attach: boolean;
   enabled: boolean;
@@ -218,8 +221,9 @@ export interface DashboardDownloader {
   count: number;
   capacity_cap: number | null;
   weight: number;
-  reclaim_mode: string;
-  auto_download: boolean;
+  dry_run: boolean;
+  active_reclaim: boolean;
+  passive_reclaim: boolean;
 }
 
 export interface DashboardTaskTiming {

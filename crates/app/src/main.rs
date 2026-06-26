@@ -15,7 +15,7 @@ mod util;
 use std::sync::Arc;
 
 use config::crypto::Crypto;
-use config::{AccountConfig, Config, ConfigStore, DownloaderConfig, ReclaimMode};
+use config::{AccountConfig, Config, ConfigStore, DownloaderConfig};
 use orchestrator::Orchestrator;
 use state::AppState;
 use tower_http::cors::CorsLayer;
@@ -109,7 +109,6 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         allow_break_hnr: false,
         objective: Default::default(),
         eviction: Default::default(),
-        reclaim_timing: Default::default(),
         weights_override: None,
         max_add_per_cycle: 5,
         enabled: true,
@@ -128,8 +127,9 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         weight: 1.0,
         reserve_bytes: 10 * 1_073_741_824,
         buffer_bytes: 0,
-        auto_download: true,
-        reclaim_mode: ReclaimMode::DryRun, // 安全：联调只算不删
+        dry_run: true, // 安全：默认模拟运行，只算不动；用户在 UI 显式关闭后才实际加种/删种
+        active_reclaim: false,
+        passive_reclaim: true,
         paused_on_add: true,
         adopt_existing_on_first_attach: true,
         enabled: true,

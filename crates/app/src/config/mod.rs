@@ -141,8 +141,6 @@ pub struct AccountConfig {
     #[serde(default)]
     pub eviction: EvictionGranularity,
     #[serde(default)]
-    pub reclaim_timing: ReclaimTiming,
-    #[serde(default)]
     pub weights_override: Option<ScoringWeights>,
     #[serde(default = "default_max_add")]
     pub max_add_per_cycle: u32,
@@ -210,10 +208,19 @@ pub struct DownloaderConfig {
     pub reserve_bytes: u64,
     #[serde(default)]
     pub buffer_bytes: u64,
+    /// 模拟运行：开启时只预览、不执行——既不真正加种，也不真正删种。
+    /// 这是「自动下载」与「自动删除」合并后的唯一总开关，默认开启（安全优先）。
+    /// 关闭后本下载器才会实际加种 / 删种。
     #[serde(default = "yes")]
-    pub auto_download: bool,
+    pub dry_run: bool,
+    /// 主动回收：定时（reclaim_cron）检查，剩余空间低于 reserve 即删低效种子以维持预留。
+    /// 默认关闭——不会仅为维持 headroom 而删种，除非显式开启。
     #[serde(default)]
-    pub reclaim_mode: ReclaimMode,
+    pub active_reclaim: bool,
+    /// 被动回收：加种时空间不足，删掉「单位空间收益更低」的旧种给更优新种腾位（以旧换新）。
+    /// 默认开启——这是滚动更新的核心；仅当新种单位收益严格更高时才换。
+    #[serde(default = "yes")]
+    pub passive_reclaim: bool,
     #[serde(default = "yes")]
     pub paused_on_add: bool,
     /// 首次自动接管：新下载器若无任何 autopt 标签则整体纳管。
@@ -221,25 +228,6 @@ pub struct DownloaderConfig {
     pub adopt_existing_on_first_attach: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
-}
-
-// ===================== 枚举 =====================
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReclaimTiming {
-    #[default]
-    OnPressure,
-    EagerBuffer,
-    ReplaceOnBetter,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReclaimMode {
-    #[default]
-    DryRun,
-    Live,
 }
 
 // ===================== 网络/代理 =====================
@@ -510,7 +498,6 @@ mod tests {
             allow_break_hnr: false,
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
-            reclaim_timing: ReclaimTiming::default(),
             weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
@@ -539,7 +526,6 @@ mod tests {
             allow_break_hnr: false,
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
-            reclaim_timing: ReclaimTiming::default(),
             weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
@@ -566,7 +552,6 @@ mod tests {
             allow_break_hnr: false,
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
-            reclaim_timing: ReclaimTiming::default(),
             weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
@@ -583,8 +568,9 @@ mod tests {
                 weight: 1.0,
                 reserve_bytes: 0,
                 buffer_bytes: 0,
-                auto_download: true,
-                reclaim_mode: ReclaimMode::DryRun,
+                dry_run: true,
+                active_reclaim: false,
+                passive_reclaim: true,
                 paused_on_add: true,
                 adopt_existing_on_first_attach: false,
                 enabled: true,

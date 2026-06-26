@@ -34,8 +34,9 @@
       weight: 1,
       reserve_bytes: 10 * 1024 ** 3,
       buffer_bytes: 0,
-      auto_download: true,
-      reclaim_mode: 'dry_run',
+      dry_run: true,
+      active_reclaim: false,
+      passive_reclaim: true,
       paused_on_add: true,
       adopt_existing_on_first_attach: false,
       enabled: true,
@@ -134,6 +135,34 @@
       ⚠ 切勿让同一站点的多个账号使用同一公网 IP 的下载器（含同机不同端口/容器），多账号同 IP 是封号高危行为。
     </div>
 
+    <!-- PROMINENT 模拟运行总开关：合并「自动下载 + 自动删除」，放在最前，避免用户不知道而无法加种 -->
+    <div
+      class="rounded-xl border-2 p-4"
+      style="border-color:{d.dry_run ? 'var(--color-info)' : 'rgba(240,86,106,0.6)'};background:{d.dry_run ? 'rgba(90,169,240,0.08)' : 'rgba(240,86,106,0.08)'};"
+    >
+      <div class="flex items-center justify-between gap-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 text-base font-bold" style="color:{d.dry_run ? 'var(--color-info)' : 'var(--color-danger)'};">
+            {d.dry_run ? '🟦 模拟运行中' : '🟥 实际运行中'}
+            <span class="num text-xs font-normal text-[var(--color-ink-dim)]">dry_run</span>
+          </div>
+          <div class="mt-1 text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
+            {#if d.dry_run}
+              只<b>预览</b>、不执行：既不会真的加种，也不会真的删种。确认规则无误后请<b>关闭</b>本开关，才会真正自动加种 / 回收。
+            {:else}
+              已实际运行：命中准入规则会<b>真实加种</b>，回收会<b>真实删除</b>种子与磁盘文件。
+            {/if}
+          </div>
+        </div>
+        <Toggle
+          checked={!d.dry_run}
+          danger={!d.dry_run}
+          onchange={(v) => (d = { ...d, dry_run: !v })}
+          label={d.dry_run ? '模拟' : '实际'}
+        />
+      </div>
+    </div>
+
     <div class="grid grid-cols-2 gap-3">
       <Field label="标识 (id)" hint="该账号下唯一。">
         <input class="field" value={d.id} disabled={isEdit} oninput={(e) => (d = { ...d, id: (e.currentTarget as HTMLInputElement).value })} placeholder="qbit" />
@@ -168,10 +197,10 @@
           </select>
         </div>
       </Field>
-      <Field label="预留空间 reserve (GiB)" hint={`低于它触发回收。${fmtBytes(d.reserve_bytes)}`}>
+      <Field label="预留空间 reserve (GiB)" hint={`预留底线：主动回收维持它，被动回收据它判断是否需腾位。当前 ${fmtBytes(d.reserve_bytes)}`}>
         <input class="field" type="number" min="0" step="1" value={gibInput(d.reserve_bytes)} oninput={(e) => setGib('reserve_bytes', +(e.currentTarget as HTMLInputElement).value)} />
       </Field>
-      <Field label="缓冲空间 buffer (GiB)" hint={`仅「提前留缓冲」生效。${fmtBytes(d.buffer_bytes)}`}>
+      <Field label="缓冲空间 buffer (GiB)" hint={`主动回收时多删到 reserve+buffer，留更多余量；0=只删到 reserve。当前 ${fmtBytes(d.buffer_bytes)}`}>
         <input class="field" type="number" min="0" step="1" value={gibInput(d.buffer_bytes)} oninput={(e) => setGib('buffer_bytes', +(e.currentTarget as HTMLInputElement).value)} />
       </Field>
     </div>
@@ -203,25 +232,37 @@
       {/if}
     </div>
 
-    <!-- behaviour toggles -->
+    <!-- 回收策略：两种独立的回收 -->
     <div class="hairline space-y-3 pt-4">
-      <div class="rounded-lg border p-3.5" style="border-color:{d.reclaim_mode === 'live' ? 'rgba(240,86,106,0.45)' : 'var(--color-line)'};background:{d.reclaim_mode === 'live' ? 'rgba(240,86,106,0.06)' : 'transparent'};">
-        <div class="flex items-center justify-between gap-3">
-          <div><div class="text-sm font-semibold">回收方式 reclaim_mode</div><div class="text-xs text-[var(--color-ink-faint)]">「仅模拟」不删除；「实际删除」会真删种子与磁盘文件。</div></div>
-          <Toggle checked={d.reclaim_mode === 'live'} danger onchange={(v) => (d = { ...d, reclaim_mode: v ? 'live' : 'dry_run' })} label={d.reclaim_mode === 'live' ? '实际删除' : '仅模拟'} />
+      <div class="lbl">回收策略</div>
+
+      <div class="flex items-start justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
+        <div class="min-w-0">
+          <div class="text-sm font-semibold">被动回收 passive_reclaim<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">加种时触发</span></div>
+          <div class="mt-0.5 text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
+            扫到值得加的新种、但空间不足时，<b>就地删掉「单位空间收益更低」的旧种</b>给它腾位（以旧换新，仅当新种严格更优才换）。这是滚动更新的核心；<b>不下新种就不会触发</b>。
+          </div>
         </div>
-        {#if d.reclaim_mode === 'live'}<p class="mt-2 text-[0.7rem] text-[var(--color-danger)]">⚠ 已开启实际删除，请确认保留规则正确无误。</p>{/if}
+        <Toggle checked={d.passive_reclaim} onchange={(v) => (d = { ...d, passive_reclaim: v })} />
       </div>
 
-      <div class="grid gap-3 sm:grid-cols-2">
-        <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
-          <div><div class="text-sm font-semibold">自动下载 auto_download</div><div class="text-xs text-[var(--color-ink-faint)]">命中准入规则即自动加种。</div></div>
-          <Toggle checked={d.auto_download} onchange={(v) => (d = { ...d, auto_download: v })} />
+      <div class="flex items-start justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
+        <div class="min-w-0">
+          <div class="text-sm font-semibold">主动回收 active_reclaim<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">定时触发</span></div>
+          <div class="mt-0.5 text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
+            按回收计划定时巡检，<b>与是否加种无关</b>：只要剩余空间低于预留线（reserve），就删低效种子把余量恢复到预留线之上，<b>始终留好 headroom</b>。
+          </div>
         </div>
-        <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
-          <div><div class="text-sm font-semibold">添加后暂停 paused_on_add</div><div class="text-xs text-[var(--color-ink-faint)]">加种后先暂停。</div></div>
-          <Toggle checked={d.paused_on_add} onchange={(v) => (d = { ...d, paused_on_add: v })} />
-        </div>
+        <Toggle checked={d.active_reclaim} onchange={(v) => (d = { ...d, active_reclaim: v })} />
+      </div>
+
+      <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">
+        两者是否<b>真实删除</b>由上方「模拟运行」总开关统一控制：模拟运行开 = 只预览，关 = 实删。挑哪些种子按账号的「驱逐策略」。
+      </p>
+
+      <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
+        <div><div class="text-sm font-semibold">添加后暂停 paused_on_add</div><div class="text-xs text-[var(--color-ink-faint)]">加种后先暂停，不立即开始下载。</div></div>
+        <Toggle checked={d.paused_on_add} onchange={(v) => (d = { ...d, paused_on_add: v })} />
       </div>
 
       <div class="rounded-lg border p-3.5" style="border-color:{d.adopt_existing_on_first_attach ? 'rgba(231,185,74,0.45)' : 'var(--color-line)'};background:{d.adopt_existing_on_first_attach ? 'rgba(231,185,74,0.06)' : 'transparent'};">
