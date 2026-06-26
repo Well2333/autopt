@@ -76,12 +76,13 @@
   </div>
 
   <div class="space-y-5 p-5">
-    <Field label="代理地址 proxy_url" hint="留空 = 不使用代理">
+    <Field label="代理地址 proxy_url" hint="支持 http:// 与 socks5://（如 http://127.0.0.1:7890、socks5://127.0.0.1:1080）；留空=不使用代理。">
       <input class="field" value={n.proxy_url ?? ''} oninput={(e) => setProxy((e.currentTarget as HTMLInputElement).value)} placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
     </Field>
 
     <div class="hairline space-y-3 pt-5">
       <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-ink-dim)]">代理生效范围 (scopes)</h4>
+      <p class="-mt-1 text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">勾选后该类请求才走代理。Telegram=机器人 API；PT 站点=连 m-team 等站点；下载器=连 qBit/Transmission；Webhook/Bark/ntfy=对应通知渠道。SMTP 暂不支持代理（lettre 限制）。</p>
       <div class="grid gap-3 sm:grid-cols-2">
         {#each SCOPES as s (s.key)}
           <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">

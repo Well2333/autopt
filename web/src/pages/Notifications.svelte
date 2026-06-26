@@ -206,14 +206,14 @@
       <div class="space-y-4 p-5">
         <div class="flex items-center justify-between rounded-lg border p-3.5" style="border-color:{cfg.enabled ? 'rgba(52,211,181,0.35)' : 'var(--color-line)'};background:{cfg.enabled ? 'rgba(52,211,181,0.05)' : 'transparent'};">
           <div>
-            <div class="text-sm font-semibold">启用通知</div>
-            <div class="text-xs text-[var(--color-ink-faint)]">总开关，关闭后所有渠道与事件均不推送</div>
+            <div class="text-sm font-semibold">启用通知 (enabled)</div>
+            <div class="text-xs text-[var(--color-ink-faint)]">通知系统总开关，关闭后所有渠道与事件均不推送。</div>
           </div>
           <Toggle checked={cfg.enabled} onchange={(v) => { if (cfg) cfg = { ...cfg, enabled: v }; }} label={cfg.enabled ? '已启用' : '已停用'} />
         </div>
 
         <div class="grid gap-4 sm:grid-cols-2">
-          <Field label="定期摘要间隔" hint={cfg.summary_interval_secs > 0 ? `每 ${summaryHours} 小时 ${summaryMins} 分钟推送一次概况` : '设为 0 则不推送定期摘要'}>
+          <Field label="摘要间隔 (summary_interval)" hint={cfg.summary_interval_secs > 0 ? `每隔多久推送一次概况摘要；当前每 ${summaryHours} 小时 ${summaryMins} 分钟一次。` : '每隔多久推送一次概况摘要；设为 0 则不推送定期摘要。'}>
             <div class="flex items-center gap-2">
               <input class="field" type="number" min="0" step="1" bind:value={summaryHours} oninput={applySummary} />
               <span class="text-xs text-[var(--color-ink-faint)]">时</span>

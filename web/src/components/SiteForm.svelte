@@ -55,20 +55,20 @@
 
 <Modal {open} title={isEdit ? '编辑站点' : '添加站点'} {onclose}>
   <div class="space-y-4">
-    <Field label="站点 ID" hint="唯一标识，例如 mteam">
+    <Field label="标识 (id)" hint="站点唯一名，例如 mteam。">
       <input class="field" bind:value={id} disabled={isEdit} placeholder="mteam" />
     </Field>
-    <Field label="类型 (kind)">
+    <Field label="类型 (kind)" hint="站点种类（当前 mteam）。">
       <input class="field" bind:value={kind} placeholder="mteam" />
     </Field>
-    <Field label="Base URL（可选）" hint="留空使用默认地址">
+    <Field label="API 基址 base（可选）" hint="站点 API 地址，留空用默认 https://api.m-team.cc。">
       <input class="field" bind:value={base} placeholder="https://api.m-team.cc" />
     </Field>
-    <Field label="API Key" hint={isEdit && site?.has_key ? '已配置密钥，留空则保持不变' : '站点 API 密钥'}>
+    <Field label="API 密钥 (api_key)" hint={isEdit && site?.has_key ? '已配置密钥，留空则保持不变。' : '在站点「控制台/实验室」生成的密钥，加密保存。'}>
       <input class="field" type="password" bind:value={apiKey} placeholder={isEdit && site?.has_key ? '••••••••（保持不变）' : '粘贴 API Key'} />
     </Field>
-    <div class="flex items-center justify-between">
-      <span class="lbl">启用</span>
+    <div class="flex items-center justify-between gap-3">
+      <div><span class="lbl">启用</span><div class="text-[0.7rem] text-[var(--color-ink-faint)]">是否使用该站点。</div></div>
       <Toggle checked={enabled} onchange={(v) => (enabled = v)} />
     </div>
   </div>

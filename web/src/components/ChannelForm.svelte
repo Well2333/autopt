@@ -40,6 +40,33 @@
     starttls: 'STARTTLS',
   };
 
+  // one-line plain-language help under each field
+  const FIELD_HINTS: Record<string, string> = {
+    token: '机器人令牌（加密保存）。',
+    chat_ids: '接收通知的会话；可用下方「配对」自动获取。',
+    url: '接收 POST JSON 的地址。',
+    base: 'Bark 服务器地址。',
+    device_key: 'Bark 设备密钥。',
+    server: 'ntfy 服务器地址。',
+    topic: 'ntfy 主题。',
+    host: '邮件服务器地址。',
+    port: '邮件服务器端口。',
+    username: '登录用户名。',
+    password: '登录密码（加密保存）。',
+    from: '发件地址。',
+    to: '收件地址（逗号分隔）。',
+    starttls: '是否使用 STARTTLS。',
+  };
+
+  // dynamic description for the channel kind <select>
+  const KIND_DESC: Record<string, string> = {
+    telegram: 'Telegram：用机器人 token + chat_ids 推送，可用「配对」自动获取 chat。',
+    webhook: 'Webhook：向指定 URL POST 一段 JSON。',
+    bark: 'Bark：iOS 推送，需服务器地址与设备密钥。',
+    ntfy: 'ntfy：基于服务器+主题的推送，token 可选。',
+    smtp: 'SMTP：通过邮件服务器发邮件，支持 STARTTLS。',
+  };
+
   let id = $state('');
   let kind = $state('telegram');
   let enabled = $state(true);
@@ -249,8 +276,9 @@
       </Field>
       <Field label="类型 (kind)">
         <select class="field" value={kind} disabled={isEdit} onchange={(e) => onKind((e.currentTarget as HTMLSelectElement).value)}>
-          {#each kinds as k (k.kind)}<option value={k.kind}>{k.label}</option>{/each}
+          {#each kinds as k (k.kind)}<option value={k.kind} title={KIND_DESC[k.kind]}>{k.label}</option>{/each}
         </select>
+        {#if KIND_DESC[kind]}<p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{KIND_DESC[kind]}</p>{/if}
       </Field>
     </div>
 
@@ -258,16 +286,16 @@
       {#each kindSchema.fields as f (f)}
         {@const isSecret = kindSchema.secrets.includes(f)}
         {#if BOOL_FIELDS.has(f)}
-          <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
-            <span class="text-sm font-semibold">{FIELD_LABELS[f] ?? f}</span>
+          <div class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
+            <div><span class="text-sm font-semibold">{FIELD_LABELS[f] ?? f}</span>{#if FIELD_HINTS[f]}<div class="text-[0.7rem] text-[var(--color-ink-faint)]">{FIELD_HINTS[f]}</div>{/if}</div>
             <Toggle checked={values[f] === true} onchange={(v) => setVal(f, v)} />
           </div>
         {:else if NUMBER_FIELDS.has(f)}
-          <Field label={FIELD_LABELS[f] ?? f}>
+          <Field label={FIELD_LABELS[f] ?? f} hint={FIELD_HINTS[f]}>
             <input class="field" type="number" min="1" step="1" value={String(values[f] ?? '')} oninput={(e) => setVal(f, (e.currentTarget as HTMLInputElement).value)} placeholder="587" />
           </Field>
         {:else if isSecret}
-          <Field label={FIELD_LABELS[f] ?? f} hint={hasSecret[f] ? '已设置，留空保持不变' : undefined}>
+          <Field label={FIELD_LABELS[f] ?? f} hint={hasSecret[f] ? '已设置，留空保持不变。' : FIELD_HINTS[f]}>
             <input
               class="field"
               type="password"
@@ -277,7 +305,7 @@
             />
           </Field>
         {:else}
-          <Field label={FIELD_LABELS[f] ?? f}>
+          <Field label={FIELD_LABELS[f] ?? f} hint={FIELD_HINTS[f]}>
             <input class="field" value={String(values[f] ?? '')} oninput={(e) => setVal(f, (e.currentTarget as HTMLInputElement).value)} />
           </Field>
         {/if}
@@ -285,7 +313,7 @@
     {/if}
 
     {#if kind === 'telegram'}
-      <Field label="自定义 API 基址（可选）" hint="当 api.telegram.org 无法直连时使用；留空走默认">
+      <Field label="自定义 API 基址 api_base（可选）" hint="默认 api.telegram.org 不通时填自定义 Bot API 基址；留空走默认。">
         <input class="field" value={apiBase} oninput={(e) => (apiBase = (e.currentTarget as HTMLInputElement).value)} placeholder="https://api.telegram.org" />
       </Field>
 
@@ -319,8 +347,8 @@
       </div>
     {/if}
 
-    <div class="flex items-center justify-between">
-      <span class="lbl">启用</span>
+    <div class="flex items-center justify-between gap-3">
+      <div><span class="lbl">启用</span><div class="text-[0.7rem] text-[var(--color-ink-faint)]">是否启用该渠道。</div></div>
       <Toggle checked={enabled} onchange={(v) => (enabled = v)} />
     </div>
   </div>

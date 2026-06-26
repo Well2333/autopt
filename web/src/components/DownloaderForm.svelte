@@ -61,19 +61,19 @@
 <Modal {open} title={isEdit ? '编辑下载器' : '添加下载器'} {onclose}>
   <div class="space-y-4">
     <div class="grid grid-cols-2 gap-3">
-      <Field label="ID"><input class="field" bind:value={id} disabled={isEdit} placeholder="qbit" /></Field>
-      <Field label="类型"><input class="field" bind:value={kind} placeholder="qbittorrent" /></Field>
+      <Field label="标识 (id)" hint="下载器的唯一名。"><input class="field" bind:value={id} disabled={isEdit} placeholder="qbit" /></Field>
+      <Field label="类型 (kind)" hint="qBittorrent 或 Transmission。"><input class="field" bind:value={kind} placeholder="qbittorrent" /></Field>
     </div>
-    <Field label="名称"><input class="field" bind:value={name} placeholder="主下载器" /></Field>
-    <Field label="WebUI 地址"><input class="field" bind:value={url} placeholder="https://host:port/" /></Field>
+    <Field label="名称 (name)" hint="下载器的显示名。"><input class="field" bind:value={name} placeholder="主下载器" /></Field>
+    <Field label="地址 (url)" hint="Web 面板/RPC 地址，如 https://host:port/。"><input class="field" bind:value={url} placeholder="https://host:port/" /></Field>
     <div class="grid grid-cols-2 gap-3">
-      <Field label="用户名"><input class="field" bind:value={username} placeholder="admin" /></Field>
-      <Field label="密码" hint={isEdit && dl?.has_password ? '留空则保持不变' : undefined}>
+      <Field label="用户名" hint="登录凭据。"><input class="field" bind:value={username} placeholder="admin" /></Field>
+      <Field label="密码" hint={isEdit && dl?.has_password ? '密码加密保存；留空则保持不变。' : '登录凭据，密码加密保存。'}>
         <input class="field" type="password" bind:value={password} placeholder={isEdit && dl?.has_password ? '••••••••' : ''} />
       </Field>
     </div>
-    <div class="flex items-center justify-between">
-      <span class="lbl">启用</span>
+    <div class="flex items-center justify-between gap-3">
+      <div><span class="lbl">启用</span><div class="text-[0.7rem] text-[var(--color-ink-faint)]">是否连接该下载器。</div></div>
       <Toggle checked={enabled} onchange={(v) => (enabled = v)} />
     </div>
   </div>
