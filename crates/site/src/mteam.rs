@@ -68,6 +68,11 @@ impl SiteAdapter for MTeamAdapter {
         "mteam"
     }
 
+    fn detail_url(&self, torrent_id: &str) -> Option<String> {
+        // m-team 详情页在 web 站点 kp.m-team.cc（与 api.m-team.cc 不同子域）。
+        Some(format!("https://kp.m-team.cc/detail/{torrent_id}"))
+    }
+
     async fn search(&self, q: &SearchQuery) -> anyhow::Result<Vec<TorrentView>> {
         self.search_limiter.acquire().await;
         let body = serde_json::json!({

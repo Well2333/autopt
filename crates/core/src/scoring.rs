@@ -28,29 +28,37 @@ impl Objective {
     /// 出厂默认权重。
     pub fn weights(&self) -> ScoringWeights {
         match self {
+            // 均衡：上传与魔力对等，免费有实质权重；惩罚适中（各分量已归一到可比尺度）。
             Objective::Balanced => ScoringWeights {
                 w_up: 1.0,
                 w_bonus: 1.0,
-                w_free: 0.5,
+                w_free: 0.8,
                 w_sat: 0.5,
                 w_idle: 0.5,
             },
             Objective::MaxUpload => ScoringWeights {
-                w_up: 2.0,
+                w_up: 2.2,
                 w_bonus: 0.3,
-                w_free: 1.0,
-                w_sat: 0.8,
-                w_idle: 0.8,
+                w_free: 1.2,
+                w_sat: 0.9,
+                w_idle: 0.9,
             },
             Objective::MaxBonus => ScoringWeights {
                 w_up: 0.3,
-                w_bonus: 2.0,
+                w_bonus: 2.2,
                 w_free: 0.4,
                 w_sat: 0.1,
                 w_idle: 0.3,
             },
         }
     }
+}
+
+/// 饱和映射 x/(x+k) → [0,1)，k 为半饱和点。用于把无界量归一到可比尺度。
+#[inline]
+fn sat(x: f64, k: f64) -> f64 {
+    let x = x.max(0.0);
+    x / (x + k)
 }
 
 /// 同优先级淘汰粒度（spec §19.2）。
@@ -66,11 +74,25 @@ pub enum EvictionGranularity {
     MinOvershoot,
 }
 
-/// 魔力速率估算：体积大、做种久、做种人少 → 更高。归一到「每 GB·小时」量级。
+/// 做种稀缺度 [0,1]：做种人越少越高。用 sqrt 平滑（避免 1/(1+n) 在 n 小时塌得太快）。
+#[inline]
+fn rarity(seeders: u64) -> f64 {
+    1.0 / (1.0 + (seeders as f64).sqrt())
+}
+
+/// 魔力速率估算（≈ NexusPHP 魔力∝体积 × 做种稀缺 × 折扣加成）。
+/// **保持线性于体积**——这样 `value_per_gb` 的魔力分量只取决于稀缺/折扣，与体积无关，
+/// 回收按单位空间收益排序时体积不会双重影响。
 pub fn estimate_bonus_rate(mv: &ManagedView) -> f64 {
-    let rarity = 1.0 / (1.0 + mv.seeders as f64); // 人越少越高
-    let mult = mv.discount.upload_multiplier();
-    mv.size_gb * rarity * mult
+    mv.size_gb * rarity(mv.seeders) * mv.discount.upload_multiplier()
+}
+
+/// 免费分 [0,1]：免费基础分 0.6，free 窗口越长加成越高（有更多时间产生上传）。
+fn free_credit(mv: &ManagedView) -> f64 {
+    if !mv.is_free {
+        return 0.0;
+    }
+    0.6 + 0.4 * sat(mv.free_remaining_secs as f64, 24.0 * 3600.0)
 }
 
 /// 上传速率归一（MB/s，log 压缩避免极端值主导）。
@@ -79,28 +101,27 @@ fn upload_rate_norm(mv: &ManagedView) -> f64 {
     (1.0 + mbps).ln()
 }
 
-/// 饱和惩罚：有人做种却没人下载，边际上传贡献低。
+/// 饱和惩罚 [0,1]：有人做种却没人下载，边际上传贡献低；做种越多惩罚越大。
 fn saturation_penalty(mv: &ManagedView) -> f64 {
     if mv.leechers == 0 {
-        (mv.seeders as f64).min(50.0) / 10.0
+        sat(mv.seeders as f64, 50.0)
     } else {
         0.0
     }
 }
 
-/// 闲置惩罚：长期零上传。
+/// 闲置惩罚 [0,1]：长期零上传，闲置越久惩罚越大。
 fn idle_penalty(mv: &ManagedView) -> f64 {
     if mv.upload_speed == 0 {
-        (mv.idle_secs as f64 / 3600.0).min(48.0) / 12.0
+        sat(mv.idle_secs as f64 / 3600.0, 12.0)
     } else {
         0.0
     }
 }
 
-/// 综合价值分（越高越值得保留）。
+/// 综合价值分（越高越值得保留）。用于在管种子的回收排序。
 pub fn value(mv: &ManagedView, w: &ScoringWeights) -> f64 {
-    w.w_up * upload_rate_norm(mv) + w.w_bonus * estimate_bonus_rate(mv)
-        + w.w_free * if mv.is_free { 1.0 } else { 0.0 }
+    w.w_up * upload_rate_norm(mv) + w.w_bonus * estimate_bonus_rate(mv) + w.w_free * free_credit(mv)
         - w.w_sat * saturation_penalty(mv)
         - w.w_idle * idle_penalty(mv)
 }
@@ -108,6 +129,23 @@ pub fn value(mv: &ManagedView, w: &ScoringWeights) -> f64 {
 /// 单位空间收益（用于回收排序）。
 pub fn value_per_gb(mv: &ManagedView, w: &ScoringWeights) -> f64 {
     value(mv, w) / mv.size_gb.max(1e-6)
+}
+
+/// 候选种子的「优秀度」评分（用于扫描时挑选最值得下的种子）。
+///
+/// 与在管 `value` 不同：新种尚无实际上传速率，故用 **leechers 作上传量预期**
+/// （等待者越多、越可能产生上传），并结合 **站点魔力速率** 与 **免费加成**，
+/// 各分量归一到可比尺度后用账号 `objective` 权重综合。越高越值得下载。
+pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights) -> f64 {
+    let mult = mv.discount.upload_multiplier(); // 2xfree → 上传按 2 倍计入
+                                                // 上传预期 [0,2]：需求(leechers) 经 sat 归一，再乘折扣加成
+    let upload_expect = sat(mv.leechers as f64, 8.0) * mult;
+    // 魔力速率归一 [0,~1]：体积(sat) × 稀缺 × 折扣
+    let bonus = sat(mv.size_gb, 80.0) * rarity(mv.seeders) * mult;
+    let free = free_credit(mv);
+    // 复用 w_sat 抑制「无人下载」的种子（上传预期为 0 时）
+    let sat_pen = if mv.leechers == 0 { sat(mv.seeders as f64, 50.0) } else { 0.0 };
+    w.w_up * upload_expect + w.w_bonus * bonus + w.w_free * free - w.w_sat * sat_pen
 }
 
 /// 是否可作为回收候选（保护 / HnR 守卫）。
@@ -300,7 +338,8 @@ mod tests {
     #[test]
     fn preserve_large_deletes_small_first() {
         let w = Objective::Balanced.weights();
-        // 三个同「单位空间价值」：leechers>0 消除饱和惩罚、零上传零闲置，value/gb 仅取决于 rarity（相同）
+        // 三个同「单位空间价值」：leechers>0 消除饱和惩罚、零上传零闲置、同 seeders/free，
+        // value = w_bonus·size·rarity ⇒ value_per_gb = w_bonus·rarity，与体积无关（相同）。
         let small = mv(2.0, 0, 5, 5, false);
         let mid = mv(10.0, 0, 5, 5, false);
         let big = mv(40.0, 0, 5, 5, false);
@@ -315,6 +354,42 @@ mod tests {
             select_for_space(&views, &ranked, need, EvictionGranularity::FewestDeletions, &w);
         assert_eq!(chosen2.len(), 1);
         assert_eq!(views[chosen2[0]].size_gb, 40.0);
+    }
+
+    #[test]
+    fn candidate_more_leechers_scores_higher() {
+        // 上传量预期：等待者越多越值得下
+        let w = Objective::Balanced.weights();
+        let hot = mv(5.0, 0, 3, 50, true);
+        let cold = mv(5.0, 0, 3, 1, true);
+        assert!(candidate_score(&hot, &w) > candidate_score(&cold, &w));
+    }
+
+    #[test]
+    fn candidate_2xfree_beats_free() {
+        let w = Objective::Balanced.weights();
+        let mut twox = mv(20.0, 0, 5, 10, true);
+        twox.discount = Discount::Free2x;
+        let free = mv(20.0, 0, 5, 10, true);
+        assert!(candidate_score(&twox, &w) > candidate_score(&free, &w));
+    }
+
+    #[test]
+    fn candidate_free_beats_paid_under_balanced() {
+        let w = Objective::Balanced.weights();
+        let free = mv(20.0, 0, 5, 10, true);
+        let paid = mv(20.0, 0, 5, 10, false);
+        assert!(candidate_score(&free, &w) > candidate_score(&paid, &w));
+    }
+
+    #[test]
+    fn candidate_longer_free_window_scores_higher() {
+        let w = Objective::Balanced.weights();
+        let mut long = mv(20.0, 0, 5, 10, true);
+        long.free_remaining_secs = 7 * 86_400;
+        let mut short = mv(20.0, 0, 5, 10, true);
+        short.free_remaining_secs = 3600;
+        assert!(candidate_score(&long, &w) > candidate_score(&short, &w));
     }
 
     #[test]

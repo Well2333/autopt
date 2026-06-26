@@ -53,7 +53,7 @@ impl QbitClient {
             .await?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() || body.trim() != "Ok." {
+        if !login_ok(status.is_success(), &body) {
             anyhow::bail!("qBittorrent 登录失败 (status={status}, body={body})");
         }
         Ok(())
@@ -61,6 +61,31 @@ impl QbitClient {
 
     fn url(&self, path: &str) -> String {
         format!("{}/api/v2{}", self.base, path)
+    }
+}
+
+/// 判定 qBittorrent 登录是否成功（纯逻辑）。
+/// 旧版：200 + "Ok."；新版：204 No Content（空体）；凭据错误：200 + "Fails."。
+fn login_ok(status_success: bool, body: &str) -> bool {
+    status_success && !body.trim().eq_ignore_ascii_case("Fails.")
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::login_ok;
+
+    #[test]
+    fn accepts_ok_and_204_empty() {
+        assert!(login_ok(true, "Ok.")); // 旧版 200 Ok.
+        assert!(login_ok(true, "")); // 新版 204 空体
+        assert!(login_ok(true, "  ")); // 空白体
+    }
+
+    #[test]
+    fn rejects_fails_and_non_2xx() {
+        assert!(!login_ok(true, "Fails.")); // 凭据错误
+        assert!(!login_ok(true, "fails.")); // 大小写不敏感
+        assert!(!login_ok(false, "")); // 403 被封等
     }
 }
 

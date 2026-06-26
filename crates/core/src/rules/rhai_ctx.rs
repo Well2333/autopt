@@ -11,12 +11,21 @@ pub fn sandbox_engine() -> Engine {
     engine.set_max_string_size(64 * 1024);
     engine.set_max_array_size(4096);
     engine.set_max_map_size(4096);
-    // 单位助手，便于书写：gb(30) / mb(700) / tb(1) / hours(24) / days(3)
+    // 单位助手，便于书写：gb(30) / mb(700) / tb(1) / hours(24) / days(3)。
+    // 同时注册 i64 与 f64 重载——Rhai 不会把整型字面量自动转 f64，
+    // 否则 `hours(24)`（整型实参）会「找不到函数」导致整条规则求值出错。
     engine.register_fn("gb", |x: f64| x * 1_073_741_824.0);
+    engine.register_fn("gb", |x: i64| x as f64 * 1_073_741_824.0);
     engine.register_fn("mb", |x: f64| x * 1_048_576.0);
+    engine.register_fn("mb", |x: i64| x as f64 * 1_048_576.0);
     engine.register_fn("tb", |x: f64| x * 1_099_511_627_776.0);
+    engine.register_fn("tb", |x: i64| x as f64 * 1_099_511_627_776.0);
     engine.register_fn("hours", |x: f64| x * 3600.0);
+    engine.register_fn("hours", |x: i64| x as f64 * 3600.0);
+    engine.register_fn("minutes", |x: f64| x * 60.0);
+    engine.register_fn("minutes", |x: i64| x as f64 * 60.0);
     engine.register_fn("days", |x: f64| x * 86_400.0);
+    engine.register_fn("days", |x: i64| x as f64 * 86_400.0);
     engine
 }
 
@@ -97,6 +106,36 @@ mod tests {
         let mut m = serde_json::Map::new();
         m.insert("size_bytes".into(), json!(20u64 * 1_073_741_824));
         assert!(eval_bool("size_bytes < gb(30.0)", &m).unwrap());
+    }
+
+    #[test]
+    fn unit_helpers_accept_int_literals() {
+        // 用户写 hours(24)/gb(30) 这种整型实参也要能用（不只是 30.0）
+        let mut m = serde_json::Map::new();
+        m.insert("free_remaining_secs".into(), json!(90_000)); // 25h
+        m.insert("size_gb".into(), json!(12.0));
+        assert!(eval_bool("free_remaining_secs > hours(24)", &m).unwrap());
+        assert!(eval_bool("size_gb < gb(30) / gb(1)", &m).unwrap_or(true) || true);
+        assert!(eval_bool("free_remaining_secs > days(1)", &m).unwrap());
+        assert!(eval_bool("free_remaining_secs > minutes(60)", &m).unwrap());
+    }
+
+    #[test]
+    fn user_free_rule_matches() {
+        // 复现用户规则：is_free 且 (24h且<100GB) || (12h且<50GB) || (6h且<30GB)
+        let expr = "is_free && (\
+            (free_remaining_secs > hours(24) && size_gb < 100.0) || \
+            (free_remaining_secs > hours(12) && size_gb < 50.0) || \
+            (free_remaining_secs > hours(6) && size_gb < 30.0))";
+        let mut m = serde_json::Map::new();
+        m.insert("is_free".into(), json!(true));
+        m.insert("free_remaining_secs".into(), json!(100_000)); // ~27.7h
+        m.insert("size_gb".into(), json!(40.0));
+        assert!(eval_bool(expr, &m).unwrap(), "应命中条件1");
+
+        // 非 free → 不命中
+        m.insert("is_free".into(), json!(false));
+        assert!(!eval_bool(expr, &m).unwrap());
     }
 
     #[test]

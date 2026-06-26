@@ -126,10 +126,16 @@ async fn torrents(State(st): State<AppState>) -> R<Json<Value>> {
             let Some(dcfg) = acct.downloader(&d.id) else { continue };
             let views = orch.assemble_dl_pub(d.client.as_ref(), acct, dcfg, stp).await;
             for v in views {
+                let detail_url = if v.torrent_id.is_empty() {
+                    None
+                } else {
+                    rt.site.detail_url(&v.torrent_id)
+                };
                 let mut o = serde_json::to_value(&v).unwrap_or_default();
                 if let Some(m) = o.as_object_mut() {
                     m.insert("account_id".into(), json!(rt.id));
                     m.insert("downloader_id".into(), json!(d.id));
+                    m.insert("detail_url".into(), json!(detail_url));
                 }
                 out.push(o);
             }
@@ -382,7 +388,7 @@ async fn dry_run(State(st): State<AppState>, Json(b): Json<DryRunBody>) -> R<Jso
     let Some(rt) = accounts.iter().find(|a| a.id == b.account) else {
         return Err(AppError(anyhow::anyhow!("账号未连接")));
     };
-    let q = autopt_site::SearchQuery { page: 1, page_size: 15, ..Default::default() };
+    let q = autopt_site::SearchQuery { page: 1, page_size: 30, ..Default::default() };
     let sample = rt.site.search(&q).await.unwrap_or_default();
     let out: Vec<Value> = sample
         .iter()
@@ -390,6 +396,10 @@ async fn dry_run(State(st): State<AppState>, Json(b): Json<DryRunBody>) -> R<Jso
             let d = rs.evaluate(&serde_json::to_value(c).unwrap_or_default());
             json!({"torrent_id":c.torrent_id,"name":c.name,"size_gb":c.size_gb,
                 "is_free":c.is_free,"seeders":c.seeders,"leechers":c.leechers,
+                "discount":c.discount,
+                "upload_multiplier":c.discount.upload_multiplier(),
+                "free_remaining_secs":c.free_remaining_secs,
+                "detail_url":rt.site.detail_url(&c.torrent_id),
                 "matched":d.matched,"reason":d.reason})
         })
         .collect();

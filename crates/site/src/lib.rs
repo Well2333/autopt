@@ -25,4 +25,8 @@ pub trait SiteAdapter: Send + Sync {
     async fn search(&self, q: &SearchQuery) -> anyhow::Result<Vec<TorrentView>>;
     async fn gen_download(&self, torrent_id: &str) -> anyhow::Result<DownloadSource>;
     async fn profile(&self) -> anyhow::Result<Option<UserStats>>;
+    /// 该种子在站点的详情页 URL（供 UI 点击跳转）；无法构造则 None。
+    fn detail_url(&self, _torrent_id: &str) -> Option<String> {
+        None
+    }
 }

@@ -176,10 +176,10 @@ impl Orchestrator {
             dl_views.push(views);
         }
 
-        // 搜索候选
+        // 搜索候选：多拉一些，规则筛选后按「优秀度」排序，挑最优的至多 N 个尝试下载。
         let q = SearchQuery {
             page: 1,
-            page_size: 50,
+            page_size: 100,
             ..Default::default()
         };
         let candidates = match site.search(&q).await {
@@ -190,24 +190,38 @@ impl Orchestrator {
             }
         };
 
-        let mut added = 0usize;
-        let mut hit = 0usize;
-        for c in candidates {
-            if existing.contains(&c.torrent_id) {
-                continue;
-            }
-            let ctx = serde_json::to_value(&c).unwrap_or_default();
-            if !acct.admission_rules.evaluate(&ctx).matched {
-                continue;
-            }
-            hit += 1;
+        // 规则筛选 + 去重，并按候选优秀度（魔力/上传预期/免费，结合账号权重）打分排序
+        let mut admitted: Vec<(TorrentView, f64)> = candidates
+            .into_iter()
+            .filter(|c| !existing.contains(&c.torrent_id))
+            .filter(|c| acct.admission_rules.evaluate(&serde_json::to_value(c).unwrap_or_default()).matched)
+            .map(|c| {
+                let score = scoring::candidate_score(&candidate_view(&c), &w);
+                (c, score)
+            })
+            .collect();
+        admitted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let hit = admitted.len();
+
+        // 尝试名单 = 最优的至多 N 个，N = ceil(1.5 × 单轮最多加种)，给空间/失败留冗余
+        let max_add = acct.max_add_per_cycle as usize;
+        let try_n = ((max_add as f64 * 1.5).ceil() as usize).max(max_add);
+        if hit > 0 {
             self.state.log(
                 "info",
-                format!("账号 {} 命中候选: [{}] {} ({:.2}GiB)", acct.id, c.torrent_id, c.name, c.size_gb),
+                format!("账号 {} 规则命中 {} 个，按优秀度取前 {} 个尝试（目标加 {}）", acct.id, hit, try_n.min(hit), max_add),
             );
-            if added >= acct.max_add_per_cycle as usize {
-                continue;
+        }
+
+        let mut added = 0usize;
+        for (c, score) in admitted.into_iter().take(try_n) {
+            if added >= max_add {
+                break;
             }
+            self.state.log(
+                "info",
+                format!("账号 {} 候选: [{}] {} ({:.2}GiB, 评分 {:.2})", acct.id, c.torrent_id, c.name, c.size_gb, score),
+            );
             // 加权选下载器（所有启用下载器都参与；执行与否由各自 dry_run 决定）
             let bindings: Vec<alloc::Binding> = acct
                 .downloaders
