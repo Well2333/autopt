@@ -75,13 +75,18 @@
     return num !== '' && Number.isFinite(n) ? String(n * fac) : num;
   }
 
-  function hasRhai() {
-    return !!rule.rhai;
-  }
-  let showRhai = $state(hasRhai());
+  // 规则模式二选一：结构化预设 或 Rhai 表达式（不再叠在一起）。初值取自传入规则。
+  // svelte-ignore state_referenced_locally
+  let mode = $state<'preset' | 'rhai'>(rule.rhai ? 'rhai' : 'preset');
 
   function patch(p: Partial<Rule>) {
     onchange({ ...rule, ...p });
+  }
+
+  function setMode(m: 'preset' | 'rhai') {
+    mode = m;
+    // 切到结构化预设时清空 rhai，使后端按条件求值（rhai 非空时优先于条件）
+    if (m === 'preset' && rule.rhai) patch({ rhai: null });
   }
   function patchCond(i: number, p: Partial<Condition>) {
     const conditions = rule.conditions.map((c, j) => (j === i ? { ...c, ...p } : c));
@@ -131,6 +136,21 @@
   </div>
 
   <div class="space-y-3 p-3">
+    <!-- 模式二选一：结构化预设 / Rhai -->
+    <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-0.5 text-xs">
+      <button
+        class="rounded-md px-2.5 py-1 font-semibold transition-colors"
+        style={mode === 'preset' ? 'background:var(--color-amber);color:#1a1206;' : 'color:var(--color-ink-dim);'}
+        onclick={() => setMode('preset')}
+      >结构化预设</button>
+      <button
+        class="rounded-md px-2.5 py-1 font-semibold transition-colors"
+        style={mode === 'rhai' ? 'background:var(--color-amber);color:#1a1206;' : 'color:var(--color-ink-dim);'}
+        onclick={() => setMode('rhai')}
+      >Rhai 表达式</button>
+    </div>
+
+    {#if mode === 'preset'}
     <!-- conditions -->
     <div class="space-y-2">
       {#each rule.conditions as cond, i (i)}
@@ -179,25 +199,23 @@
       {/each}
       <button class="btn btn-ghost btn-xs" onclick={addCond}>+ 添加条件</button>
     </div>
-
+    {:else}
     <!-- rhai -->
-    <div class="hairline pt-3">
-      <button class="flex items-center gap-1.5 text-xs font-semibold text-[var(--color-ink-dim)] transition-colors hover:text-[var(--color-ink)]" onclick={() => (showRhai = !showRhai)}>
-        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="transform:rotate({showRhai ? 90 : 0}deg);transition:transform 0.2s;"><path d="m9 18 6-6-6-6"/></svg>
-        Rhai 表达式 {rule.rhai ? '（已设置，优先于结构化条件）' : '（可选）'}
-      </button>
-      {#if showRhai}
-        <textarea
-          class="field mt-2 text-xs"
-          rows="3"
-          placeholder={'例：is_free && size_gb < 30.0 && seeders < 5'}
-          value={rule.rhai ?? ''}
-          oninput={(e) => {
-            const v = (e.currentTarget as HTMLTextAreaElement).value;
-            patch({ rhai: v.trim() === '' ? null : v });
-          }}
-        ></textarea>
-      {/if}
+    <div>
+      <textarea
+        class="field text-xs"
+        rows="4"
+        placeholder={'例：is_free && size_gb < 30.0 && seeders < 5\n支持 gb()/hours()/days() 等单位助手（可传整数）'}
+        value={rule.rhai ?? ''}
+        oninput={(e) => {
+          const v = (e.currentTarget as HTMLTextAreaElement).value;
+          patch({ rhai: v.trim() === '' ? null : v });
+        }}
+      ></textarea>
+      <p class="mt-1.5 text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">
+        返回 bool 的表达式；可用字段如 is_free、size_gb、seeders、leechers、free_remaining_secs。
+      </p>
     </div>
+    {/if}
   </div>
 </div>

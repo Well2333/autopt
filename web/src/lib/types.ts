@@ -62,6 +62,10 @@ export interface DryRunSample {
   is_free: boolean;
   seeders: number;
   leechers: number;
+  discount?: string;
+  upload_multiplier?: number;
+  free_remaining_secs?: number;
+  detail_url?: string | null;
   matched: boolean;
   reason: string;
 }
@@ -273,6 +277,7 @@ export interface ManagedView {
   is_free: boolean;
   discount: string;
   free_remaining_secs: number;
+  detail_url?: string | null;
   hnr_satisfied: boolean;
   protected: boolean;
   site_extra: Record<string, unknown>;

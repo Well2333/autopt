@@ -3,6 +3,7 @@
   import { fmtBytes, fmtDuration, fmtRatio, fmtGiB, fmtRate } from '../lib/format';
   import { stateMeta } from '../lib/states';
   import Badge from './Badge.svelte';
+  import FreeTag from './FreeTag.svelte';
 
   interface Props {
     items: ManagedView[];
@@ -30,10 +31,14 @@
           {@const b = busy.has(t.info_hash)}
           <tr class="group border-b border-[var(--color-line-soft)] transition-colors last:border-0 hover:bg-[var(--color-panel-2)]/50" class:opacity-50={b}>
             <td class="max-w-[22rem] px-3 py-3">
-              <div class="truncate font-medium text-[var(--color-ink)]" title={t.name}>{t.name}</div>
+              {#if t.detail_url}
+                <a class="truncate block font-medium text-[var(--color-ink)] hover:text-[var(--color-amber)] hover:underline" href={t.detail_url} target="_blank" rel="noopener noreferrer" title={t.name}>{t.name}</a>
+              {:else}
+                <div class="truncate font-medium text-[var(--color-ink)]" title={t.name}>{t.name}</div>
+              {/if}
               <div class="num mt-0.5 flex items-center gap-2 text-[0.68rem] text-[var(--color-ink-faint)]">
                 <span>{t.site_id}</span>
-                {#if t.is_free}<span style="color:var(--color-teal)">FREE</span>{/if}
+                <FreeTag is_free={t.is_free} discount={t.discount} free_remaining_secs={t.free_remaining_secs} />
                 {#if t.upload_speed > 0}<span style="color:var(--color-amber)">↑ {fmtRate(t.upload_speed)}</span>{/if}
               </div>
             </td>
@@ -72,10 +77,14 @@
     <div class="panel-flat p-4" class:opacity-50={b}>
       <div class="flex items-start justify-between gap-2">
         <div class="min-w-0 flex-1">
-          <div class="break-words text-sm font-semibold leading-snug">{t.name}</div>
+          {#if t.detail_url}
+            <a class="break-words text-sm font-semibold leading-snug text-[var(--color-ink)] hover:text-[var(--color-amber)] hover:underline" href={t.detail_url} target="_blank" rel="noopener noreferrer">{t.name}</a>
+          {:else}
+            <div class="break-words text-sm font-semibold leading-snug">{t.name}</div>
+          {/if}
           <div class="num mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.68rem] text-[var(--color-ink-faint)]">
             <span>{t.account_id} / {t.downloader_id}</span>
-            {#if t.is_free}<span style="color:var(--color-teal)">FREE</span>{/if}
+            <FreeTag is_free={t.is_free} discount={t.discount} free_remaining_secs={t.free_remaining_secs} />
             {#if t.upload_speed > 0}<span style="color:var(--color-amber)">↑ {fmtRate(t.upload_speed)}</span>{/if}
           </div>
         </div>

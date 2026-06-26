@@ -2,6 +2,7 @@
   import type { DryRunSample } from '../lib/types';
   import { fmtGiB, fmtNum } from '../lib/format';
   import Badge from './Badge.svelte';
+  import FreeTag from './FreeTag.svelte';
 
   interface Props {
     result: DryRunSample[] | null;
@@ -59,10 +60,14 @@
               style={r.matched ? 'background:color-mix(in srgb, var(--color-teal) 8%, transparent);' : ''}
             >
               <td class="max-w-[20rem] px-3 py-2.5">
-                <div class="truncate font-medium" style="color:{r.matched ? 'var(--color-ink)' : 'var(--color-ink-dim)'}" title={r.name}>{r.name}</div>
-                <div class="num mt-0.5 flex items-center gap-2 text-[0.62rem] text-[var(--color-ink-faint)]">
+                {#if r.detail_url}
+                  <a class="truncate block font-medium hover:underline" style="color:{r.matched ? 'var(--color-ink)' : 'var(--color-ink-dim)'}" href={r.detail_url} target="_blank" rel="noopener noreferrer" title={r.name}>{r.name}</a>
+                {:else}
+                  <div class="truncate font-medium" style="color:{r.matched ? 'var(--color-ink)' : 'var(--color-ink-dim)'}" title={r.name}>{r.name}</div>
+                {/if}
+                <div class="num mt-0.5 flex flex-wrap items-center gap-2 text-[0.62rem] text-[var(--color-ink-faint)]">
                   <span>#{r.torrent_id}</span>
-                  {#if r.is_free}<span style="color:var(--color-teal)">FREE</span>{/if}
+                  <FreeTag is_free={r.is_free} discount={r.discount} free_remaining_secs={r.free_remaining_secs} />
                   {#if r.matched && r.reason}<span class="truncate" style="color:var(--color-teal)">{r.reason}</span>{/if}
                 </div>
               </td>
