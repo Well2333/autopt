@@ -10,6 +10,7 @@ import type {
   CronPreview,
   ReclaimPreviewItem,
   Recommendation,
+  TelemetryProbeResult,
 } from './types';
 
 export class ApiError extends Error {
@@ -95,6 +96,9 @@ export const api = {
       `/rules/recommend?account=${encodeURIComponent(account)}` +
         (strictness != null ? `&strictness=${strictness}` : ''),
     ),
+
+  // ===== telemetry reachability probe (no data sent) =====
+  telemetryProbe: () => req<TelemetryProbeResult>(`/telemetry/probe`),
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>

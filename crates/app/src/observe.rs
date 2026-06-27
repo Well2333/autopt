@@ -13,6 +13,13 @@ use autopt_core::model::tags;
 
 use crate::state::AppState;
 
+/// 采样目标快照：(账号 id, 站点适配器, [(下载器 id, 客户端)])。
+type SampleTarget = (
+    String,
+    std::sync::Arc<dyn autopt_site::SiteAdapter>,
+    Vec<(String, std::sync::Arc<dyn autopt_downloader::Downloader>)>,
+);
+
 /// 采样间隔（秒）。低频即可——这是长期趋势数据，不是实时监控。
 const SAMPLE_INTERVAL_SECS: u64 = 3600;
 
@@ -30,7 +37,7 @@ pub fn spawn(state: AppState) {
 async fn sample_once(state: &AppState) {
     let now = crate::util::now_secs();
     // 快照运行态，避免长时间持锁（克隆出 Arc 句柄后再做 IO）。
-    let accounts: Vec<(String, std::sync::Arc<dyn autopt_site::SiteAdapter>, Vec<(String, std::sync::Arc<dyn autopt_downloader::Downloader>)>)> = {
+    let accounts: Vec<SampleTarget> = {
         let accts = state.accounts.read().await;
         accts
             .iter()

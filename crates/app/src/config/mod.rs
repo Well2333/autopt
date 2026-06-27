@@ -55,6 +55,30 @@ pub struct GlobalConfig {
     pub tunnel: TunnelConfig,
     #[serde(default)]
     pub refresh: RefreshConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
+}
+
+/// 匿名遥测（opt-in，默认关）。开启后才会把**匿名化、非隐私**特征上报到 PostHog Cloud，
+/// 并可从云端拉取「调教后的参数组合」；关闭则只在本地积累、用当前固定权重。双区(EU/US)择优。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// 总开关，默认关。未开启绝不外发任何数据。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 区域偏好："auto"=按可达性/延迟择优，或固定 "eu"/"us"。
+    #[serde(default = "default_region")]
+    pub region: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        TelemetryConfig { enabled: false, region: default_region() }
+    }
+}
+
+fn default_region() -> String {
+    "auto".into()
 }
 
 /// 下载器/站点数据分级刷新设置（全局默认；下载器可覆盖——后续阶段）。
@@ -357,6 +381,8 @@ pub struct ProxyScopes {
     pub ntfy: bool,
     #[serde(default)]
     pub smtp: bool,
+    #[serde(default)]
+    pub telemetry: bool,
 }
 
 impl NetworkConfig {
@@ -370,6 +396,7 @@ impl NetworkConfig {
             "bark" => self.scopes.bark,
             "ntfy" => self.scopes.ntfy,
             "smtp" => self.scopes.smtp,
+            "telemetry" => self.scopes.telemetry,
             _ => false,
         };
         on.then_some(url)

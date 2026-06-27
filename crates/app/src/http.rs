@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/notifications/telegram/pair/start", post(pair_start))
         .route("/api/notifications/telegram/pair/status/:sid", get(pair_status))
         .route("/api/notifications/telegram/tunnel", get(tunnel_status).post(create_tunnel_ep))
+        .route("/api/telemetry/probe", get(telemetry_probe))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -128,6 +129,15 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
         "deleted_total": deleted_total,
         "obs_total": obs_total,
     })))
+}
+
+/// 遥测可达性自检：探测 EU/US 两区延迟并择优。不外发任何遥测数据。
+async fn telemetry_probe(State(st): State<AppState>) -> R<Json<Value>> {
+    let cfg = st.config.read().await.clone();
+    let proxy = cfg.global.network.proxy_for("telemetry").map(|s| s.to_string());
+    let probes = crate::telemetry::probe(proxy.as_deref()).await;
+    let best = crate::telemetry::pick_best(&probes);
+    Ok(Json(json!({ "probes": probes, "best": best })))
 }
 
 async fn torrents(State(st): State<AppState>) -> R<Json<Value>> {
