@@ -89,11 +89,9 @@ export const api = {
     );
   },
 
-  // ===== 养号偏好推荐 =====（带宽自动取各下载器合计）
-  recommendRules: (account: string, objective: string) =>
-    req<Recommendation>(
-      `/rules/recommend?account=${encodeURIComponent(account)}&objective=${objective}`,
-    ),
+  // ===== 推荐：生成刷上行+刷魔力两套规则（带宽自动取各下载器合计）=====
+  recommendRules: (account: string) =>
+    req<Recommendation>(`/rules/recommend?account=${encodeURIComponent(account)}`),
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>

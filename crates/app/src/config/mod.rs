@@ -6,7 +6,7 @@ pub mod crypto;
 use anyhow::Context;
 use autopt_core::rules::RuleSet;
 use autopt_core::scope::ManagementScope;
-use autopt_core::scoring::{EvictionGranularity, Objective, ScoringWeights};
+use autopt_core::scoring::EvictionGranularity;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -202,8 +202,12 @@ pub struct AccountConfig {
     pub reclaim_cron: Option<String>,
     #[serde(default)]
     pub monitor_cron: Option<String>,
+    /// 「刷上行」准入规则（仅添加阶段用）。
     #[serde(default)]
-    pub admission_rules: RuleSet,
+    pub upload_rules: RuleSet,
+    /// 「刷魔力」准入规则（仅添加阶段用）。
+    #[serde(default)]
+    pub bonus_rules: RuleSet,
     #[serde(default)]
     pub retention_rules: RuleSet,
     /// HnR 覆盖（None=继承站点类型默认）。
@@ -213,12 +217,11 @@ pub struct AccountConfig {
     pub target_ratio: Option<f64>,
     #[serde(default)]
     pub allow_break_hnr: bool,
-    #[serde(default)]
-    pub objective: Objective,
+    /// 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。
+    #[serde(default = "default_upload_share")]
+    pub upload_share: u8,
     #[serde(default)]
     pub eviction: EvictionGranularity,
-    #[serde(default)]
-    pub weights_override: Option<ScoringWeights>,
     #[serde(default = "default_max_add")]
     pub max_add_per_cycle: u32,
     #[serde(default = "yes")]
@@ -232,8 +235,16 @@ pub struct AccountConfig {
 }
 
 impl AccountConfig {
-    pub fn weights(&self) -> ScoringWeights {
-        self.weights_override.unwrap_or_else(|| self.objective.weights())
+    /// 上行类配额占比 [0,100]。
+    pub fn upload_share(&self) -> u8 {
+        self.upload_share.min(100)
+    }
+    /// 把每轮 max_add 拆成 (上行配额, 魔力配额)。某档为 0 即该类禁用。
+    pub fn quota_split(&self) -> (u32, u32) {
+        let total = self.max_add_per_cycle;
+        let up = ((total as u32 * self.upload_share() as u32) + 50) / 100; // 四舍五入
+        let up = up.min(total);
+        (up, total - up)
     }
     /// 解析有效 cron（账号覆盖优先，否则站点类型默认）。
     pub fn scan_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
@@ -431,6 +442,9 @@ fn default_hnr_min_seed() -> i64 {
 fn default_max_add() -> u32 {
     5
 }
+fn default_upload_share() -> u8 {
+    50
+}
 fn default_summary_interval() -> u64 {
     21_600
 }
@@ -596,14 +610,14 @@ mod tests {
             scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
-            admission_rules: RuleSet::default(),
+            upload_rules: RuleSet::default(),
+            bonus_rules: RuleSet::default(),
             retention_rules: RuleSet::default(),
             min_seed_secs: None,
             target_ratio: None,
             allow_break_hnr: false,
-            objective: Objective::default(),
+            upload_share: 50,
             eviction: EvictionGranularity::default(),
-            weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,
@@ -625,14 +639,14 @@ mod tests {
             scan_cron: Some("0 0 * * * *".into()),
             reclaim_cron: None,
             monitor_cron: None,
-            admission_rules: RuleSet::default(),
+            upload_rules: RuleSet::default(),
+            bonus_rules: RuleSet::default(),
             retention_rules: RuleSet::default(),
             min_seed_secs: None,
             target_ratio: None,
             allow_break_hnr: false,
-            objective: Objective::default(),
+            upload_share: 50,
             eviction: EvictionGranularity::default(),
-            weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,
@@ -652,14 +666,14 @@ mod tests {
             scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
-            admission_rules: RuleSet::default(),
+            upload_rules: RuleSet::default(),
+            bonus_rules: RuleSet::default(),
             retention_rules: RuleSet::default(),
             min_seed_secs: None,
             target_ratio: None,
             allow_break_hnr: false,
-            objective: Objective::default(),
+            upload_share: 50,
             eviction: EvictionGranularity::default(),
-            weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,

@@ -19,6 +19,13 @@ use crate::config::{AccountConfig, DownloaderConfig, SiteTypeConfig};
 use crate::orchestrator::assemble::{assemble, AssembleParams};
 use crate::state::AppState;
 
+/// 候选在「添加阶段」的分类（仅添加用，不持久化绑定种子）。
+#[derive(Clone, Copy, PartialEq)]
+enum CandKind {
+    Upload,
+    Bonus,
+}
+
 /// 回收预览项（dry-run 安全）。
 #[derive(Debug, Clone, Serialize)]
 pub struct ReclaimItem {
@@ -130,7 +137,10 @@ impl Orchestrator {
         let Some(st) = cfg.site_type(&acct.kind).cloned() else {
             return Ok(0);
         };
-        let w = acct.weights();
+        // 刷上行类用 MaxUpload 权重、刷魔力类用 MaxBonus 权重评分；放置/回收价值用均衡权重。
+        let w_up = scoring::Objective::MaxUpload.weights();
+        let w_bn = scoring::Objective::MaxBonus.weights();
+        let w = scoring::Objective::Balanced.weights();
 
         // 取该账号运行态快照
         let (site, dl_clients): (Arc<dyn autopt_site::SiteAdapter>, Vec<(String, Arc<dyn Downloader>)>) = {
@@ -192,16 +202,16 @@ impl Orchestrator {
                 dl_speed.push(s);
             }
         }
-        // 上传饱和门控（仅 max_upload）：若所有「已设上传限速」的下载器都已达阈值（默认 90%），
-        // 说明上传链路跑满，再加跑上传的新种也无法多吃上传——本轮停止加种。
-        let upload_saturated = matches!(acct.objective, scoring::Objective::MaxUpload) && {
+        // 上传链路是否已饱和：所有「已设上传限速」的下载器都达阈值（默认 90%，平滑 EMA）。
+        // 仅用于挡「刷上行」候选（极高价值破例）；刷魔力候选不受影响。
+        let upload_saturated = {
             let known: Vec<bool> = dl_up_sat.iter().flatten().copied().collect();
             !known.is_empty() && known.iter().all(|&s| s)
         };
         if upload_saturated {
             self.state.log(
                 "info",
-                format!("账号 {} 上传链路已饱和（≥{}% 限速，平滑值），本轮不再添加上传型种子",
+                format!("账号 {} 上传链路已饱和（≥{}% 限速，平滑值）：刷上行候选将被挡（极高价值破例）",
                     acct.id, cfg.global.refresh.clamped().upload_saturation_pct),
             );
         }
@@ -246,38 +256,72 @@ impl Orchestrator {
             }
         }
 
-        // 规则筛选 + 去重，并按候选优秀度（魔力/上传预期/免费，结合账号权重）打分排序
-        let mut admitted: Vec<(TorrentView, f64)> = candidates
+        // 配额：把 max_add 拆成 上行/魔力 两类（滑动条 upload_share）。某档为 0 即禁用该类。
+        let (up_quota, bn_quota) = acct.quota_split();
+        // 分类：仅匹配上行→上行；仅匹配魔力→魔力；同时匹配→魔力；都不匹配→不准入。
+        // 各类用各自权重评分。（分类仅用于添加阶段，不持久化。）
+        let mut admitted: Vec<(TorrentView, f64, CandKind)> = candidates
             .into_iter()
             .filter(|c| !existing.contains(&c.torrent_id))
-            .filter(|c| acct.admission_rules.evaluate(&serde_json::to_value(c).unwrap_or_default()).matched)
-            .map(|c| {
-                let score = scoring::candidate_score(&candidate_view(&c), &w, base_saturated);
-                (c, score)
+            .filter_map(|c| {
+                let v = serde_json::to_value(&c).unwrap_or_default();
+                let bn = bn_quota > 0 && acct.bonus_rules.evaluate(&v).matched;
+                let up = up_quota > 0 && acct.upload_rules.evaluate(&v).matched;
+                let kind = if bn {
+                    CandKind::Bonus
+                } else if up {
+                    CandKind::Upload
+                } else {
+                    return None;
+                };
+                let w_kind = if matches!(kind, CandKind::Upload) { &w_up } else { &w_bn };
+                let score = scoring::candidate_score(&candidate_view(&c), w_kind, base_saturated);
+                Some((c, score, kind))
             })
             .collect();
         admitted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let hit = admitted.len();
 
-        // 尝试名单 = 最优的至多 N 个，N = ceil(1.5 × 单轮最多加种)，给空间/失败留冗余
         let max_add = acct.max_add_per_cycle as usize;
+        // 尝试名单冗余 1.5×（给空间/失败留余地）。
         let try_n = ((max_add as f64 * 1.5).ceil() as usize).max(max_add);
         if hit > 0 {
             self.state.log(
                 "info",
-                format!("账号 {} 规则命中 {} 个，按优秀度取前 {} 个尝试（目标加 {}）", acct.id, hit, try_n.min(hit), max_add),
+                format!(
+                    "账号 {} 命中 {} 个（配额 上行 {} / 魔力 {}），按优秀度取前 {} 个尝试",
+                    acct.id, hit, up_quota, bn_quota, try_n.min(hit)
+                ),
             );
         }
 
         let mut added = 0usize;
+        let mut added_up = 0u32;
+        let mut added_bn = 0u32;
         // 突发预留每轮只给最优的那一个高价值新种（候选已按评分降序，故首个用到突发的即最优）。
         let mut burst_used = false;
         // 本轮已加到各下载器的新种数（都在下载，计入 free 窗口下载竞争）。
         let mut added_to: Vec<usize> = vec![0; dl_clients.len()];
-        for (c, score) in admitted.into_iter().take(try_n) {
-            // 上传链路已饱和（max_upload）→ 本轮停止加种（upload_saturated 恒定，首次即退出）。
-            if upload_saturated || added >= max_add {
+        for (c, score, kind) in admitted.into_iter().take(try_n) {
+            if added >= max_add {
                 break;
+            }
+            // 该类配额已满 → 跳过该候选（继续看其他类的）。
+            match kind {
+                CandKind::Upload if added_up >= up_quota => continue,
+                CandKind::Bonus if added_bn >= bn_quota => continue,
+                _ => {}
+            }
+            // 刷上行类受上行饱和约束；极高价值种破例。刷魔力类不受上行饱和。
+            if matches!(kind, CandKind::Upload)
+                && upload_saturated
+                && scoring::upload_potential(&candidate_view(&c)) < scoring::HIGH_UPLOAD_POTENTIAL
+            {
+                continue;
+            }
+            // 刷魔力类的 50 名额门控：名额已满且本种非官方 → 跳过（官方破例，无 50 上限）。
+            if matches!(kind, CandKind::Bonus) && base_saturated && !c.official {
+                continue;
             }
             self.state.log(
                 "info",
@@ -406,6 +450,7 @@ impl Orchestrator {
                     format!("[模拟] 账号 {} 将加种 [{}] {} @ {}", acct.id, c.torrent_id, c.name, dl_cfg.id),
                 );
                 added += 1;
+                if matches!(kind, CandKind::Upload) { added_up += 1; } else { added_bn += 1; }
                 added_to[di] += 1;
                 if let Some(u) = dl_used.get_mut(di) {
                     *u += c.size_bytes;
@@ -420,6 +465,7 @@ impl Orchestrator {
                 match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref(), free_until).await {
                     Ok(_) => {
                         added += 1;
+                        if matches!(kind, CandKind::Upload) { added_up += 1; } else { added_bn += 1; }
                         added_to[di] += 1;
                         if let Some(u) = dl_used.get_mut(di) {
                             *u += c.size_bytes;
@@ -492,7 +538,7 @@ impl Orchestrator {
         let Some(st) = cfg.site_type(&acct.kind).cloned() else {
             return Ok(());
         };
-        let w = acct.weights();
+        let w = scoring::Objective::Balanced.weights(); // 回收用均衡权重（Phase 5 改双维度排行）
 
         let dl_clients: Vec<(String, Arc<dyn Downloader>)> = {
             let accounts = self.state.accounts.read().await;

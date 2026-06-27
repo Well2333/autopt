@@ -381,14 +381,8 @@ struct DryRunBody {
     ruleset: Option<autopt_core::rules::RuleSet>,
 }
 
-/// 养号偏好向导：按 偏好(objective) + 上传带宽 + 账号下载器容量，生成推荐配置。
+/// 推荐向导：按上传带宽 + 账号下载器容量，生成「刷上行+刷魔力」两套规则模板。
 async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> R<Json<Value>> {
-    use autopt_core::scoring::Objective;
-    let objective = match q.get("objective").map(|s| s.as_str()) {
-        Some("max_upload") => Objective::MaxUpload,
-        Some("max_bonus") => Objective::MaxBonus,
-        _ => Objective::Balanced,
-    };
     let cfg = st.config.read().await.clone();
     let aid = q.get("account").cloned().unwrap_or_default();
     let acct = cfg.account(&aid);
@@ -435,16 +429,15 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
     };
 
     let capacity_gb = cap_bytes as f64 / 1_073_741_824.0;
-    let rec = crate::recommend::recommend(site_kind, objective, upload_mbs, capacity_gb);
+    let rec = crate::recommend::recommend(site_kind, upload_mbs, capacity_gb);
     let note = if bandwidth_known {
         format!("{}（上传带宽 {} MB/s，读自下载器限速）", rec.note, upload_mbs)
     } else {
         format!("{}（未在下载器读到上传限速，按 {} MB/s 估算；可在下载器设置全局限速以更准）", rec.note, upload_mbs)
     };
     Ok(Json(json!({
-        "admission_rules": rec.admission_rules,
-        "objective": rec.objective,
-        "eviction": rec.eviction,
+        "upload_rules": rec.upload_rules,
+        "bonus_rules": rec.bonus_rules,
         "max_add_per_cycle": rec.max_add_per_cycle,
         "note": note,
         "capacity_gb": capacity_gb,

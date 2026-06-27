@@ -9,6 +9,13 @@
   前端「在管种子」卡片下显示「累计 +X 加 · −Y 删」。
 
 ## 选种/回收增强（spec 2026-06-27-downloader-refresh-tiers）— 分阶段
+### Phase 3：刷上行/刷魔力 双规则重构（不兼容）
+- AccountConfig：`admission_rules`/`objective`/`weights_override` → `upload_rules`+`bonus_rules`+`upload_share`(滑动条配额)。
+- 扫描：候选分类(仅匹配上行→上行/仅匹配魔力→魔力/双匹配→魔力/都不匹配→不准入)，各类用各自权重评分；
+  `quota_split` 按 upload_share 拆 max_add；上行类受上行饱和约束(极高价值破例)、魔力类受 base_saturated 50 名额约束(官方破例)。
+- recommend：一次生成上行+魔力两套模板；http /rules/recommend 返回双规则、去 objective。
+- 前端：types/api 改；AccountEditor 优先目标段控→配额滑动条(0/100 端禁用提示)、规则编辑器三标签(刷上行/刷魔力/回收)、applyRecommend 应用双规则、导入导出 JSON 改双规则键。
+
 ### Phase 1：分级刷新缓存 + EMA 平滑
 - 新增 `cache.rs`：`DlCache`(speed/up_ema/free_space/downloading/full_list + 各级时间戳) + `CacheStore`；
   上行 EMA 平滑（`α=dt/(window+dt)`）。后台轮询 `cache::spawn` 按 T1/T2/T3 频率更新。

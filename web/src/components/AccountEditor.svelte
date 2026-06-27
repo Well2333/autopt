@@ -50,49 +50,48 @@
     patch({ target_ratio: on ? null : (siteType?.hnr_target_ratio ?? 0) });
   }
 
-  // ---- scoring option descriptions ----
-  const objectiveOpts = [
-    { v: 'max_bonus', l: '魔力优先' },
-    { v: 'max_upload', l: '上传优先' },
-    { v: 'balanced', l: '均衡' },
+  // ---- 配额滑动条：上行类占比 %（0=纯刷魔力，100=纯刷上行）----
+  const uploadShare = $derived(account.upload_share ?? 50);
+
+  // ---- rules（刷上行 / 刷魔力 / 回收三套，本地草稿，需点「保存规则」才持久化）----
+  type Tab = 'upload' | 'bonus' | 'retention';
+  const RULE_TABS: { v: Tab; l: string }[] = [
+    { v: 'upload', l: '刷上行规则' },
+    { v: 'bonus', l: '刷魔力规则' },
+    { v: 'retention', l: '回收规则' },
   ];
-  const OBJECTIVE_DESC: Record<string, string> = {
-    balanced: '均衡：上传量与魔力值并重，适合多数人。',
-    max_upload: '上传量优先：偏好热门、有下载者的种，冲分享率/追上传量。',
-    max_bonus: '魔力值优先：偏好大体积、冷门、（官方）长期持有的种，稳定攒魔力（集中优于分散）。',
-  };
+  let ruleTab = $state<Tab>('upload');
 
-  // ---- rules ----
-  // 规则改动只写入本地草稿，需点击「保存规则」才持久化（避免误操作经即时保存丢失）。
-  let ruleTab = $state<'admission' | 'retention'>('admission');
-
-  function rulesSig(a: RuleSet, r: RuleSet): string {
-    return JSON.stringify(a) + '|' + JSON.stringify(r);
+  function rulesSig(u: RuleSet, b: RuleSet, r: RuleSet): string {
+    return JSON.stringify(u) + '|' + JSON.stringify(b) + '|' + JSON.stringify(r);
   }
-  function cloneRules(a: AccountCfg): { admission: RuleSet; retention: RuleSet } {
+  function cloneRules(a: AccountCfg): { upload: RuleSet; bonus: RuleSet; retention: RuleSet } {
     return {
-      admission: structuredClone($state.snapshot(a.admission_rules)) as RuleSet,
+      upload: structuredClone($state.snapshot(a.upload_rules)) as RuleSet,
+      bonus: structuredClone($state.snapshot(a.bonus_rules)) as RuleSet,
       retention: structuredClone($state.snapshot(a.retention_rules)) as RuleSet,
     };
   }
   // svelte-ignore state_referenced_locally
   let draft = $state(cloneRules(account));
   // svelte-ignore state_referenced_locally
-  let syncedSig = $state(rulesSig(account.admission_rules, account.retention_rules));
-  // account 的规则在本编辑器外被改动（如重新加载/保存后回写）且本地草稿无未保存改动时，重新同步草稿
+  let syncedSig = $state(rulesSig(account.upload_rules, account.bonus_rules, account.retention_rules));
   $effect(() => {
-    const accSig = rulesSig(account.admission_rules, account.retention_rules);
+    const accSig = rulesSig(account.upload_rules, account.bonus_rules, account.retention_rules);
     if (accSig !== syncedSig) {
-      if (rulesSig(draft.admission, draft.retention) === syncedSig) {
+      if (rulesSig(draft.upload, draft.bonus, draft.retention) === syncedSig) {
         draft = cloneRules(account);
       }
       syncedSig = accSig;
     }
   });
 
-  const activeSet = $derived(ruleTab === 'admission' ? draft.admission : draft.retention);
+  const activeSet = $derived(
+    ruleTab === 'upload' ? draft.upload : ruleTab === 'bonus' ? draft.bonus : draft.retention,
+  );
   const rulesDirty = $derived(
-    rulesSig(draft.admission, draft.retention) !== rulesSig(account.admission_rules, account.retention_rules),
+    rulesSig(draft.upload, draft.bonus, draft.retention) !==
+      rulesSig(account.upload_rules, account.bonus_rules, account.retention_rules),
   );
   let savingRules = $state(false);
 
@@ -103,18 +102,19 @@
   );
 
   function updateSet(next: RuleSet) {
-    if (ruleTab === 'admission') draft = { ...draft, admission: next };
+    if (ruleTab === 'upload') draft = { ...draft, upload: next };
+    else if (ruleTab === 'bonus') draft = { ...draft, bonus: next };
     else draft = { ...draft, retention: next };
   }
 
   async function saveRules() {
     if (savingRules) return;
     savingRules = true;
-    patch({ admission_rules: draft.admission, retention_rules: draft.retention });
+    patch({ upload_rules: draft.upload, bonus_rules: draft.bonus, retention_rules: draft.retention });
     const ok = await onsavenow();
     savingRules = false;
     if (ok) {
-      syncedSig = rulesSig(draft.admission, draft.retention);
+      syncedSig = rulesSig(draft.upload, draft.bonus, draft.retention);
       toasts.ok('规则已保存');
     }
   }
@@ -175,22 +175,21 @@
     if (applying) return;
     applying = true;
     try {
-      const rec = await api.recommendRules(account.id, account.objective);
-      const admission = structuredClone(rec.admission_rules) as RuleSet;
-      // 应用即自动保存：评分(objective/eviction/max_add)+准入规则 一并落库。
+      const rec = await api.recommendRules(account.id);
+      const upload = structuredClone(rec.upload_rules) as RuleSet;
+      const bonus = structuredClone(rec.bonus_rules) as RuleSet;
+      // 应用即自动保存：两套规则 + 每轮加种数一并落库（配额比例由用户的滑动条决定）。
       patch({
-        objective: rec.objective,
-        eviction: rec.eviction,
         max_add_per_cycle: rec.max_add_per_cycle,
-        admission_rules: admission,
+        upload_rules: upload,
+        bonus_rules: bonus,
         retention_rules: draft.retention,
       });
-      // 同步规则草稿为「已保存」态（与账号一致），避免又提示未保存
-      draft = { admission, retention: draft.retention };
-      syncedSig = rulesSig(admission, draft.retention);
+      draft = { upload, bonus, retention: draft.retention };
+      syncedSig = rulesSig(upload, bonus, draft.retention);
       const ok = await onsavenow();
       recNote = rec.note;
-      if (ok) toasts.ok('已应用并自动保存推荐配置（准入规则 + 评分）');
+      if (ok) toasts.ok('已应用并自动保存推荐：刷上行 + 刷魔力 两套规则');
     } catch (e) {
       toasts.err(e instanceof ApiError ? e.body || e.message : '获取推荐失败');
     } finally {
@@ -206,7 +205,7 @@
 
   async function exportRules() {
     const data = JSON.stringify(
-      { admission_rules: draft.admission, retention_rules: draft.retention },
+      { upload_rules: draft.upload, bonus_rules: draft.bonus, retention_rules: draft.retention },
       null,
       2,
     );
@@ -233,24 +232,26 @@
   }
 
   function applyImport() {
-    let parsed: { admission_rules?: RuleSet; retention_rules?: RuleSet };
+    let parsed: { upload_rules?: RuleSet; bonus_rules?: RuleSet; retention_rules?: RuleSet };
     try {
       parsed = JSON.parse(importText);
     } catch {
       toasts.err('JSON 解析失败，请检查格式');
       return;
     }
-    const adm = parsed.admission_rules?.rules ?? [];
+    const up = parsed.upload_rules?.rules ?? [];
+    const bn = parsed.bonus_rules?.rules ?? [];
     const ret = parsed.retention_rules?.rules ?? [];
-    if (!Array.isArray(adm) || !Array.isArray(ret)) {
-      toasts.err('JSON 结构无效（缺少 admission_rules / retention_rules）');
+    if (!Array.isArray(up) || !Array.isArray(bn) || !Array.isArray(ret)) {
+      toasts.err('JSON 结构无效（缺少 upload_rules / bonus_rules / retention_rules）');
       return;
     }
     if (importMode === 'replace') {
-      draft = { admission: { rules: adm }, retention: { rules: ret } };
+      draft = { upload: { rules: up }, bonus: { rules: bn }, retention: { rules: ret } };
     } else {
       draft = {
-        admission: { rules: [...draft.admission.rules, ...adm] },
+        upload: { rules: [...draft.upload.rules, ...up] },
+        bonus: { rules: [...draft.bonus.rules, ...bn] },
         retention: { rules: [...draft.retention.rules, ...ret] },
       };
     }
@@ -338,7 +339,7 @@
     </div>
     <div class="num flex shrink-0 items-center gap-2 text-xs text-[var(--color-ink-faint)]">
       <span>{account.downloaders.length} 下载器</span>
-      <span>· {account.admission_rules.rules.length + account.retention_rules.rules.length} 规则</span>
+      <span>· {account.upload_rules.rules.length + account.bonus_rules.rules.length + account.retention_rules.rules.length} 规则</span>
     </div>
   </button>
 
@@ -428,17 +429,22 @@
         <p class="-mt-2 text-xs text-[var(--color-ink-faint)]">选偏好 + 填上传带宽，点「应用推荐」即依据 m-team 做种公式自动生成准入规则与评分策略。无需手写规则。</p>
 
         <div class="grid gap-3 sm:grid-cols-[1fr_auto]">
-          <Field label="优先目标">
-            <div class="inline-flex w-full rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-0.5 text-xs">
-              {#each objectiveOpts as o (o.v)}
-                <button
-                  class="flex-1 rounded-md px-2 py-1.5 font-semibold transition-colors"
-                  style={account.objective === o.v ? 'background:var(--color-amber);color:#1a1206;' : 'color:var(--color-ink-dim);'}
-                  onclick={() => patch({ objective: o.v as AccountCfg['objective'] })}
-                >{o.l}</button>
-              {/each}
+          <Field label="加种配额：刷上行 ⟷ 刷魔力">
+            <div class="flex items-center gap-3">
+              <span class="num text-xs font-semibold text-[var(--color-teal)] whitespace-nowrap">上行 {uploadShare}%</span>
+              <input
+                class="flex-1 accent-[var(--color-amber)]"
+                type="range" min="0" max="100" step="5"
+                value={uploadShare}
+                oninput={(e) => patch({ upload_share: +(e.currentTarget as HTMLInputElement).value })}
+              />
+              <span class="num text-xs font-semibold text-[var(--color-violet)] whitespace-nowrap">魔力 {100 - uploadShare}%</span>
             </div>
-            <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{OBJECTIVE_DESC[account.objective]}</p>
+            <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
+              每轮加种按此比例分给两类；各类用各自规则筛选、各自评分择优。
+              {#if uploadShare === 0}<span class="text-[var(--color-warn)]">（0% 上行 = 禁用刷上行：不加上行种、回收也不看上行价值）</span>
+              {:else if uploadShare === 100}<span class="text-[var(--color-warn)]">（0% 魔力 = 禁用刷魔力：不加魔力种、回收也不看魔力价值）</span>{/if}
+            </p>
           </Field>
           <div class="flex items-end">
             <button class="btn btn-primary btn-sm w-full" onclick={applyRecommend} disabled={applying}>{applying ? '生成中…' : '✨ 应用推荐'}</button>
@@ -551,14 +557,19 @@
     </div>
 
     <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-1">
-      <button class="btn btn-xs {ruleTab === 'admission' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'admission')}>准入 · {draft.admission.rules.length}</button>
-      <button class="btn btn-xs {ruleTab === 'retention' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'retention')}>保留 · {draft.retention.rules.length}</button>
+      <button class="btn btn-xs {ruleTab === 'upload' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'upload')}>刷上行 · {draft.upload.rules.length}</button>
+      <button class="btn btn-xs {ruleTab === 'bonus' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'bonus')}>刷魔力 · {draft.bonus.rules.length}</button>
+      <button class="btn btn-xs {ruleTab === 'retention' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'retention')}>回收 · {draft.retention.rules.length}</button>
     </div>
 
     <div class="grid gap-4 lg:grid-cols-[1fr_18rem]">
       <div class="min-w-0 space-y-3">
         <p class="text-xs text-[var(--color-ink-faint)]">
-          {ruleTab === 'admission' ? '准入规则决定哪些站点种子被自动下载（命中=纳入候选）。' : '保留规则决定在管种子是否在回收时被保留（命中=保留）。'}
+          {ruleTab === 'upload'
+            ? '刷上行规则：命中=作为「刷上行」候选（按上行评分、受上行饱和约束）。'
+            : ruleTab === 'bonus'
+              ? '刷魔力规则：命中=作为「刷魔力」候选（按魔力评分、受 50 名额约束，官方破例）。同时命中两套则归刷魔力。'
+              : '回收规则：保留在管种子（命中=回收时保留）。'}
         </p>
         {#if activeSet.rules.length === 0}
           <div class="panel-flat px-4 py-8 text-center text-sm text-[var(--color-ink-faint)]">尚无规则<div class="mt-3"><button class="btn btn-primary btn-xs" onclick={addRule}>+ 添加规则</button></div></div>

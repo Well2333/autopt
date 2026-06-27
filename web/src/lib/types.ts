@@ -75,9 +75,8 @@ export interface DryRunResult {
 
 // ===== 养号偏好推荐 =====
 export interface Recommendation {
-  admission_rules: RuleSet;
-  objective: Objective;
-  eviction: Eviction;
+  upload_rules: RuleSet;
+  bonus_rules: RuleSet;
   max_add_per_cycle: number;
   note: string;
   capacity_gb: number;
@@ -127,7 +126,10 @@ export interface AccountCfg {
   reclaim_cron: string | null;
   monitor_cron: string | null;
 
-  admission_rules: RuleSet;
+  /** 刷上行准入规则（仅添加阶段）。 */
+  upload_rules: RuleSet;
+  /** 刷魔力准入规则（仅添加阶段）。 */
+  bonus_rules: RuleSet;
   retention_rules: RuleSet;
 
   // HnR — null = inherit site-type default
@@ -135,15 +137,13 @@ export interface AccountCfg {
   target_ratio: number | null;
   allow_break_hnr: boolean;
 
-  // scoring
-  objective: Objective;
+  /** 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。 */
+  upload_share: number;
   eviction: Eviction;
   max_add_per_cycle: number;
   enabled: boolean;
   /** 是否下载成人区；null=继承站点类型默认（默认关）。 */
   include_adult?: boolean | null;
-
-  weights_override?: unknown;
 
   downloaders: DownloaderCfg[];
 }
