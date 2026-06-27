@@ -29,14 +29,16 @@ fn rule(name: &str, conds: Vec<Condition>) -> Rule {
 const H: i64 = 3600;
 
 /// 入口：按站点类型分派（目前 m-team；未知站点回退 m-team 模板）。
-pub fn recommend(site_kind: &str, objective: Objective, upload_mbps: u32, capacity_gb: f64) -> Recommendation {
+/// `upload_mbs`：上传带宽（MB/s，字节制，与 qBit KiB/s 对齐；非 Mbps 比特）。
+pub fn recommend(site_kind: &str, objective: Objective, upload_mbs: u32, capacity_gb: f64) -> Recommendation {
     match site_kind {
-        _ => mteam(objective, upload_mbps, capacity_gb),
+        _ => mteam(objective, upload_mbs, capacity_gb),
     }
 }
 
 /// m-team 模板。`capacity_gb` 为该账号下载器容量上限合计（GB），<=0 时给个保底。
-fn mteam(objective: Objective, upload_mbps: u32, capacity_gb: f64) -> Recommendation {
+/// `upload_mbs`：上传带宽 MB/s（字节制）。
+fn mteam(objective: Objective, upload_mbs: u32, capacity_gb: f64) -> Recommendation {
     let cap = if capacity_gb > 1.0 { capacity_gb } else { 500.0 };
     match objective {
         // 魔力：免费、体积足够大（排除小种）、free 窗口够长、排除最饱和的种；
@@ -67,7 +69,8 @@ fn mteam(objective: Objective, upload_mbps: u32, capacity_gb: f64) -> Recommenda
         // 上传：免费、有人下载（leechers≥1）、体积按带宽控量；热门细分由评分负责。
         Objective::MaxUpload => {
             let max_size = (cap * 0.15).clamp(10.0, 80.0);
-            let max_add = (upload_mbps / 20).clamp(3, 12);
+            // 上传带宽越大，每轮可多喂几个跑上传的种子（约每 3 MB/s 一档）。
+            let max_add = (upload_mbs / 3).clamp(3, 12);
             Recommendation {
                 admission_rules: RuleSet {
                     rules: vec![rule(
@@ -84,8 +87,8 @@ fn mteam(objective: Objective, upload_mbps: u32, capacity_gb: f64) -> Recommenda
                 eviction: EvictionGranularity::FewestDeletions,
                 max_add_per_cycle: max_add,
                 note: format!(
-                    "上传优先：免费、有≥1 人下载、体积≤{:.0}GB（按带宽 {}Mbps 控量，每轮加 {} 个）；评分偏好高需求/2xfree(上传翻倍)。",
-                    max_size, upload_mbps, max_add
+                    "上传优先：免费、有≥1 人下载、体积≤{:.0}GB（按带宽 {} MB/s 控量，每轮加 {} 个）；评分偏好高需求/2xfree(上传翻倍)。",
+                    max_size, upload_mbs, max_add
                 ),
             }
         }
@@ -148,9 +151,10 @@ mod tests {
 
     #[test]
     fn bandwidth_scales_max_add_for_upload() {
-        let low = recommend("mteam", Objective::MaxUpload, 40, 500.0).max_add_per_cycle;
-        let high = recommend("mteam", Objective::MaxUpload, 200, 500.0).max_add_per_cycle;
-        assert!(high > low);
+        // upload_mbs 为 MB/s（字节制）：12 MB/s→4 个，30 MB/s→10 个（每 3 MB/s 一档）。
+        let low = recommend("mteam", Objective::MaxUpload, 12, 500.0).max_add_per_cycle;
+        let high = recommend("mteam", Objective::MaxUpload, 30, 500.0).max_add_per_cycle;
+        assert!(high > low, "low={low} high={high}");
     }
 
     #[test]

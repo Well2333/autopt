@@ -81,7 +81,8 @@ export interface Recommendation {
   max_add_per_cycle: number;
   note: string;
   capacity_gb: number;
-  upload_mbps?: number;
+  /** 上传带宽 MB/s（字节制，读自下载器限速）。 */
+  upload_mbs?: number;
   /** 是否从下载器读到上传限速；false=按默认值估算。 */
   bandwidth_known?: boolean;
 }

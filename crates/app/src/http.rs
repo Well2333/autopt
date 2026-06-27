@@ -419,19 +419,19 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
             }
         }
     }
-    // 字节/秒 → Mbps（比特）。
-    let upload_mbps: u32 = if bandwidth_known && up_limit_bps > 0 {
-        ((up_limit_bps * 8) / 1_000_000).max(1) as u32
+    // 字节/秒 → MB/s（字节制 MiB，与 qBit KiB/s 对齐；不做 ×8 比特换算）。
+    let upload_mbs: u32 = if bandwidth_known && up_limit_bps > 0 {
+        (up_limit_bps / 1_048_576).max(1) as u32
     } else {
-        100
+        20
     };
 
     let capacity_gb = cap_bytes as f64 / 1_073_741_824.0;
-    let rec = crate::recommend::recommend(site_kind, objective, upload_mbps, capacity_gb);
+    let rec = crate::recommend::recommend(site_kind, objective, upload_mbs, capacity_gb);
     let note = if bandwidth_known {
-        format!("{}（上传带宽 {} Mbps，读自下载器限速）", rec.note, upload_mbps)
+        format!("{}（上传带宽 {} MB/s，读自下载器限速）", rec.note, upload_mbs)
     } else {
-        format!("{}（未在下载器读到上传限速，按 {} Mbps 估算；可在下载器设置全局限速以更准）", rec.note, upload_mbps)
+        format!("{}（未在下载器读到上传限速，按 {} MB/s 估算；可在下载器设置全局限速以更准）", rec.note, upload_mbs)
     };
     Ok(Json(json!({
         "admission_rules": rec.admission_rules,
@@ -440,7 +440,7 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         "max_add_per_cycle": rec.max_add_per_cycle,
         "note": note,
         "capacity_gb": capacity_gb,
-        "upload_mbps": upload_mbps,
+        "upload_mbs": upload_mbs,
         "bandwidth_known": bandwidth_known,
     })))
 }

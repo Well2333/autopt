@@ -317,7 +317,7 @@ impl Orchestrator {
                             self.state.log(
                                 "info",
                                 format!(
-                                    "账号 {} 跳过 {}（{:.1}GiB）：下载带宽不足以在剩余 free {:.1}h 内下完（限速 {:.0}MiB/s、同时在下 {} 个），避免浪费下载量",
+                                    "账号 {} 跳过 {}（{:.1}GiB）：下载带宽不足以在剩余 free {:.1}h 内下完（限速 {:.1} MB/s、同时在下 {} 个），避免浪费下载量",
                                     acct.id, c.name, c.size_gb, c.free_remaining_secs as f64 / 3600.0,
                                     dl_limit as f64 / 1_048_576.0, competitors
                                 ),
