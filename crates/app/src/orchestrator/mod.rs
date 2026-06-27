@@ -185,6 +185,10 @@ impl Orchestrator {
             dl_used.push(views.iter().map(|v| v.size_bytes).sum());
             dl_views.push(views);
         }
+        // 回收保留规则也保护「被动以旧换新」：命中者不作为换出 victim。
+        for views in &mut dl_views {
+            apply_retention(views, &acct.retention_rules);
+        }
 
         // 读取各下载器全局速率与限速（自动，不再手填带宽）。读不到则该下载器无带宽门控。
         // 优先用分级缓存里的 speed（含平滑上行 EMA）；缓存冷则当次 speed_info 兜底。
@@ -593,6 +597,8 @@ impl Orchestrator {
                     m.official = si.official;
                 }
             }
+            // 回收保留规则：命中者标记受保护、不被回收。
+            apply_retention(&mut managed, &acct.retention_rules);
             // 托管总量 vs 容量上限：超出部分即需回收（仅统计 autopt 托管种子，非托管不计）。
             let managed_used: u64 = managed.iter().map(|m| m.size_bytes).sum();
             let need = compute_need_bytes(dl, managed_used);
@@ -772,6 +778,21 @@ impl Orchestrator {
 
 fn idx_of(dls: &[(String, Arc<dyn Downloader>)], id: &str) -> usize {
     dls.iter().position(|(i, _)| i == id).unwrap_or(0)
+}
+
+/// 应用「回收保留规则」：命中保留规则的在管种子标记为受保护，回收（含被动以旧换新）时不删。
+fn apply_retention(views: &mut [ManagedView], retention: &autopt_core::rules::RuleSet) {
+    if retention.rules.is_empty() {
+        return;
+    }
+    for m in views.iter_mut() {
+        if !m.protected {
+            let v = serde_json::to_value(&*m).unwrap_or_default();
+            if retention.evaluate(&v).matched {
+                m.protected = true;
+            }
+        }
+    }
 }
 
 /// 该种子是否正在占用下载带宽（未完成且非暂停/停止）。用于 free 窗口下载竞争估算。
