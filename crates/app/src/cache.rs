@@ -53,10 +53,20 @@ impl DlCache {
     }
 }
 
-/// 全部下载器的缓存表，键为 `(account_id, downloader_id)`。
+/// 站点侧某种子的实时信息（魔力计算用）。键为 `(account_id, torrent_id)`。
+#[derive(Clone, Default)]
+pub struct SiteInfo {
+    pub seeders: u64,
+    pub leechers: u64,
+    pub official: bool,
+}
+
+/// 全部下载器的缓存表，键为 `(account_id, downloader_id)`；外加站点数据缓存（仅内存）。
 #[derive(Default)]
 pub struct CacheStore {
     map: RwLock<HashMap<(String, String), DlCache>>,
+    /// 站点数据：`(account_id, torrent_id) → SiteInfo`。由扫描的搜索结果顺带填充（零额外请求）。
+    site: RwLock<HashMap<(String, String), SiteInfo>>,
 }
 
 impl CacheStore {
@@ -78,6 +88,19 @@ impl CacheStore {
         if let Some(e) = g.get_mut(&(acct.to_string(), dl.to_string())) {
             e.t3_at = 0;
         }
+    }
+
+    /// 写入/更新某种子的站点信息（扫描搜索结果顺带填充）。
+    pub async fn put_site(&self, acct: &str, tid: &str, info: SiteInfo) {
+        if tid.is_empty() {
+            return;
+        }
+        self.site.write().await.insert((acct.to_string(), tid.to_string()), info);
+    }
+
+    /// 读某种子的站点信息（魔力计算用，可能为空=未缓存）。
+    pub async fn get_site(&self, acct: &str, tid: &str) -> Option<SiteInfo> {
+        self.site.read().await.get(&(acct.to_string(), tid.to_string())).cloned()
     }
 }
 

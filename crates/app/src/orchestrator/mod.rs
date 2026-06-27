@@ -256,6 +256,18 @@ impl Orchestrator {
             }
         }
 
+        // 顺带把搜索结果的站点数据(seeders/official)写入内存缓存，供回收时算魔力（零额外请求）。
+        for c in &candidates {
+            self.state
+                .dl_cache
+                .put_site(
+                    account_id,
+                    &c.torrent_id,
+                    crate::cache::SiteInfo { seeders: c.seeders, leechers: c.leechers, official: c.official },
+                )
+                .await;
+        }
+
         // 配额：把 max_add 拆成 上行/魔力 两类（滑动条 upload_share）。某档为 0 即禁用该类。
         let (up_quota, bn_quota) = acct.quota_split();
         // 分类：仅匹配上行→上行；仅匹配魔力→魔力；同时匹配→魔力；都不匹配→不准入。
@@ -572,7 +584,15 @@ impl Orchestrator {
             if !dl.does_active_reclaim() {
                 continue;
             }
-            let managed = self.assemble_dl(client.as_ref(), &acct, dl, &st).await;
+            let mut managed = self.assemble_dl(client.as_ref(), &acct, dl, &st).await;
+            // 用站点缓存补全 seeders/leechers/official（下载器不提供），让魔力价值算准。
+            for m in &mut managed {
+                if let Some(si) = self.state.dl_cache.get_site(account_id, &m.torrent_id).await {
+                    m.seeders = si.seeders;
+                    m.leechers = si.leechers;
+                    m.official = si.official;
+                }
+            }
             // 托管总量 vs 容量上限：超出部分即需回收（仅统计 autopt 托管种子，非托管不计）。
             let managed_used: u64 = managed.iter().map(|m| m.size_bytes).sum();
             let need = compute_need_bytes(dl, managed_used);
