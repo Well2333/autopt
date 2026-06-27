@@ -41,20 +41,39 @@ lastAction, lastSeederAction`。
 
 ---
 
-## 1. 启发式算法优化（现在做，rhai/规则 + 评分）
+## 0.5 实机反推的 m-team 魔力公式（官方 wiki 确证，6 范例复算命中）
 
-原则：准入模板做「粗筛」、评分做「精排」、回收与添加独立、运行态门控（带宽/空间/饱和/50 槽）实时。
-基于 §0 的优化点（保守、可解释；不确定量纲的 msUp 只采集不硬编）：
+`B = 50·(2/π)·arctan(A/L)·(1+P/100)`（魔力/小时），常数 `L=300, T0=4周, N0=7`：
+- 基础池 `A = Σ_{前50} f_time(T)·S·f_rare(N)`，`f_time=1−10^(−T/T0)`、`f_rare=1+√2·10^(−(N−1)/(N0−1))`。
+- 官方独立池（无 50 限、超线性）`P = √(Σ_{官方} f_time·f_rare·S^1.5)`（%）。
 
-### 1.1 准入模板（`recommend.rs`，按 strictness 生成）
-- **刷上行**（吃上传：要有人下、且能在 free 窗口内下完——可下完性交实时门控）：
-  - 规则 A「当前有人下」：`is_free && free_remaining>Hh && leechers>=L && size<=up_size`
-  - 规则 B「已证明热门」：`is_free && free_remaining>Hh && timesCompleted>=C && size<=up_size`
-    （任一命中即准入——抓住"此刻 leechers 少但历史很热"的种子）
-  - L 1→12、C ~2000→50（越严格门槛越高）、Hh 1→24、up_size = cap 头寸×(0.30→0.03)。
-- **刷魔力**（魔力∝体积×稀有×msUp×官方，仅前 50 计入）：偏好**大 + 冷门**：
-  - `is_free && free_remaining>Hh && size>=bn_min && size<=bn_size && seeders<=S`
-  - bn_min 1→30GB、S（稀有度上限）∞→收紧、bn_size = cap 头寸×0.40（夹 30..300）。
+**用于排序/准入的关键**：arctan 与 √ 都是**全局共同因子，在「谁更值得」排序里约掉** →
+**准入只用内层键** `a=S·rarity`（魔力）、`q=S^1.5·rarity`（官方）。时间因子 f_time 对长期做种≈1，
+精确化（给候选/在管按 age 算 f_time、去掉旧 `OFFICIAL_K=0.5`/`BONUS_NORM=120` 魔法常数）留 P2。
+来源：m-team 官方 wiki《官方種子魔力獎勵公式》。
+
+## 1. 启发式算法优化（rhai/规则 + 评分 + 组合反馈式动态准入）
+
+原则：准入模板做「粗筛（绝对硬约束）」、**组合反馈式动态准入做「相对持仓择优」**、评分做「精排」、
+回收与添加独立、运行态门控（带宽/空间/饱和/50 槽）实时。
+
+### 1.0 组合反馈式动态准入（**已实现** `crates/core/src/relative_admission.rs` + orchestrator 接线）
+候选不再用固定阈值，而是**相对当前持仓**判定（用户要求）：
+- 刷魔力：候选 `a=S·rarity` 须挤进在管基础池前 `bonus_rank_target`（满槽看门槛×(1+margin)；未满槽放行；
+  官方种走独立池直接放行；非托管做种数占池底名额）。
+- 刷上行：候选**预测口径** `predicted_upload_value`（leechers/seeders/折扣，与在管同口径、冷启动友好）
+  须超过持仓预测价值的 `q` 分位 ×(1+margin)。
+- strictness 调：名次目标 50→35、上行分位 0→0.30、裕度 2%→20%；持仓样本<5 旁路（冷启动）。
+- 9 个纯函数单测覆盖边界（满/未满/官方/非托管/分位/冷启动/抖动死区）。
+
+### 1.1 准入模板（`recommend.rs`，**只留绝对硬约束**；相对好坏交 §1.0 动态准入）
+- **刷上行**：
+  - 规则 A「当前有人下」：`is_free && free_remaining>Hh && leechers>=1 && size<=up_size`
+    + rhai 竞争比 `leechers*K >= seeders`（K 20→3，整数乘法规避 int×float）。
+  - 规则 B「已证明热门」：`is_free && free_remaining>Hh && completed>=C && size<=up_size`（C 30→600）。
+- **刷魔力**：`is_free && free_remaining>Hh && size<=bn_size`（**删掉固定 size≥bn_min / seeders≤S**——
+  大+冷门自然 `a=S·rarity` 高，由动态准入挤前 50 体现）。
+- 删掉的固定相对阈值：`leechers>=L` 缩放、`size>=bn_min`、`seeders<=S`（已由 §1.0 取代）。
 - 每轮加种数 = **下行带宽**决定（已实现），再受可用空间头寸夹一层。
 
 ### 1.2 评分（`scoring.rs`，精排）
