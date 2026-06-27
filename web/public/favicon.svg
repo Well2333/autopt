@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <rect width="32" height="32" rx="7" fill="#16161a"/>
+  <rect x="0.6" y="0.6" width="30.8" height="30.8" rx="6.4" fill="none" stroke="#f0a13c" stroke-opacity="0.35" stroke-width="1.2"/>
+  <!-- 上传/养种：向上的箭头 + 底部做种基线 -->
+  <path d="M16 7 L23 16 H18.8 V21 H13.2 V16 H9 Z" fill="#f0a13c"/>
+  <rect x="10.5" y="23" width="11" height="2.4" rx="1.2" fill="#f0a13c" fill-opacity="0.75"/>
+</svg>
