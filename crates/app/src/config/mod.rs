@@ -208,23 +208,37 @@ pub struct DownloaderConfig {
     pub reserve_bytes: u64,
     #[serde(default)]
     pub buffer_bytes: u64,
-    /// 模拟运行：开启时只预览、不执行——既不真正加种，也不真正删种。
-    /// 这是「自动下载」与「自动删除」合并后的唯一总开关，默认开启（安全优先）。
-    /// 关闭后本下载器才会实际加种 / 删种。
-    #[serde(default = "yes")]
-    pub dry_run: bool,
-    /// 主动回收：定时（reclaim_cron）检查，剩余空间低于 reserve 即删低效种子以维持预留。
-    /// 默认关闭——不会仅为维持 headroom 而删种，除非显式开启。
+    /// 回收策略（始终启用其一）：
+    /// - `Passive`（仅被动）：只在加种空间不足时以旧换新；
+    /// - `Active`（主动，含被动）：定时维持预留 + 加种时以旧换新。
     #[serde(default)]
-    pub active_reclaim: bool,
-    /// 被动回收：加种时空间不足，删掉「单位空间收益更低」的旧种给更优新种腾位（以旧换新）。
-    /// 默认开启——这是滚动更新的核心；仅当新种单位收益严格更高时才换。
-    #[serde(default = "yes")]
-    pub passive_reclaim: bool,
+    pub reclaim_strategy: ReclaimStrategy,
     #[serde(default = "yes")]
     pub paused_on_add: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
+}
+
+/// 回收策略（二选一，回收始终开启）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReclaimStrategy {
+    /// 仅被动：只在加种时空间不足才以旧换新。默认。
+    #[default]
+    Passive,
+    /// 主动（含被动）：定时维持预留空间 + 加种时以旧换新。
+    Active,
+}
+
+impl DownloaderConfig {
+    /// 是否执行主动（定时）回收。
+    pub fn does_active_reclaim(&self) -> bool {
+        self.reclaim_strategy == ReclaimStrategy::Active
+    }
+    /// 是否执行被动（加种时以旧换新）回收——两种策略都含被动。
+    pub fn does_passive_reclaim(&self) -> bool {
+        true
+    }
 }
 
 // ===================== 网络/代理 =====================
@@ -565,9 +579,7 @@ mod tests {
                 weight: 1.0,
                 reserve_bytes: 0,
                 buffer_bytes: 0,
-                dry_run: true,
-                active_reclaim: false,
-                passive_reclaim: true,
+                reclaim_strategy: ReclaimStrategy::Passive,
                 paused_on_add: true,
                 enabled: true,
             }],

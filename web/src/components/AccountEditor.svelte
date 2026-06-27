@@ -260,6 +260,26 @@
     return ok;
   }
 
+  async function toggleDownloaderEnabled(dl: DownloaderCfg, enabled: boolean) {
+    patch({ downloaders: account.downloaders.map((x) => (x.id === dl.id ? { ...x, enabled } : x)) });
+    await onsavenow();
+  }
+
+  // 账号级「模拟运行测试」：跑一次预览，不实际加种/删种
+  let dryTesting = $state(false);
+  async function runDryTest() {
+    if (dryTesting) return;
+    dryTesting = true;
+    try {
+      const r = await api.scanRun(account.id, true);
+      toasts.ok(`模拟运行测试完成：本应加 ${r?.added ?? 0} 个（未实际执行，详见实时日志）`);
+    } catch (e) {
+      toasts.err(e instanceof ApiError ? e.body || e.message : '模拟运行测试失败');
+    } finally {
+      dryTesting = false;
+    }
+  }
+
   async function confirmDeleteDownloader() {
     if (!dlDelete) return;
     patch({ downloaders: account.downloaders.filter((x) => x.id !== dlDelete!.id) });
@@ -453,9 +473,14 @@
 
       <!-- downloaders -->
       <section class="hairline space-y-4 pt-6">
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-amber)]">下载器 · {account.downloaders.length}</h4>
-          <button class="btn btn-primary btn-xs" onclick={() => (dlEditor = { open: true, dl: null })}>+ 添加下载器</button>
+          <div class="flex items-center gap-2">
+            <button class="btn btn-ghost btn-xs" onclick={runDryTest} disabled={dryTesting} title="跑一次预览：算出会加/会回收什么，但不实际执行（启用的下载器即实际运行）">
+              {dryTesting ? '模拟测试中…' : '🧪 模拟运行测试'}
+            </button>
+            <button class="btn btn-primary btn-xs" onclick={() => (dlEditor = { open: true, dl: null })}>+ 添加下载器</button>
+          </div>
         </div>
         <p class="-mt-1 text-[0.7rem] leading-snug text-[var(--color-danger)]">⚠ 同一站点的多个账号切勿共用同一公网 IP 的下载器（含同机不同端口/容器），多账号同 IP 是封号高危行为。</p>
 
@@ -469,8 +494,7 @@
                   <div class="min-w-0">
                     <div class="flex items-center gap-2">
                       <span class="num font-semibold">{dl.id}</span>
-                      {#if dl.enabled}<Badge tone="teal" dot>启用</Badge>{:else}<Badge tone="mute">停用</Badge>{/if}
-                      {#if dl.dry_run}<Badge tone="info">模拟运行</Badge>{:else}<Badge tone="danger">实际运行</Badge>{/if}
+                      <Badge tone="info">{dl.reclaim_strategy === 'active' ? '主动回收' : '仅被动回收'}</Badge>
                     </div>
                     <div class="num mt-1 space-y-0.5 text-xs text-[var(--color-ink-faint)]">
                       <div>{dl.kind} · 权重 {dl.weight}</div>
@@ -480,8 +504,11 @@
                   </div>
                   <button class="btn btn-ghost btn-xs shrink-0" onclick={() => (dlEditor = { open: true, dl })}>编辑</button>
                 </div>
-                <div class="mt-3 flex gap-2 border-t border-[var(--color-line-soft)] pt-3">
-                  <button class="btn btn-ghost btn-xs flex-1" onclick={() => (adoptTarget = dl)}>接管全部现有种子</button>
+                <div class="mt-3 flex items-center justify-between gap-2 border-t border-[var(--color-line-soft)] pt-3">
+                  <div class="flex items-center gap-2">
+                    <Toggle checked={dl.enabled} onchange={(v) => toggleDownloaderEnabled(dl, v)} label={dl.enabled ? '已启用' : '已停用'} />
+                    <span class="text-[0.68rem] text-[var(--color-ink-faint)]">启用即实际运行</span>
+                  </div>
                   <button class="btn btn-danger btn-xs" aria-label="删除下载器" onclick={() => (dlDelete = dl)}>
                     <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
                   </button>
@@ -507,6 +534,7 @@
   existingIds={account.downloaders.filter((x) => x.id !== dlEditor.dl?.id).map((x) => x.id)}
   onclose={() => (dlEditor = { open: false, dl: null })}
   onsave={saveDownloader}
+  onadopt={() => { if (dlEditor.dl) adoptTarget = dlEditor.dl; }}
 />
 
 <!-- import rules -->

@@ -76,12 +76,17 @@ export const api = {
       body: JSON.stringify({ account, rhai }),
     }),
 
-  // ===== scan =====
-  scanRun: (account?: string) =>
-    req<{ ok: boolean; added: number }>(
-      account ? `/scan/run?account=${encodeURIComponent(account)}` : '/scan/run',
+  // ===== scan ===== (dry=true → 模拟运行测试：只预览不执行)
+  scanRun: (account?: string, dry = false) => {
+    const params = new URLSearchParams();
+    if (account) params.set('account', account);
+    if (dry) params.set('dry_run', '1');
+    const qs = params.toString();
+    return req<{ ok: boolean; added: number; dry_run: boolean }>(
+      qs ? `/scan/run?${qs}` : '/scan/run',
       { method: 'POST' },
-    ),
+    );
+  },
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>

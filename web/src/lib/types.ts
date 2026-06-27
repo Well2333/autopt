@@ -90,15 +90,13 @@ export interface DownloaderCfg {
   weight: number;
   reserve_bytes: number;
   buffer_bytes: number;
-  /** 模拟运行：开=只预览不执行（合并自原 auto_download + auto-delete）。 */
-  dry_run: boolean;
-  /** 主动回收：定时维持预留空间。默认关。 */
-  active_reclaim: boolean;
-  /** 被动回收：加种时空间不足以旧换新。默认开。 */
-  passive_reclaim: boolean;
+  /** 回收策略（始终启用其一）：passive=仅被动以旧换新；active=主动(含被动)。 */
+  reclaim_strategy: ReclaimStrategy;
   paused_on_add: boolean;
   enabled: boolean;
 }
+
+export type ReclaimStrategy = 'passive' | 'active';
 
 // ===== Config: Account (the core 养号 unit) =====
 export interface AccountCfg {
@@ -222,9 +220,7 @@ export interface DashboardDownloader {
   count: number;
   capacity_cap: number | null;
   weight: number;
-  dry_run: boolean;
-  active_reclaim: boolean;
-  passive_reclaim: boolean;
+  reclaim_strategy: ReclaimStrategy;
 }
 
 export interface DashboardTaskTiming {

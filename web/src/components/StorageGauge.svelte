@@ -25,11 +25,7 @@
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="var(--color-amber)" stroke-width="2" stroke-linecap="round"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
       <h4 class="text-sm font-bold"><span class="num">{dl.id}</span></h4>
       <span class="num text-[0.65rem] text-[var(--color-ink-faint)]">权重 {dl.weight}</span>
-      {#if dl.dry_run}
-        <span class="rounded px-1.5 py-0.5 text-[0.6rem] font-semibold" style="color:var(--color-info);background:rgba(90,169,240,0.12);">模拟</span>
-      {:else}
-        <span class="rounded px-1.5 py-0.5 text-[0.6rem] font-semibold" style="color:var(--color-danger);background:rgba(240,86,106,0.12);">实际</span>
-      {/if}
+      <span class="rounded px-1.5 py-0.5 text-[0.6rem] font-semibold" style="color:var(--color-info);background:rgba(90,169,240,0.12);">{dl.reclaim_strategy === 'active' ? '主动回收' : '仅被动'}</span>
     </div>
     <div class="num flex items-center gap-2 text-[0.65rem] text-[var(--color-ink-faint)]">
       <span>{dl.count} 个</span>

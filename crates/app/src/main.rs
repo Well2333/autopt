@@ -15,7 +15,7 @@ mod util;
 use std::sync::Arc;
 
 use config::crypto::Crypto;
-use config::{AccountConfig, Config, ConfigStore, DownloaderConfig};
+use config::{AccountConfig, Config, ConfigStore, DownloaderConfig, ReclaimStrategy};
 use orchestrator::Orchestrator;
 use state::AppState;
 use tower_http::cors::CorsLayer;
@@ -127,9 +127,7 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         weight: 1.0,
         reserve_bytes: 10 * 1_073_741_824,
         buffer_bytes: 0,
-        dry_run: true, // 安全：默认模拟运行，只算不动；用户在 UI 显式关闭后才实际加种/删种
-        active_reclaim: false,
-        passive_reclaim: true,
+        reclaim_strategy: ReclaimStrategy::Passive,
         paused_on_add: true,
         enabled: true,
     });

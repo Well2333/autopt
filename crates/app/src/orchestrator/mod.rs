@@ -121,7 +121,8 @@ impl Orchestrator {
     }
 
     /// 扫描一个账号：搜站点 → 优选规则 → 准入 → 加权选下载器 → 加种。
-    pub async fn scan_account(&self, account_id: &str) -> anyhow::Result<usize> {
+    /// `dry_run=true` 时只预览（模拟运行测试）：算出会加/会回收什么但不实际执行。
+    pub async fn scan_account(&self, account_id: &str, dry_run: bool) -> anyhow::Result<usize> {
         let cfg = self.state.config.read().await.clone();
         let Some(acct) = cfg.account(account_id).cloned() else {
             return Ok(0);
@@ -233,7 +234,7 @@ impl Orchestrator {
                 "info",
                 format!("账号 {} 候选: [{}] {} ({:.2}GiB, 评分 {:.2})", acct.id, c.torrent_id, c.name, c.size_gb, score),
             );
-            // 加权选下载器（所有启用下载器都参与；执行与否由各自 dry_run 决定）
+            // 加权选下载器（所有启用下载器都参与；本次是否实际执行由 dry_run 参数决定）
             let bindings: Vec<alloc::Binding> = acct
                 .downloaders
                 .iter()
@@ -268,7 +269,7 @@ impl Orchestrator {
             if !victims.is_empty() {
                 let names: Vec<String> = victims.iter().take(8).map(|v| v.name.clone()).collect();
                 let freed: u64 = victims.iter().map(|v| v.size_bytes).sum();
-                if dl_cfg.dry_run {
+                if dry_run {
                     self.state.log(
                         "info",
                         format!(
@@ -306,7 +307,7 @@ impl Orchestrator {
             }
 
             // —— 加种（dry_run 仅预览）——
-            if dl_cfg.dry_run {
+            if dry_run {
                 self.state.log(
                     "info",
                     format!("[模拟] 账号 {} 将加种 [{}] {} @ {}", acct.id, c.torrent_id, c.name, dl_cfg.id),
@@ -373,8 +374,8 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// 回收一个账号（按下载器，dry-run/live 取下载器级配置）。
-    pub async fn reclaim_account(&self, account_id: &str) -> anyhow::Result<()> {
+    /// 回收一个账号（按下载器执行主动回收）。`dry_run=true` 只预览不实删。
+    pub async fn reclaim_account(&self, account_id: &str, dry_run: bool) -> anyhow::Result<()> {
         let cfg = self.state.config.read().await.clone();
         let Some(acct) = cfg.account(account_id).cloned() else {
             return Ok(());
@@ -396,7 +397,7 @@ impl Orchestrator {
         for (dl_id, client) in &dl_clients {
             let Some(dl) = acct.downloader(dl_id) else { continue };
             // 主动回收：仅对显式开启者执行定时维持预留的回收
-            if !dl.active_reclaim {
+            if !dl.does_active_reclaim() {
                 continue;
             }
             let managed = self.assemble_dl(client.as_ref(), &acct, dl, &st).await;
@@ -430,7 +431,7 @@ impl Orchestrator {
                 });
             }
 
-            if !dl.dry_run {
+            if !dry_run {
                 let mut freed = 0u64;
                 let mut done = 0usize;
                 for &i in &to_delete {
@@ -502,10 +503,10 @@ impl Orchestrator {
                     entry.next = crate::cronutil::next_after(&cron, now).unwrap_or(0);
                     drop(sched);
                     if job == "scan" {
-                        if let Err(e) = self.scan_account(&acct.id).await {
+                        if let Err(e) = self.scan_account(&acct.id, false).await {
                             self.state.log("error", format!("账号 {} 扫描出错: {e}", acct.id));
                         }
-                    } else if let Err(e) = self.reclaim_account(&acct.id).await {
+                    } else if let Err(e) = self.reclaim_account(&acct.id, false).await {
                         self.state.log("error", format!("账号 {} 回收出错: {e}", acct.id));
                     }
                 } else {
@@ -637,7 +638,7 @@ fn try_passive_evict(
         .downloaders
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.enabled && d.passive_reclaim && d.capacity_cap.is_some())
+        .filter(|(_, d)| d.enabled && d.does_passive_reclaim() && d.capacity_cap.is_some())
         .map(|(i, d)| {
             let di = idx_of(dl_clients, &d.id);
             PassiveCand {
@@ -672,9 +673,7 @@ mod tests {
             weight: 1.0,
             reserve_bytes: reserve,
             buffer_bytes: buffer,
-            dry_run: true,
-            active_reclaim: false,
-            passive_reclaim: true,
+            reclaim_strategy: crate::config::ReclaimStrategy::Passive,
             paused_on_add: true,
             enabled: true,
         }

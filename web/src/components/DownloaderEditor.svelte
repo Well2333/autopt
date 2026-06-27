@@ -14,8 +14,10 @@
     onclose: () => void;
     /** persisted callback returns success */
     onsave: (dl: DownloaderCfg) => Promise<boolean>;
+    /** 接管该下载器全部现有种子（仅编辑已存在下载器时提供） */
+    onadopt?: () => void;
   }
-  let { open, dl, existingIds, onclose, onsave }: Props = $props();
+  let { open, dl, existingIds, onclose, onsave, onadopt }: Props = $props();
 
   const isEdit = $derived(!!dl);
 
@@ -34,9 +36,7 @@
       weight: 1,
       reserve_bytes: 10 * 1024 ** 3,
       buffer_bytes: 0,
-      dry_run: true,
-      active_reclaim: false,
-      passive_reclaim: true,
+      reclaim_strategy: 'passive',
       paused_on_add: true,
       enabled: true,
     };
@@ -134,34 +134,6 @@
       ⚠ 切勿让同一站点的多个账号使用同一公网 IP 的下载器（含同机不同端口/容器），多账号同 IP 是封号高危行为。
     </div>
 
-    <!-- PROMINENT 模拟运行总开关：合并「自动下载 + 自动删除」，放在最前，避免用户不知道而无法加种 -->
-    <div
-      class="rounded-xl border-2 p-4"
-      style="border-color:{d.dry_run ? 'var(--color-info)' : 'rgba(240,86,106,0.6)'};background:{d.dry_run ? 'rgba(90,169,240,0.08)' : 'rgba(240,86,106,0.08)'};"
-    >
-      <div class="flex items-center justify-between gap-3">
-        <div class="min-w-0">
-          <div class="flex items-center gap-2 text-base font-bold" style="color:{d.dry_run ? 'var(--color-info)' : 'var(--color-danger)'};">
-            {d.dry_run ? '🟦 模拟运行中' : '🟥 实际运行中'}
-            <span class="num text-xs font-normal text-[var(--color-ink-dim)]">dry_run</span>
-          </div>
-          <div class="mt-1 text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
-            {#if d.dry_run}
-              只<b>预览</b>、不执行：既不会真的加种，也不会真的删种。确认规则无误后请<b>关闭</b>本开关，才会真正自动加种 / 回收。
-            {:else}
-              已实际运行：命中准入规则会<b>真实加种</b>，回收会<b>真实删除</b>种子与磁盘文件。
-            {/if}
-          </div>
-        </div>
-        <Toggle
-          checked={!d.dry_run}
-          danger={!d.dry_run}
-          onchange={(v) => (d = { ...d, dry_run: !v })}
-          label={d.dry_run ? '模拟' : '实际'}
-        />
-      </div>
-    </div>
-
     <div class="grid grid-cols-2 gap-3">
       <Field label="标识 (id)" hint="该账号下唯一。">
         <input class="field" value={d.id} disabled={isEdit} oninput={(e) => (d = { ...d, id: (e.currentTarget as HTMLInputElement).value })} placeholder="qbit" />
@@ -233,41 +205,35 @@
 
     <!-- 回收策略：两种独立的回收 -->
     <div class="hairline space-y-3 pt-4">
-      <div class="lbl">回收策略</div>
-
-      <div class="flex items-start justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
-        <div class="min-w-0">
-          <div class="text-sm font-semibold">被动回收 passive_reclaim<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">加种时触发</span></div>
-          <div class="mt-0.5 text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
-            扫到值得加的新种、但空间不足时，<b>就地删掉「单位空间收益更低」的旧种</b>给它腾位（以旧换新，仅当新种严格更优才换）。这是滚动更新的核心；<b>不下新种就不会触发</b>。
-          </div>
-        </div>
-        <Toggle checked={d.passive_reclaim} onchange={(v) => (d = { ...d, passive_reclaim: v })} />
+      <div class="lbl">回收策略<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">始终启用其一</span></div>
+      <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-0.5 text-xs">
+        <button class="rounded-md px-3 py-1 font-semibold transition-colors"
+          style={d.reclaim_strategy === 'passive' ? 'background:var(--color-amber);color:#1a1206;' : 'color:var(--color-ink-dim);'}
+          onclick={() => (d = { ...d, reclaim_strategy: 'passive' })}>仅被动</button>
+        <button class="rounded-md px-3 py-1 font-semibold transition-colors"
+          style={d.reclaim_strategy === 'active' ? 'background:var(--color-amber);color:#1a1206;' : 'color:var(--color-ink-dim);'}
+          onclick={() => (d = { ...d, reclaim_strategy: 'active' })}>主动（含被动）</button>
       </div>
-
-      <div class="flex items-start justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
-        <div class="min-w-0">
-          <div class="text-sm font-semibold">主动回收 active_reclaim<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">定时触发</span></div>
-          <div class="mt-0.5 text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
-            按回收计划定时巡检，<b>与是否加种无关</b>：只要剩余空间低于预留线（reserve），就删低效种子把余量恢复到预留线之上，<b>始终留好 headroom</b>。
-          </div>
-        </div>
-        <Toggle checked={d.active_reclaim} onchange={(v) => (d = { ...d, active_reclaim: v })} />
-      </div>
-
-      <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">
-        两者是否<b>真实删除</b>由上方「模拟运行」总开关统一控制：模拟运行开 = 只预览，关 = 实删。挑哪些种子按账号的「驱逐策略」。
+      <p class="text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
+        {#if d.reclaim_strategy === 'passive'}
+          <b>仅被动</b>：只在加种时空间不足，才删「单位空间收益更低」的旧种给更优新种腾位（以旧换新，仅当新种严格更优才换）。不下新种就不触发。
+        {:else}
+          <b>主动（含被动）</b>：在被动以旧换新之外，还按回收计划<b>定时巡检</b>，剩余空间低于预留线（reserve）即删低效种维持 headroom。
+        {/if}
       </p>
+      <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">挑哪些种子按账号的「驱逐策略」。是否实际删除由运行模式决定——启用即实际运行；预演请用账号级的「模拟运行测试」。</p>
 
       <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
         <div><div class="text-sm font-semibold">添加后暂停 paused_on_add</div><div class="text-xs text-[var(--color-ink-faint)]">加种后先暂停，不立即开始下载。</div></div>
         <Toggle checked={d.paused_on_add} onchange={(v) => (d = { ...d, paused_on_add: v })} />
       </div>
 
-      <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
-        <div><span class="lbl">启用</span><div class="text-[0.7rem] text-[var(--color-ink-faint)]">是否连接该下载器。</div></div>
-        <Toggle checked={d.enabled} onchange={(v) => (d = { ...d, enabled: v })} />
-      </div>
+      {#if isEdit && onadopt}
+        <div class="hairline pt-3">
+          <button class="btn btn-ghost btn-xs w-full" onclick={() => onadopt?.()}>接管该下载器内全部现有种子</button>
+          <p class="mt-1 text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">给下载器内尚无 autopt 标签的种子打标签纳管（仅打标签，不修改/删除文件）。</p>
+        </div>
+      {/if}
     </div>
   </div>
 

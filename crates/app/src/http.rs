@@ -101,9 +101,7 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
                 "id": d.id, "free": free, "used": used, "count": cnt,
                 "capacity_cap": dcfg.and_then(|d| d.capacity_cap),
                 "weight": dcfg.map(|d| d.weight).unwrap_or(1.0),
-                "dry_run": dcfg.map(|d| d.dry_run).unwrap_or(true),
-                "active_reclaim": dcfg.map(|d| d.active_reclaim).unwrap_or(false),
-                "passive_reclaim": dcfg.map(|d| d.passive_reclaim).unwrap_or(true),
+                "reclaim_strategy": dcfg.map(|d| d.reclaim_strategy).unwrap_or_default(),
             }));
         }
         let scan = sched.get(&format!("{}:scan", rt.id)).copied().unwrap_or_default();
@@ -434,26 +432,28 @@ async fn cron_preview(Query(q): Query<HashMap<String, String>>) -> R<Json<Value>
 
 async fn scan_run(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> R<Json<Value>> {
     let orch = Orchestrator::new(st.clone());
+    // dry_run=1 → 模拟运行测试：只预览不实际加种/删种
+    let dry = matches!(q.get("dry_run").map(|s| s.as_str()), Some("1") | Some("true"));
     let mut added = 0;
     if let Some(aid) = q.get("account") {
-        added += orch.scan_account(aid).await?;
+        added += orch.scan_account(aid, dry).await?;
     } else {
         let ids: Vec<String> = st.accounts.read().await.iter().map(|a| a.id.clone()).collect();
         for id in ids {
-            added += orch.scan_account(&id).await?;
+            added += orch.scan_account(&id, dry).await?;
         }
     }
-    Ok(Json(json!({"ok": true, "added": added})))
+    Ok(Json(json!({"ok": true, "added": added, "dry_run": dry})))
 }
 
 async fn reclaim_preview(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> R<Json<Value>> {
     let orch = Orchestrator::new(st.clone());
     if let Some(aid) = q.get("account") {
-        orch.reclaim_account(aid).await?;
+        orch.reclaim_account(aid, true).await?;
     } else {
         let ids: Vec<String> = st.accounts.read().await.iter().map(|a| a.id.clone()).collect();
         for id in ids {
-            orch.reclaim_account(&id).await?;
+            orch.reclaim_account(&id, true).await?;
         }
     }
     Ok(Json(json!(st.reclaim_preview.read().await.clone())))
