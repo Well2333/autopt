@@ -207,6 +207,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::field_reassign_with_default)] // ema_inited 私有，无法在初始化器里设
     fn saturation_uses_ema_and_limit() {
         let mut c = DlCache::default();
         c.speed = SpeedInfo { up_limit: Some(1000), ..Default::default() };

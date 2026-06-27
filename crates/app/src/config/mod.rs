@@ -242,7 +242,8 @@ impl AccountConfig {
     /// 把每轮 max_add 拆成 (上行配额, 魔力配额)。某档为 0 即该类禁用。
     pub fn quota_split(&self) -> (u32, u32) {
         let total = self.max_add_per_cycle;
-        let up = ((total as u32 * self.upload_share() as u32) + 50) / 100; // 四舍五入
+        // u64 防溢出；四舍五入。
+        let up = (((total as u64) * (self.upload_share() as u64) + 50) / 100) as u32;
         let up = up.min(total);
         (up, total - up)
     }

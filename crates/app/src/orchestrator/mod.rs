@@ -697,7 +697,7 @@ impl Orchestrator {
                 let tag = tags::free_until(free_until);
                 if t.progress >= 1.0 {
                     // 已下完：不再需要观察。
-                    let _ = client.remove_tags(&[t.hash.clone()], &[tag]).await;
+                    let _ = client.remove_tags(std::slice::from_ref(&t.hash), &[tag]).await;
                 } else if now >= free_until - MONITOR_GRACE {
                     // free 临近结束仍未下完：停下载、留上传，按常规对待。
                     self.state.log(
@@ -710,7 +710,7 @@ impl Orchestrator {
                     if let Err(e) = client.set_download_limit(&t.hash, 1).await {
                         self.state.log("error", format!("停下载失败 {}: {e}", t.name));
                     }
-                    let _ = client.remove_tags(&[t.hash.clone()], &[tag]).await;
+                    let _ = client.remove_tags(std::slice::from_ref(&t.hash), &[tag]).await;
                 }
                 // 否则：仍在 free 期、继续下载，保持观察（无动作）。
             }

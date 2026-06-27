@@ -29,9 +29,9 @@ const H: i64 = 3600;
 /// 入口：按站点类型分派（目前 m-team；未知站点回退 m-team 模板）。
 /// `upload_mbs`：上传带宽（MB/s，字节制，与 qBit KiB/s 对齐；非 Mbps 比特）。
 pub fn recommend(site_kind: &str, upload_mbs: u32, capacity_gb: f64) -> Recommendation {
-    match site_kind {
-        _ => mteam(upload_mbs, capacity_gb),
-    }
+    // 目前仅 m-team；未知站点也回退 m-team 模板。
+    let _ = site_kind;
+    mteam(upload_mbs, capacity_gb)
 }
 
 /// m-team 双模板。`capacity_gb` 为该账号下载器容量上限合计（GB），<=0 时给个保底。

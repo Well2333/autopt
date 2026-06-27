@@ -113,9 +113,9 @@ mod tests {
         // 用户写 hours(24)/gb(30) 这种整型实参也要能用（不只是 30.0）
         let mut m = serde_json::Map::new();
         m.insert("free_remaining_secs".into(), json!(90_000)); // 25h
-        m.insert("size_gb".into(), json!(12.0));
+        m.insert("size_bytes".into(), json!(20u64 * 1_073_741_824)); // 20 GiB
         assert!(eval_bool("free_remaining_secs > hours(24)", &m).unwrap());
-        assert!(eval_bool("size_gb < gb(30) / gb(1)", &m).unwrap_or(true) || true);
+        assert!(eval_bool("size_bytes < gb(30)", &m).unwrap()); // 整型 gb(30) 实参
         assert!(eval_bool("free_remaining_secs > days(1)", &m).unwrap());
         assert!(eval_bool("free_remaining_secs > minutes(60)", &m).unwrap());
     }
