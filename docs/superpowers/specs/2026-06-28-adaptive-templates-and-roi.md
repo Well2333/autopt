@@ -141,6 +141,39 @@ nonmanaged, region, app_ver`。魔力是账号级、不按种归属 → 靠**增
 
 ---
 
+## 3.5 实时/动态再平衡设计（两轮多智能体迭代收敛 + 红队核码硬化）
+
+> 由 2 个 Workflow（5方案生成→评审→综合；3视角红队核码→精炼）收敛而来。骨架=连续组合再平衡(28/30)。
+
+**架构：两层节拍**（诚实区分实时维度/周期维度）：
+- scan_cron（唯一 m-team 搜索口）末尾跑 swarm 维度增量再平衡（唯一能拿新鲜 seeders/leechers 的时机）。
+- 下载器 T1 节拍(2~10s,零API)只跑实测维度护栏（upload_value/progress）；**T1 永不真删**，只产建议交持锁执行。
+- free_until 本地定时器（零API事件源）：`min(free_until)−GRACE` 设单 tokio 定时器触发 monitor。
+
+**统一边际口径（按池分离，红队修正两条 fatal）**：
+- 上行池：换入/换出**共用需求侧** `mvd_up=predicted_upload_value/size_gb`；实测 `upload_value≥HIGH_UPLOAD_POTENTIAL`
+  仅作「保护在传热种」旁路否决，不与预测值同台比；相对死区(超 5%)防抖，不用绝对 EPS。
+- 基础魔力池：换手净增益用**精确边际魔力** `50·(2/π)·[arctan((A−old+cand)/L)−arctan(A/L)]`(L=300)，
+  与 swap_cost 同为「魔力当量」（修掉 ΔA 量纲错 + arctan 凸性忽略）。付费种禁止被魔力换手 swap-in。
+- 官方池独立、受保护、不参与被换出。swarm_stale(get_site=None→seeders=0→rarity 虚高)排除出 worst_held。
+- held 侧 free/discount 恒 0（reclaim 富化不补），**仅候选端**用 free（H_up）。
+
+**H_up 产出窗口折扣**：`t_dl=size/(dl_limit·0.7/(comp+1))`（复用 free_window_fits 同口径）、`H_up=free_remaining−t_dl`、
+`window_factor=clamp(H_up/3600,0,1)`，H_up≤0→0（下完即到期→上行价值归零）。补现有"剩30分vs剩6天free近乎同分"真空。
+
+**account 调度锁**：落 **AppState**（HTTP 每请求新建 Orchestrator 共享同一 AppState，锁放实例=无效），
+scan/reclaim/monitor/rebalance/free定时器 五处统一 acquire；杜绝并发删同 info_hash。
+
+**新增**：`crates/core/src/rebalance.rs`(纯逻辑)；CandidatePool(cache.rs,冻结完整 TorrentView 派生量,读池时重算 free)；
+P4 单臂岭回归影子(默认β=0)需新增 `admit_feat` 表冻结收种特征(obs_torrent 无 x)；`get_kv/set_kv` 已存在可复用。
+
+**分阶段(每步 TDD 可独立合入)**：
+- **P0** free_until 本地定时器：纯函数 `next_free_deadline(free_untils,now,grace)`；零字段改动/零API。
+- **P1** H_up 窗口折扣：纯函数 `window_factor`/`effective_t_dl`；零字段改动/零API。
+- **P2** CandidatePool + swarm 维度再平衡（先 dry_run）。**P3** 实测维度秒级再平衡（先落 AppState 锁）。
+- **P4** 上行单臂影子学习（默认关、需 admit_feat 表）。
+- 被证伪删除：idle 降权(idle_secs≡0)、predicted vs 实测同台比、ΔA 跨量纲、"复用 obs_torrent 做 P4 reward"。
+
 ## 4. 不变量 / 安全
 - m-team API Key 不外泄、不过量调用；非托管同站种子绝不动。
 - 遥测默认关、未 opt-in 绝不外发；上报剔除一切隐私（站点用户名/IP/凭据/种子名/原始 tid→哈希）。
