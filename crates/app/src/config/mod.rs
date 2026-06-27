@@ -442,6 +442,16 @@ impl ConfigStore {
             .map(|(ts, kind, detail)| AuditEvent { ts, kind, detail })
             .collect())
     }
+
+    /// 累计某类审计事件的条数（如 "add" / "delete"），查询失败按 0 计。
+    pub async fn count_kind(&self, kind: &str) -> i64 {
+        sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM audit_log WHERE kind=?")
+            .bind(kind)
+            .fetch_one(&self.pool)
+            .await
+            .map(|(n,)| n)
+            .unwrap_or(0)
+    }
 }
 
 // ===================== 校验（安全引擎，spec §6） =====================

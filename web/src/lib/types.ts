@@ -262,6 +262,10 @@ export interface DashboardAccount {
 export interface Dashboard {
   server_now: number;
   accounts: DashboardAccount[];
+  /** 累计已添加做种数（全历史）。 */
+  added_total?: number;
+  /** 累计已删除（回收）做种数（全历史）。 */
+  deleted_total?: number;
 }
 
 // ===== Torrents =====

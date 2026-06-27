@@ -64,6 +64,9 @@
   const totalDownloaders = $derived(
     (data?.accounts ?? []).reduce((s, a) => s + a.downloaders.length, 0),
   );
+  // 累计增删（全历史，来自 audit_log）
+  const addedTotal = $derived(data?.added_total ?? 0);
+  const deletedTotal = $derived(data?.deleted_total ?? 0);
 
   async function runScan(accountId: string) {
     if (scanning) return;
@@ -141,6 +144,9 @@
     <div class="panel-flat px-4 py-3">
       <div class="lbl">在管种子</div>
       <div class="num mt-1 text-lg font-bold text-[var(--color-info)]">{fmtNum(totalManaged)}</div>
+      <div class="num mt-0.5 text-[0.7rem] text-[var(--color-ink-faint)]">
+        累计 <span class="text-[var(--color-teal)]">+{fmtNum(addedTotal)}</span> 加 · <span class="text-[var(--color-danger)]">−{fmtNum(deletedTotal)}</span> 删
+      </div>
     </div>
     <div class="panel-flat px-4 py-3">
       <div class="lbl">合计空闲空间</div>
