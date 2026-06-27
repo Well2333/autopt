@@ -167,7 +167,7 @@
           </select>
         </div>
       </Field>
-      <Field label="额外缓存容量 extra buffer (GiB)" hint={`仅当容量已满、且旧种都未达 H&R 无法回收时，允许临时超出上限、借这部分空间先收一个高价值突发新种；之后回收会把托管总量压回上限内。0=不允许超额。当前 ${fmtBytes(d.extra_buffer_bytes)}`}>
+      <Field label="额外缓存容量 extra buffer (GiB)" hint={`仅当容量已满、且旧种都未达 H&R 无法回收时，允许临时超出上限收种；且**只有上传潜力非常高**（又热、又大、最好 2xfree）的种子才配借用，普通种宁可不收。之后回收会把托管总量压回上限内。0=不允许超额。当前 ${fmtBytes(d.extra_buffer_bytes)}`}>
         <input class="field" type="number" min="0" step="1" value={gibInput(d.extra_buffer_bytes)} oninput={(e) => setGib('extra_buffer_bytes', +(e.currentTarget as HTMLInputElement).value)} />
       </Field>
     </div>

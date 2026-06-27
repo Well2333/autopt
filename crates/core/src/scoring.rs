@@ -178,6 +178,25 @@ pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights, base_saturated: boo
     w.w_up * upload_expect + w.w_bonus * bonus + w.w_free * free - w.w_sat * sat_pen
 }
 
+/// 「上传潜力」[0,2)：衡量一个种子能带来多少上传量，用于判断是否值得动用「额外缓存容量」。
+///
+/// = 需求 × 折扣倍数 × 体积：
+/// - 需求 `sat(leechers,8)` [0,1)：有人下载才能上传，下载者越多潜力越大；leechers=0 → 0。
+/// - 折扣倍数 {1,2}：2xfree 上传翻倍计入，ROI 最高。
+/// - 体积 `sat(size_gb,30)` [0,1)：单个下载者能从你这取走的数据越多，总上传潜力越大。
+///
+/// 三者相乘，使「冷门 / 小种 / 无人下载」自然落到很低分——只有又热、又大、（最好 2xfree）的
+/// 种子才拿得到高分，配得上稀缺的突发缓存空间。
+pub fn upload_potential(mv: &ManagedView) -> f64 {
+    let demand = sat(mv.leechers as f64, 8.0);
+    let volume = sat(mv.size_gb, 30.0);
+    demand * mv.discount.upload_multiplier() * volume
+}
+
+/// 动用「额外缓存容量」收种的上传潜力门槛：低于此值不配占用突发空间。
+/// 0.5 ≈「很热的大体积普通 free（如 ~50GB、100+ 下载者）」或「中等热度的 2xfree 大种」。
+pub const HIGH_UPLOAD_POTENTIAL: f64 = 0.5;
+
 /// 是否可作为回收候选（保护 / HnR 守卫）。
 pub fn reclaim_eligible(mv: &ManagedView, allow_break_hnr: bool) -> bool {
     if mv.protected {
@@ -338,6 +357,32 @@ mod tests {
         let big_rare = mv(50.0, 0, 1, 0, false);
         let small_common = mv(1.0, 0, 30, 0, false);
         assert!(estimate_bonus_rate(&big_rare) > estimate_bonus_rate(&small_common));
+    }
+
+    #[test]
+    fn upload_potential_gate() {
+        // 无人下载 → 0；又热又大 + 2xfree → 远超门槛；普通小冷种 → 低于门槛。
+        let no_demand = mv(100.0, 0, 5, 0, true);
+        assert_eq!(upload_potential(&no_demand), 0.0);
+
+        let mut hot_big_2x = mv(100.0, 0, 5, 40, true);
+        hot_big_2x.discount = Discount::Free2x;
+        assert!(upload_potential(&hot_big_2x) >= HIGH_UPLOAD_POTENTIAL);
+
+        let small_lukewarm = mv(8.0, 0, 5, 3, true); // 普通 free、3 下载者、8GB
+        assert!(upload_potential(&small_lukewarm) < HIGH_UPLOAD_POTENTIAL);
+
+        // 体积/折扣相同，下载者越多上传潜力越高。
+        let few = mv(50.0, 0, 5, 2, true);
+        let many = mv(50.0, 0, 5, 40, true);
+        assert!(upload_potential(&many) > upload_potential(&few));
+
+        // 标定：很热的大体积普通 free（~47GB、100 下载者）应过门槛；
+        // 但同体积仅 30 下载者的普通 free 不算「非常高」，不应过门槛。
+        let hot_big_free = mv(47.0, 0, 8, 100, true);
+        assert!(upload_potential(&hot_big_free) >= HIGH_UPLOAD_POTENTIAL);
+        let warm_big_free = mv(47.0, 0, 8, 30, true);
+        assert!(upload_potential(&warm_big_free) < HIGH_UPLOAD_POTENTIAL);
     }
 
     #[test]

@@ -276,19 +276,28 @@ impl Orchestrator {
                 .collect();
 
             // 先尝试不超额放下（used+size ≤ cap）；放不下再走被动回收（删更劣旧种以旧换新，
-            // 仍以压回 cap 内为目标）；若旧种都未达 H&R 无法回收，则本轮把「额外缓存容量」
-            // 借给最优的这一个高价值新种先收下（之后回收继续清理至 cap 内）。
+            // 仍以压回 cap 内为目标）；若旧种都未达 H&R 无法回收，则**仅对上传潜力非常高的**
+            // 新种动用「额外缓存容量」先收下（之后回收继续清理至 cap 内）。普通种宁可不收，
+            // 不浪费稀缺的突发空间。
             let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes) {
                 Some(i) => (i, vec![]),
                 None => match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
                     Some(plan) => plan,
                     None => {
+                        let up_pot = scoring::upload_potential(&candidate_view(&c));
+                        if up_pot < scoring::HIGH_UPLOAD_POTENTIAL {
+                            self.state.log(
+                                "info",
+                                format!("账号 {} 不收 {}：常规空间满且旧种未达 H&R，而其上传潜力 {:.2} 未达高潜力门槛 {:.2}，不动用额外缓存", acct.id, c.name, up_pot, scoring::HIGH_UPLOAD_POTENTIAL),
+                            );
+                            continue;
+                        }
                         if !burst_used {
                             if let Some(plan) = try_burst_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
                                 burst_used = true;
                                 self.state.log(
                                     "info",
-                                    format!("账号 {} 借用额外缓存容量收下高价值新种 {}（常规空间满、旧种未达 H&R）", acct.id, c.name),
+                                    format!("账号 {} 借用额外缓存容量收下高上传潜力新种 {}（潜力 {:.2}，常规空间满、旧种未达 H&R）", acct.id, c.name, up_pot),
                                 );
                                 plan
                             } else {
