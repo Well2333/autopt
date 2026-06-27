@@ -142,6 +142,9 @@ pub struct AccountConfig {
     pub eviction: EvictionGranularity,
     #[serde(default)]
     pub weights_override: Option<ScoringWeights>,
+    /// 养号偏好向导用：上传带宽（Mbps），用于推荐每轮加种数与体积上限。
+    #[serde(default)]
+    pub upload_mbps: Option<u32>,
     #[serde(default = "default_max_add")]
     pub max_add_per_cycle: u32,
     #[serde(default = "yes")]
@@ -510,6 +513,7 @@ mod tests {
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
             weights_override: None,
+            upload_mbps: None,
             max_add_per_cycle: 5,
             enabled: true,
             downloaders: vec![],
@@ -538,6 +542,7 @@ mod tests {
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
             weights_override: None,
+            upload_mbps: None,
             max_add_per_cycle: 5,
             enabled: true,
             downloaders: vec![],
@@ -564,6 +569,7 @@ mod tests {
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
             weights_override: None,
+            upload_mbps: None,
             max_add_per_cycle: 5,
             enabled: true,
             downloaders: vec![DownloaderConfig {

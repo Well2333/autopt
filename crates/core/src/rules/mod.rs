@@ -144,7 +144,7 @@ fn eval_condition(c: &Condition, flat: &serde_json::Map<String, Value>) -> Resul
 
 fn compare(lhs: &Value, op: Op, rhs: &Value) -> bool {
     use Op::*;
-    // 数值比较优先
+    // 数值比较优先（含字符串数字强转——前端结构化条件的值以字符串存储）
     if let (Some(a), Some(b)) = (as_f64(lhs), as_f64(rhs)) {
         return match op {
             Eq => a == b,
@@ -156,8 +156,8 @@ fn compare(lhs: &Value, op: Op, rhs: &Value) -> bool {
             Contains => false,
         };
     }
-    // 布尔
-    if let (Some(a), Some(b)) = (lhs.as_bool(), rhs.as_bool()) {
+    // 布尔（含字符串 "true"/"false" 强转）
+    if let (Some(a), Some(b)) = (as_bool_coerce(lhs), as_bool_coerce(rhs)) {
         return match op {
             Eq => a == b,
             Ne => a != b,
@@ -191,6 +191,16 @@ fn compare(lhs: &Value, op: Op, rhs: &Value) -> bool {
 
 fn as_f64(v: &Value) -> Option<f64> {
     v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+}
+
+/// 布尔强转：原生 bool，或字符串 "true"/"false"（前端结构化条件值为字符串）。
+fn as_bool_coerce(v: &Value) -> Option<bool> {
+    v.as_bool().or_else(|| match v.as_str().map(|s| s.trim()) {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -243,6 +253,28 @@ mod tests {
         };
         let d = rs.evaluate(&sample());
         assert!(d.matched, "{}", d.reason);
+    }
+
+    #[test]
+    fn structured_string_values_coerce() {
+        // 前端结构化条件的值以字符串存储——数值/布尔需强转，否则按字典序误判
+        let rs = RuleSet {
+            rules: vec![rule(
+                vec![
+                    cond("is_free", Op::Eq, json!("true")),   // 字符串布尔
+                    cond("size_gb", Op::Lt, json!("30")),     // 字符串数字
+                    cond("seeders", Op::Lt, json!("5")),
+                ],
+                Combine::And,
+                None,
+            )],
+        };
+        assert!(rs.evaluate(&sample()).matched);
+        // 字典序陷阱：size_gb=12.5，"12.5" < "9" 为真但数值 12.5 < 9 为假
+        let rs2 = RuleSet {
+            rules: vec![rule(vec![cond("size_gb", Op::Lt, json!("9"))], Combine::And, None)],
+        };
+        assert!(!rs2.evaluate(&sample()).matched);
     }
 
     #[test]

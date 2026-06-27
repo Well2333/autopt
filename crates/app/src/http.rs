@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/torrents/:hash/delete", post(delete_torrent))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/rules/schema", get(rules_schema))
+        .route("/api/rules/recommend", get(rules_recommend))
         .route("/api/rules/dry-run", post(dry_run))
         .route("/api/cron/preview", get(cron_preview))
         .route("/api/scan/run", post(scan_run))
@@ -370,6 +371,52 @@ struct DryRunBody {
     rhai: Option<String>,
     #[serde(default)]
     ruleset: Option<autopt_core::rules::RuleSet>,
+}
+
+/// 养号偏好向导：按 偏好(objective) + 上传带宽 + 账号下载器容量，生成推荐配置。
+async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> R<Json<Value>> {
+    use autopt_core::scoring::Objective;
+    let objective = match q.get("objective").map(|s| s.as_str()) {
+        Some("max_upload") => Objective::MaxUpload,
+        Some("max_bonus") => Objective::MaxBonus,
+        _ => Objective::Balanced,
+    };
+    let upload_mbps: u32 = q.get("upload_mbps").and_then(|s| s.parse().ok()).unwrap_or(100);
+    let cfg = st.config.read().await.clone();
+    let aid = q.get("account").cloned().unwrap_or_default();
+    let acct = cfg.account(&aid);
+    let site_kind = acct.map(|a| a.kind.as_str()).unwrap_or("mteam");
+
+    // 账号下载器容量合计（GB）：优先用 capacity_cap，否则用实时空闲空间。
+    let mut cap_bytes: u64 = 0;
+    if let Some(a) = acct {
+        for d in &a.downloaders {
+            if let Some(cap) = d.capacity_cap {
+                cap_bytes += cap;
+            }
+        }
+    }
+    if cap_bytes == 0 {
+        // 回退：取该账号下载器的实时空闲空间合计
+        let accounts = st.accounts.read().await;
+        if let Some(rt) = accounts.iter().find(|a| a.id == aid) {
+            for d in &rt.downloaders {
+                if let Ok(Some(free)) = d.client.free_space(None).await {
+                    cap_bytes += free;
+                }
+            }
+        }
+    }
+    let capacity_gb = cap_bytes as f64 / 1_073_741_824.0;
+    let rec = crate::recommend::recommend(site_kind, objective, upload_mbps, capacity_gb);
+    Ok(Json(json!({
+        "admission_rules": rec.admission_rules,
+        "objective": rec.objective,
+        "eviction": rec.eviction,
+        "max_add_per_cycle": rec.max_add_per_cycle,
+        "note": rec.note,
+        "capacity_gb": capacity_gb,
+    })))
 }
 
 async fn dry_run(State(st): State<AppState>, Json(b): Json<DryRunBody>) -> R<Json<Value>> {

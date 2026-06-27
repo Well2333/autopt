@@ -7,6 +7,7 @@ mod events;
 mod http;
 mod notify_manager;
 mod orchestrator;
+mod recommend;
 mod schema;
 mod state;
 mod telegram;
@@ -110,6 +111,7 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         objective: Default::default(),
         eviction: Default::default(),
         weights_override: None,
+        upload_mbps: None,
         max_add_per_cycle: 5,
         enabled: true,
         downloaders: vec![],
