@@ -9,6 +9,12 @@
   前端「在管种子」卡片下显示「累计 +X 加 · −Y 删」。
 
 ## 选种/回收增强（spec 2026-06-27-downloader-refresh-tiers）— 分阶段
+### Phase 2：站点数据内存缓存（魔力计算用，零额外请求）
+- cache::SiteInfo + put_site/get_site；扫描搜索结果顺带缓存 tid→seeders/leechers/official；
+  reclaim 补全托管种子站点数据，让 bonus_value 算准。
+### Phase 6：数据刷新高级设置 UI（全局默认）
+- GlobalConfig.refresh 暴露；全局页「数据刷新（高级）」可改 T1/T2/T3/站点/平滑窗/上行饱和阈值（带范围）。
+
 ### Phase 4：上行饱和「每下载器·按权重级联」+ 极高价值破例
 - 刷上行候选放置时排除「上行已饱和」的下载器（按 weight−fill 在未饱和者中择优）；
   极高价值种(upload_potential≥0.5)破例无视饱和；魔力候选不受影响。

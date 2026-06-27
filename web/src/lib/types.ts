@@ -208,10 +208,20 @@ export interface NotifyConfig {
   summary_interval_secs: number;
 }
 
+export interface RefreshConfig {
+  t1_secs: number;
+  t2_secs: number;
+  t3_secs: number;
+  site_secs: number;
+  ema_window_secs: number;
+  upload_saturation_pct: number;
+}
+
 export interface GlobalConfig {
   network: NetworkConfig;
   notifications: NotifyConfig;
   tunnel: TunnelConfig;
+  refresh?: RefreshConfig;
 }
 
 // ===== Top-level config =====
