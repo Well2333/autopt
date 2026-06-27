@@ -99,4 +99,6 @@ async fn sample_once(state: &AppState) {
     if t_rows > 0 {
         state.log("info", format!("观测采样：记录 {t_rows} 条种子样本（本地积累，用于后续优化）"));
     }
+    // 即时上报：本轮样本写完立刻尝试上报（仅 opt-in 开启时）；失败则顺延到下轮一起发。
+    crate::telemetry::upload_pending(state).await;
 }
