@@ -9,6 +9,7 @@ import type {
   NotifySchema,
   CronPreview,
   ReclaimPreviewItem,
+  Recommendation,
 } from './types';
 
 export class ApiError extends Error {
@@ -87,6 +88,12 @@ export const api = {
       { method: 'POST' },
     );
   },
+
+  // ===== 养号偏好推荐 =====
+  recommendRules: (account: string, objective: string, uploadMbps: number) =>
+    req<Recommendation>(
+      `/rules/recommend?account=${encodeURIComponent(account)}&objective=${objective}&upload_mbps=${uploadMbps}`,
+    ),
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>

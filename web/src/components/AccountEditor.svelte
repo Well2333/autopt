@@ -52,24 +52,14 @@
 
   // ---- scoring option descriptions ----
   const objectiveOpts = [
+    { v: 'max_bonus', l: '魔力优先' },
+    { v: 'max_upload', l: '上传优先' },
     { v: 'balanced', l: '均衡' },
-    { v: 'max_upload', l: '最大化上传' },
-    { v: 'max_bonus', l: '最大化魔力' },
-  ];
-  const evictionOpts = [
-    { v: 'preserve_large', l: '保留大体积' },
-    { v: 'fewest_deletions', l: '最少删除数' },
-    { v: 'min_overshoot', l: '最小超额' },
   ];
   const OBJECTIVE_DESC: Record<string, string> = {
     balanced: '均衡：上传量与魔力值并重，适合多数人。',
     max_upload: '上传量优先：偏好热门、有下载者的种，冲分享率/追上传量。',
-    max_bonus: '魔力值优先：偏好大体积、冷门、长期持有的种，稳定攒魔力。',
-  };
-  const EVICTION_DESC: Record<string, string> = {
-    preserve_large: '保大删小：优先删多个小种，保住大种的持续收益。',
-    fewest_deletions: '少删几个：优先删一个大种覆盖所需空间。',
-    min_overshoot: '刚好够用：挑「刚好腾够」的组合，最小化误删体量。',
+    max_bonus: '魔力值优先：偏好大体积、冷门、（官方）长期持有的种，稳定攒魔力（集中优于分散）。',
   };
 
   // ---- rules ----
@@ -174,6 +164,34 @@
       dryError = e instanceof ApiError ? e.body || e.message : '试运行失败';
     } finally {
       dryLoading = false;
+    }
+  }
+
+  // ---- 养号偏好向导：偏好 + 带宽 + 容量 → 推荐规则/评分 ----
+  // svelte-ignore state_referenced_locally
+  let uploadMbps = $state(account.upload_mbps ?? 100);
+  let recNote = $state<string | null>(null);
+  let applying = $state(false);
+  let advancedOpen = $state(false);
+  async function applyRecommend() {
+    if (applying) return;
+    applying = true;
+    try {
+      const rec = await api.recommendRules(account.id, account.objective, uploadMbps);
+      // 评分(objective/eviction/max_add)+带宽 即时保存；规则填入草稿（需点「保存规则」生效）
+      patch({
+        objective: rec.objective,
+        eviction: rec.eviction,
+        max_add_per_cycle: rec.max_add_per_cycle,
+        upload_mbps: uploadMbps,
+      });
+      draft = { admission: structuredClone(rec.admission_rules) as RuleSet, retention: draft.retention };
+      recNote = rec.note;
+      toasts.ok('已应用推荐：评分已保存；准入规则已填入草稿，去「高级·自定义规则」里点保存生效');
+    } catch (e) {
+      toasts.err(e instanceof ApiError ? e.body || e.message : '获取推荐失败');
+    } finally {
+      applying = false;
     }
   }
 
@@ -395,81 +413,43 @@
         </div>
       </section>
 
-      <!-- scoring -->
+      <!-- 养号偏好向导 -->
       <section class="hairline space-y-4 pt-6">
-        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-violet)]">评分策略</h4>
-        <div class="grid gap-4 sm:grid-cols-3">
-          <Field label="优化目标 objective">
-            <select class="field" value={account.objective} onchange={(e) => patch({ objective: (e.currentTarget as HTMLSelectElement).value as AccountCfg['objective'] })}>
-              {#each objectiveOpts as o (o.v)}<option value={o.v}>{o.l}</option>{/each}
-            </select>
+        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-violet)]">养号偏好</h4>
+        <p class="-mt-2 text-xs text-[var(--color-ink-faint)]">选偏好 + 填上传带宽，点「应用推荐」即依据 m-team 做种公式自动生成准入规则与评分策略。无需手写规则。</p>
+
+        <div class="grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
+          <Field label="优先目标">
+            <div class="inline-flex w-full rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-0.5 text-xs">
+              {#each objectiveOpts as o (o.v)}
+                <button
+                  class="flex-1 rounded-md px-2 py-1.5 font-semibold transition-colors"
+                  style={account.objective === o.v ? 'background:var(--color-amber);color:#1a1206;' : 'color:var(--color-ink-dim);'}
+                  onclick={() => patch({ objective: o.v as AccountCfg['objective'] })}
+                >{o.l}</button>
+              {/each}
+            </div>
             <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{OBJECTIVE_DESC[account.objective]}</p>
           </Field>
-          <Field label="驱逐策略 eviction">
-            <select class="field" value={account.eviction} onchange={(e) => patch({ eviction: (e.currentTarget as HTMLSelectElement).value as AccountCfg['eviction'] })}>
-              {#each evictionOpts as o (o.v)}<option value={o.v}>{o.l}</option>{/each}
-            </select>
-            <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{EVICTION_DESC[account.eviction]}</p>
+          <Field label="上传带宽 (Mbps)" hint="影响每轮加种数与体积上限（上传偏好尤其用到）。">
+            <input class="field" type="number" min="1" step="10" value={uploadMbps} oninput={(e) => (uploadMbps = +(e.currentTarget as HTMLInputElement).value || 1)} />
           </Field>
+          <div class="flex items-end">
+            <button class="btn btn-primary btn-sm w-full" onclick={applyRecommend} disabled={applying}>{applying ? '生成中…' : '✨ 应用推荐'}</button>
+          </div>
         </div>
+
+        {#if recNote}
+          <div class="rounded-lg border px-3.5 py-2.5 text-[0.78rem] leading-relaxed" style="border-color:rgba(157,124,240,0.4);background:rgba(157,124,240,0.06);color:var(--color-ink-dim);">
+            <b class="text-[var(--color-violet)]">推荐已应用：</b>{recNote}
+          </div>
+        {/if}
+
+        <button class="text-xs font-semibold text-[var(--color-ink-dim)] underline-offset-2 hover:text-[var(--color-ink)] hover:underline" onclick={() => (advancedOpen = true)}>
+          ⚙ 高级：自定义规则{#if rulesDirty}<span class="ml-1 text-[var(--color-warn)]">（有未保存改动）</span>{/if}
+        </button>
       </section>
 
-      <!-- rules -->
-      <section class="hairline space-y-4 pt-6">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-info)]">规则</h4>
-            {#if rulesDirty}<Badge tone="warn" dot>未保存</Badge>{/if}
-          </div>
-          <div class="flex items-center gap-2">
-            <button class="btn btn-ghost btn-xs" onclick={exportRules}>导出</button>
-            <button class="btn btn-ghost btn-xs" onclick={() => { importOpen = true; importText = ''; }}>导入</button>
-            <button class="btn btn-ghost btn-xs" onclick={() => runDry('set')} disabled={dryLoading}>试运行当前规则集</button>
-          </div>
-        </div>
-
-        <!-- 规则需显式保存（与其它即时保存的设置不同），防止误操作丢规则 -->
-        <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5"
-          style="border-color:{rulesDirty ? 'rgba(231,185,74,0.45)' : 'var(--color-line)'};background:{rulesDirty ? 'rgba(231,185,74,0.06)' : 'transparent'};">
-          <div class="text-[0.72rem] leading-snug text-[var(--color-ink-dim)]">
-            {#if rulesDirty}规则有未保存的改动——点「保存规则」才会生效（其余设置仍即时保存）。{:else}规则改动需点击保存；其余设置即时自动保存。{/if}
-          </div>
-          <div class="flex items-center gap-2">
-            {#if rulesDirty}
-              <button class="btn btn-ghost btn-xs" onclick={revertRules} disabled={savingRules}>撤销</button>
-            {/if}
-            <button class="btn btn-primary btn-xs" onclick={saveRules} disabled={!rulesDirty || savingRules}>
-              {savingRules ? '保存中…' : '保存规则'}
-            </button>
-          </div>
-        </div>
-
-        <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-1">
-          <button class="btn btn-xs {ruleTab === 'admission' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'admission')}>准入 · {draft.admission.rules.length}</button>
-          <button class="btn btn-xs {ruleTab === 'retention' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'retention')}>保留 · {draft.retention.rules.length}</button>
-        </div>
-
-        <div class="grid gap-4 lg:grid-cols-[1fr_20rem]">
-          <div class="min-w-0 space-y-3">
-            <p class="text-xs text-[var(--color-ink-faint)]">
-              {ruleTab === 'admission' ? '准入规则决定哪些站点种子被自动下载（命中=纳入候选）。' : '保留规则决定在管种子是否在回收时被保留（命中=保留）。'}
-            </p>
-            {#if activeSet.rules.length === 0}
-              <div class="panel-flat px-4 py-8 text-center text-sm text-[var(--color-ink-faint)]">
-                尚无规则
-                <div class="mt-3"><button class="btn btn-primary btn-xs" onclick={addRule}>+ 添加规则</button></div>
-              </div>
-            {:else}
-              {#each activeSet.rules as rule, i (i)}
-                <RuleEditor {rule} fields={enrichedFields} index={i} onchange={(r) => updateRule(i, r)} onremove={() => removeRule(i)} ondryrun={(r) => runDry(r)} />
-              {/each}
-              <button class="btn btn-ghost btn-xs w-full" onclick={addRule}>+ 添加规则</button>
-            {/if}
-            <DryRunPanel result={dryResult} loading={dryLoading} error={dryError} />
-          </div>
-          <div class="min-w-0"><RhaiHelp {schema} /></div>
-        </div>
-      </section>
 
       <!-- downloaders -->
       <section class="hairline space-y-4 pt-6">
@@ -536,6 +516,57 @@
   onsave={saveDownloader}
   onadopt={() => { if (dlEditor.dl) adoptTarget = dlEditor.dl; }}
 />
+
+<!-- 高级：自定义规则（默认折叠，点按钮弹出） -->
+<Modal open={advancedOpen} title="高级：自定义规则" size="lg" onclose={() => (advancedOpen = false)}>
+  <div class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <span class="text-xs text-[var(--color-ink-dim)]">默认无需手写——「养号偏好·应用推荐」已自动生成。此处可查看/微调。</span>
+        {#if rulesDirty}<Badge tone="warn" dot>未保存</Badge>{/if}
+      </div>
+      <div class="flex items-center gap-2">
+        <button class="btn btn-ghost btn-xs" onclick={exportRules}>导出</button>
+        <button class="btn btn-ghost btn-xs" onclick={() => { importOpen = true; importText = ''; }}>导入</button>
+        <button class="btn btn-ghost btn-xs" onclick={() => runDry('set')} disabled={dryLoading}>试运行当前规则集</button>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5"
+      style="border-color:{rulesDirty ? 'rgba(231,185,74,0.45)' : 'var(--color-line)'};background:{rulesDirty ? 'rgba(231,185,74,0.06)' : 'transparent'};">
+      <div class="text-[0.72rem] leading-snug text-[var(--color-ink-dim)]">
+        {#if rulesDirty}规则有未保存的改动——点「保存规则」才会生效。{:else}规则改动需点击保存；其余设置即时自动保存。{/if}
+      </div>
+      <div class="flex items-center gap-2">
+        {#if rulesDirty}<button class="btn btn-ghost btn-xs" onclick={revertRules} disabled={savingRules}>撤销</button>{/if}
+        <button class="btn btn-primary btn-xs" onclick={saveRules} disabled={!rulesDirty || savingRules}>{savingRules ? '保存中…' : '保存规则'}</button>
+      </div>
+    </div>
+
+    <div class="inline-flex rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-1">
+      <button class="btn btn-xs {ruleTab === 'admission' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'admission')}>准入 · {draft.admission.rules.length}</button>
+      <button class="btn btn-xs {ruleTab === 'retention' ? 'btn-primary' : 'btn-ghost !bg-transparent'}" onclick={() => (ruleTab = 'retention')}>保留 · {draft.retention.rules.length}</button>
+    </div>
+
+    <div class="grid gap-4 lg:grid-cols-[1fr_18rem]">
+      <div class="min-w-0 space-y-3">
+        <p class="text-xs text-[var(--color-ink-faint)]">
+          {ruleTab === 'admission' ? '准入规则决定哪些站点种子被自动下载（命中=纳入候选）。' : '保留规则决定在管种子是否在回收时被保留（命中=保留）。'}
+        </p>
+        {#if activeSet.rules.length === 0}
+          <div class="panel-flat px-4 py-8 text-center text-sm text-[var(--color-ink-faint)]">尚无规则<div class="mt-3"><button class="btn btn-primary btn-xs" onclick={addRule}>+ 添加规则</button></div></div>
+        {:else}
+          {#each activeSet.rules as rule, i (i)}
+            <RuleEditor {rule} fields={enrichedFields} index={i} onchange={(r) => updateRule(i, r)} onremove={() => removeRule(i)} ondryrun={(r) => runDry(r)} />
+          {/each}
+          <button class="btn btn-ghost btn-xs w-full" onclick={addRule}>+ 添加规则</button>
+        {/if}
+        <DryRunPanel result={dryResult} loading={dryLoading} error={dryError} />
+      </div>
+      <div class="min-w-0"><RhaiHelp {schema} /></div>
+    </div>
+  </div>
+</Modal>
 
 <!-- import rules -->
 <Modal open={importOpen} title="导入规则" onclose={() => (importOpen = false)}>

@@ -73,6 +73,16 @@ export interface DryRunResult {
   sample: DryRunSample[];
 }
 
+// ===== 养号偏好推荐 =====
+export interface Recommendation {
+  admission_rules: RuleSet;
+  objective: Objective;
+  eviction: Eviction;
+  max_add_per_cycle: number;
+  note: string;
+  capacity_gb: number;
+}
+
 // ===== Config: Downloader (nested in account) =====
 export interface DownloaderCfg {
   id: string;
@@ -123,6 +133,8 @@ export interface AccountCfg {
   // scoring
   objective: Objective;
   eviction: Eviction;
+  /** 养号偏好向导：上传带宽 Mbps（推荐配置用）。 */
+  upload_mbps?: number | null;
   max_add_per_cycle: number;
   enabled: boolean;
 
