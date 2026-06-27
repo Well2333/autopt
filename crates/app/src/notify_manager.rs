@@ -26,13 +26,15 @@ async fn dispatch(state: &AppState, n: &Notification) {
     if !cfg.global.notifications.enabled {
         return;
     }
+    // 未显式配置的事件按注册表的「默认开关」处理（与前端一致），
+    // 而非一律视为开启——否则用户没开的子类也会被推送。
     let setting = cfg
         .global
         .notifications
         .events
         .get(n.kind.id())
         .cloned()
-        .unwrap_or_default();
+        .unwrap_or_else(|| autopt_notify::default_routing(n.kind.id()));
     let notifiers = state.notifiers.read().await.clone();
     if notifiers.is_empty() {
         return;
@@ -58,15 +60,24 @@ pub fn spawn_summary(state: AppState) {
     use autopt_core::model::tags;
     tokio::spawn(async move {
         loop {
-            let secs = state
-                .config
-                .read()
-                .await
-                .global
-                .notifications
-                .summary_interval_secs
-                .max(300);
-            tokio::time::sleep(Duration::from_secs(secs)).await;
+            // 是否启用定期摘要 = 总开关 && summary 事件开关（默认关）。
+            let (enabled, interval) = {
+                let cfg = state.config.read().await;
+                let notif = &cfg.global.notifications;
+                let on = notif.enabled
+                    && notif
+                        .events
+                        .get("summary")
+                        .map(|r| r.enabled)
+                        .unwrap_or_else(|| autopt_notify::default_routing("summary").enabled);
+                (on, notif.summary_interval_secs)
+            };
+            // 未启用 / 间隔为 0：低频轮询等待开启，不做昂贵采集，也不推送。
+            if !enabled || interval == 0 {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(interval.max(60))).await;
 
             let accounts = state.accounts.read().await;
             let mut uploaded = 0u64;

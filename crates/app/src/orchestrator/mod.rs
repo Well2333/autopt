@@ -337,9 +337,8 @@ impl Orchestrator {
                 }
             }
 
-            // —— 被动回收：先腾位（dry_run 仅预览）——
+            // —— 被动回收：先腾位（dry_run 仅预览、不发通知）——
             if !victims.is_empty() {
-                let names: Vec<String> = victims.iter().take(8).map(|v| v.name.clone()).collect();
                 let freed: u64 = victims.iter().map(|v| v.size_bytes).sum();
                 if dry_run {
                     self.state.log(
@@ -348,11 +347,6 @@ impl Orchestrator {
                             "[模拟] 账号 {} 被动回收：为换入 {} 将删 {} 个旧种（腾 {:.2}GiB）",
                             acct.id, c.name, victims.len(), freed as f64 / 1_073_741_824.0
                         ),
-                    );
-                    self.state.notify(
-                        Notification::new(NotifKind::ReclaimPreview, crate::util::now_secs())
-                            .var("count", victims.len().to_string())
-                            .var("names", names.join("、")),
                     );
                 } else {
                     for v in &victims {
@@ -410,7 +404,8 @@ impl Orchestrator {
                 }
             }
         }
-        if hit > 0 {
+        // 模拟运行(dry_run)是 UI 测试，不发任何通知；仅真实扫描才推送结果。
+        if hit > 0 && !dry_run {
             self.state.notify(
                 Notification::new(NotifKind::ScanResult, crate::util::now_secs())
                     .var("candidates", hit.to_string())
@@ -532,14 +527,8 @@ impl Orchestrator {
                             .var("freed_gb", format!("{:.2}", freed as f64 / 1_073_741_824.0)),
                     );
                 }
-            } else if !to_delete.is_empty() {
-                let names: Vec<String> = to_delete.iter().take(8).map(|&i| managed[i].name.clone()).collect();
-                self.state.notify(
-                    Notification::new(NotifKind::ReclaimPreview, crate::util::now_secs())
-                        .var("count", to_delete.len().to_string())
-                        .var("names", names.join("、")),
-                );
             }
+            // dry_run 是 UI 预览：结果写入 reclaim_preview 供前端展示，不发任何通知。
         }
         *self.state.reclaim_preview.write().await = preview;
         Ok(())

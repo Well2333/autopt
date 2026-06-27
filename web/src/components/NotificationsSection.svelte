@@ -3,7 +3,6 @@
   import { api, ApiError } from '../lib/api';
   import { toasts } from '../lib/events.svelte';
   import Badge from './Badge.svelte';
-  import Field from './Field.svelte';
   import Toggle from './Toggle.svelte';
   import EmptyState from './EmptyState.svelte';
   import ChannelForm from './ChannelForm.svelte';
@@ -31,26 +30,6 @@
   $effect(() => {
     api.tunnel().then((t) => (tunnel = t)).catch(() => (tunnel = null));
   });
-
-  // summary interval friendly input (seeded from props, re-synced via $effect below)
-  // svelte-ignore state_referenced_locally
-  let summaryHours = $state(Math.floor(notifications.summary_interval_secs / 3600));
-  // svelte-ignore state_referenced_locally
-  let summaryMins = $state(Math.floor((notifications.summary_interval_secs % 3600) / 60));
-  // svelte-ignore state_referenced_locally
-  let lastSecs = $state(notifications.summary_interval_secs);
-  $effect(() => {
-    if (notifications.summary_interval_secs !== lastSecs) {
-      lastSecs = notifications.summary_interval_secs;
-      summaryHours = Math.floor(lastSecs / 3600);
-      summaryMins = Math.floor((lastSecs % 3600) / 60);
-    }
-  });
-  function applySummary() {
-    const secs = Math.max(0, Math.round((summaryHours || 0) * 3600 + (summaryMins || 0) * 60));
-    lastSecs = secs;
-    onchange({ ...notifications, summary_interval_secs: secs });
-  }
 
   function kindLabel(kind: string): string {
     return schema?.channel_kinds.find((k) => k.kind === kind)?.label ?? kind;
@@ -132,17 +111,9 @@
     </div>
     <div class="space-y-4 p-5">
       <div class="flex items-center justify-between rounded-lg border p-3.5" style="border-color:{notifications.enabled ? 'rgba(52,211,181,0.35)' : 'var(--color-line)'};background:{notifications.enabled ? 'rgba(52,211,181,0.05)' : 'transparent'};">
-        <div><div class="text-sm font-semibold">启用通知 (enabled)</div><div class="text-xs text-[var(--color-ink-faint)]">总开关，关闭后所有渠道与事件均不推送。</div></div>
+        <div><div class="text-sm font-semibold">启用通知 (enabled)</div><div class="text-xs text-[var(--color-ink-faint)]">总开关，关闭后所有渠道与事件均不推送。各类事件在下方「事件规则」里单独开关；「定期摘要」也在那里开关并设间隔。</div></div>
         <Toggle checked={notifications.enabled} onchange={setEnabled} label={notifications.enabled ? '已启用' : '已停用'} />
       </div>
-      <Field label="摘要间隔 (summary_interval)" hint={notifications.summary_interval_secs > 0 ? `每隔多久推送概况摘要；当前每 ${summaryHours} 小时 ${summaryMins} 分钟。` : '0 则不推送定期摘要。'}>
-        <div class="flex items-center gap-2">
-          <input class="field" type="number" min="0" step="1" bind:value={summaryHours} oninput={applySummary} />
-          <span class="text-xs text-[var(--color-ink-faint)]">时</span>
-          <input class="field" type="number" min="0" max="59" step="1" bind:value={summaryMins} oninput={applySummary} />
-          <span class="text-xs text-[var(--color-ink-faint)]">分</span>
-        </div>
-      </Field>
     </div>
   </section>
 
@@ -205,7 +176,14 @@
         <h3 class="text-sm font-bold">事件规则 · {schema.events.length}</h3>
       </div>
       <div class="p-4">
-        <EventRulesEditor events={schema.events} rules={notifications.events} channels={notifications.channels} onchange={setEventRule} />
+        <EventRulesEditor
+          events={schema.events}
+          rules={notifications.events}
+          channels={notifications.channels}
+          onchange={setEventRule}
+          summaryIntervalSecs={notifications.summary_interval_secs}
+          onSummaryInterval={(secs) => onchange({ ...notifications, summary_interval_secs: secs })}
+        />
       </div>
     </section>
   {/if}

@@ -44,7 +44,7 @@
 
   // ---- HnR inherit toggles ----
   function inheritHnRSeed(on: boolean) {
-    patch({ min_seed_secs: on ? null : (siteType?.hnr_min_seed_secs ?? 259200) });
+    patch({ min_seed_secs: on ? null : (siteType?.hnr_min_seed_secs ?? 0) });
   }
   function inheritRatio(on: boolean) {
     patch({ target_ratio: on ? null : (siteType?.hnr_target_ratio ?? 0) });
@@ -386,7 +386,7 @@
       <section class="hairline space-y-4 pt-6">
         <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-teal)]">HnR（最小做种 / 目标分享率）</h4>
         <div class="grid gap-4 sm:grid-cols-3">
-          <Field label="最小做种时长 (小时)" hint={account.min_seed_secs == null ? `继承站点默认（${fmtDurationShort(siteType?.hnr_min_seed_secs)}）` : `= ${(account.min_seed_secs / 3600).toFixed(1)} 小时`}>
+          <Field label="最小做种时长 (小时)" hint={account.min_seed_secs == null ? `继承站点默认（${siteType?.hnr_min_seed_secs ? fmtDurationShort(siteType?.hnr_min_seed_secs) : '无 H&R'}）` : (account.min_seed_secs === 0 ? '0 = 无 H&R（可随时回收）' : `= ${(account.min_seed_secs / 3600).toFixed(1)} 小时`)}>
             <label class="mb-1.5 flex cursor-pointer items-center gap-2 text-xs text-[var(--color-ink-dim)]">
               <input type="checkbox" class="accent-[var(--color-amber)]" checked={account.min_seed_secs == null} onchange={(e) => inheritHnRSeed((e.currentTarget as HTMLInputElement).checked)} />
               继承站点类型默认

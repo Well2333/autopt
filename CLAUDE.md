@@ -29,8 +29,8 @@
 - **一级 `docs/guidelines/`**：稳定、有约束力的规范（编码风格、架构约定、命名、
   提交流程、技术决策）。**最高优先级**；任何改动若触及规范，必须在**同一次提交**内
   同步更新对应文件——这是改动的一部分，不可延后。
-- **二级 `docs/changelog/`**：每次提交留一条 `YYYY-MM-DD-<commithash>.md`，记录
-  「做了什么 / 为什么 / 影响范围 / 注意事项」，供溯源。
+- **二级 `docs/changelog/`**：**一个分支 / 一次合入 main 只留一条** changelog，
+  而非每次提交一条（避免频繁提交产生大量碎片记录）。详见 §5。
 - 冲突时一级压二级；被证伪的记忆立即更正或删除，不保留误导。
 
 ## 2. 提问只在开头，之后自驱到底
@@ -74,27 +74,36 @@
 `docs/`），不在主干直接开发；合并回主干用 squash，使一条分支对应主干上一个干净
 提交；合并后删除分支（本地 + 远程）。
 
-## 5. 每次提交都写变更记录（两步提交）
+## 5. 变更记录：一分支一条，合并时收敛（不再每提交一条）
 
-先做功能提交，取其短哈希，再按 diff 撰写 `docs/changelog/YYYY-MM-DD-<hash>.md`
-并单独提交（记录提交本身极简、不再为它写记录）。这样文件名哈希始终精确对应所述
-提交。改动若涉及规范，在记录里注明同步了哪份 guideline。
+频繁提交时「每提交一条 changelog」会产生大量碎片、无意义记录。改为**分支级**：
 
-变更记录模板：
+- **分支开发期间（未 merge）**：可在 `docs/changelog/_wip/` 下临时记录每个 commit 的信息
+  （文件名 `YYYY-MM-DD-HH-MM-<hash>.md`），便于追踪进度——这些是**临时草稿**。
+  若改动小、不想记，也可不记，到合并时统一补写。
+- **决定合入 main（squash 合并）时（硬性）**：
+  1. 把该分支的**全部修改**汇总成**一条** changelog：`docs/changelog/YYYY-MM-DD-<merge-hash>.md`；
+  2. **删除该分支在 `_wip/` 下的全部临时 changelog**；
+  3. 使 `docs/changelog/` 里每条正式记录都精确对应 main 上的一个 squash 提交。
+- 结果：`docs/changelog/` 顶层 = 一条/一个已合并分支；`_wip/` 仅存当前未合并分支的草稿。
+- 改动若涉及一级规范（§1 guidelines），在该分支的 changelog 里注明同步了哪份 guideline。
+
+正式 changelog 模板（`docs/changelog/YYYY-MM-DD-<merge-hash>.md`）：
 
 ```markdown
 ---
 date: YYYY-MM-DD
-commit: <short-hash>
+branch: <分支名>
+merge_commit: <main 上的 squash 短哈希>
 type: feature | fix | refactor | chore | docs | guideline
 scope: <模块 或 仓库范围>
 guideline_changed: false   # 改了一级规范则为 true，并在下方说明
 ---
 
-# <一句话标题>
+# <一句话标题：本分支整体做了什么>
 
 ## 做了什么
-- ...
+- ...（合并本分支期间的全部要点）
 
 ## 为什么
 - ...

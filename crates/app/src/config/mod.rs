@@ -87,8 +87,8 @@ pub struct SiteTypeConfig {
     pub reclaim_cron: String,
     #[serde(default = "default_monitor_cron")]
     pub monitor_cron: String,
-    /// 该类站点 HnR 默认（账号可覆盖）。
-    #[serde(default = "default_min_seed")]
+    /// 该类站点 HnR 默认（账号可覆盖）。0 = 无 H&R（如 m-team）。
+    #[serde(default = "default_hnr_min_seed")]
     pub hnr_min_seed_secs: i64,
     #[serde(default)]
     pub hnr_target_ratio: f64,
@@ -104,7 +104,9 @@ fn default_site_types() -> Vec<SiteTypeConfig> {
         scan_cron: default_scan_cron(),
         reclaim_cron: default_reclaim_cron(),
         monitor_cron: default_monitor_cron(),
-        hnr_min_seed_secs: default_min_seed(),
+        // m-team 默认无 H&R 规则：最小做种时长与目标分享率均为 0 ⇒ 种子始终满足 HnR、
+        // 不被回收阻塞。需要 H&R 的站点可在站点类型里另设。
+        hnr_min_seed_secs: 0,
         hnr_target_ratio: 0.0,
         use_proxy: false,
     }]
@@ -340,8 +342,9 @@ fn yes() -> bool {
 fn default_weight() -> f64 {
     1.0
 }
-fn default_min_seed() -> i64 {
-    3 * 86_400
+/// HnR 最小做种时长默认：0 = 无 H&R（m-team 默认）。
+fn default_hnr_min_seed() -> i64 {
+    0
 }
 fn default_max_add() -> u32 {
     5

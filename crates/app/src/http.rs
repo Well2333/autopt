@@ -569,8 +569,9 @@ async fn test_notification(State(st): State<AppState>, Json(b): Json<TestBody>) 
 async fn notifications_schema() -> Json<Value> {
     let events: Vec<Value> = autopt_notify::registry()
         .iter()
-        .map(|m| json!({"id":m.id,"label":m.label,"default_title":m.default_title,
-            "default_body":m.default_body,
+        .map(|m| json!({"id":m.id,"label":m.label,"desc":m.desc,
+            "default_enabled":m.default_enabled,"default_severity":m.default_severity,
+            "default_title":m.default_title,"default_body":m.default_body,
             "vars": m.vars.iter().map(|(n,d)| json!({"name":n,"desc":d})).collect::<Vec<_>>()}))
         .collect();
     Json(json!({

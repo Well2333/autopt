@@ -79,6 +79,16 @@ fn default_true() -> bool {
     true
 }
 
+/// 某事件「未在配置中显式设置」时应采用的路由默认：
+/// `enabled` 取该事件在注册表里的默认开关（重要事件默认开、嘈杂事件默认关），
+/// 与前端展示保持一致——避免「UI 显示关，后端却照发」。
+pub fn default_routing(kind_id: &str) -> RoutingSetting {
+    RoutingSetting {
+        enabled: event::default_enabled(kind_id),
+        ..Default::default()
+    }
+}
+
 impl Default for RoutingSetting {
     fn default() -> Self {
         RoutingSetting {

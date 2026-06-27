@@ -322,6 +322,12 @@ export interface NotifyEventVar {
 export interface NotifyEventSchema {
   id: string;
   label: string;
+  /** 该事件用途的一句话说明。 */
+  desc: string;
+  /** 未配置时的默认开关（与后端一致）。 */
+  default_enabled: boolean;
+  /** 事件自然严重级。 */
+  default_severity: Severity;
   default_title: string;
   default_body: string;
   vars: NotifyEventVar[];
