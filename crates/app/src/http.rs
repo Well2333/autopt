@@ -263,16 +263,28 @@ async fn get_config(State(st): State<AppState>) -> R<Json<Value>> {
 }
 
 async fn put_config(State(st): State<AppState>, Json(mut incoming): Json<Value>) -> R<Json<Value>> {
+    use std::sync::atomic::Ordering;
     let old = st.config.read().await.clone();
     process_secrets(&mut incoming, &old, &st)?;
     let cfg: Config = serde_json::from_value(incoming).map_err(|e| AppError(anyhow::anyhow!("配置解析失败: {e}")))?;
-    {
-        *st.config.write().await = cfg;
-    }
-    st.save_config().await?;
-    let _ = st.rebuild_clients().await;
-    st.rebuild_notifiers().await;
-    st.log("info", "配置已更新");
+    // 内存配置即时更新（GET/扫描立刻可见）；持久化+重建客户端+日志延后到「5s 内无新写入」才提交一次，
+    // 避免快速编辑（滑动条/连续输入）短时间反复重建+刷大量日志。
+    *st.config.write().await = cfg;
+    let gen = st.config_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        // 仅当本代仍是最新（其后无新写入）才真正提交。
+        if st2.config_gen.load(Ordering::SeqCst) == gen {
+            if let Err(e) = st2.save_config().await {
+                st2.log("error", format!("配置持久化失败: {e}"));
+                return;
+            }
+            let _ = st2.rebuild_clients().await;
+            st2.rebuild_notifiers().await;
+            st2.log("info", "配置已保存");
+        }
+    });
     Ok(Json(json!({"ok": true})))
 }
 

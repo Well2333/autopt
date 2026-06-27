@@ -52,6 +52,8 @@ pub struct Inner {
     pub schedule: RwLock<std::collections::HashMap<String, AccountSchedule>>,
     /// 下载器数据分级刷新缓存（运行态、仅内存）。
     pub dl_cache: crate::cache::CacheStore,
+    /// 配置保存防抖代次：每次 PUT 自增，5s 后仅最新一代真正提交（持久化+重建+日志）。
+    pub config_gen: std::sync::atomic::AtomicU64,
 }
 
 /// 一个 (账号, 任务) 的调度时间（unix 秒，0=未知）。
@@ -87,6 +89,7 @@ impl AppState {
             tg_tunnel: tokio::sync::Mutex::new(None),
             schedule: RwLock::new(std::collections::HashMap::new()),
             dl_cache: crate::cache::CacheStore::default(),
+            config_gen: std::sync::atomic::AtomicU64::new(0),
         }));
         Ok(st)
     }
