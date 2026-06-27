@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autopt_core::model::{tags, DownloadSource, ManagedView, TorrentView};
+use autopt_core::relative_admission;
 use autopt_core::scoring;
 use autopt_downloader::{AddOpts, DlTorrent, Downloader, SpeedInfo, Source};
 use autopt_notify::{Notification, NotifKind};
@@ -281,8 +282,14 @@ impl Orchestrator {
 
         // 配额：把 max_add 拆成 上行/魔力 两类（滑动条 upload_share）。某档为 0 即禁用该类。
         let (up_quota, bn_quota) = acct.quota_split();
+        // 组合反馈式动态准入：候选须**相对当前持仓**够好（魔力能挤进前 50 / 上行超持仓分位），
+        // 取代固定阈值。持仓从在管视图派生（含非托管做种数占 50 槽），按严格度调名次/分位/裕度。
+        let managed_flat: Vec<ManagedView> = dl_views.iter().flatten().cloned().collect();
+        let portfolio = relative_admission::Portfolio::from_views(&managed_flat, nonmanaged_seeds);
+        let rel_params = relative_admission::RelParams::from_strictness(acct.recommend_strictness);
         // 分类：仅匹配上行→上行；仅匹配魔力→魔力；同时匹配→魔力；都不匹配→不准入。
         // 各类用各自权重评分。（分类仅用于添加阶段，不持久化。）
+        let mut rel_rejected = 0usize;
         let mut admitted: Vec<(TorrentView, f64, CandKind)> = candidates
             .into_iter()
             .filter(|c| !existing.contains(&c.torrent_id))
@@ -297,13 +304,27 @@ impl Orchestrator {
                 } else {
                     return None;
                 };
+                let cv = candidate_view(&c);
+                // 相对持仓的反馈式门：不够好则不收（冷启动持仓不足时自动旁路）。
+                if !relative_admission::admit(&cv, matches!(kind, CandKind::Bonus), &portfolio, &rel_params)
+                    .admitted()
+                {
+                    rel_rejected += 1;
+                    return None;
+                }
                 let w_kind = if matches!(kind, CandKind::Upload) { &w_up } else { &w_bn };
-                let score = scoring::candidate_score(&candidate_view(&c), w_kind, base_saturated);
+                let score = scoring::candidate_score(&cv, w_kind, base_saturated);
                 Some((c, score, kind))
             })
             .collect();
         admitted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         let hit = admitted.len();
+        if rel_rejected > 0 {
+            self.state.log(
+                "info",
+                format!("账号 {} 组合反馈准入：{} 个候选因不及当前持仓被挡", acct.id, rel_rejected),
+            );
+        }
 
         let max_add = acct.max_add_per_cycle as usize;
         // 尝试名单冗余 1.5×（给空间/失败留余地）。

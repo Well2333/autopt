@@ -55,43 +55,49 @@ fn mteam(download_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation 
     let cap = if capacity_gb > 1.0 { capacity_gb } else { 500.0 };
     let s = (strictness.min(100) as f64) / 100.0; // 0..1，越大越严格
 
-    // 刷上行：越严格→要求需求更多、free 窗口更长、体积更收紧（高需求快周转）。
-    // 需求用「当前 leechers」或「已证明热门 timesCompleted」二者之一（任一命中即准入）——
-    // 抓住"此刻 leechers 少但历史很热"的种子（实机研究：timesCompleted 是更稳的需求信号）。
-    let up_leechers = 1 + (s * 11.0).round() as i64; // 1..12（严格=很热门）
-    let up_completed = 50 + (s * 1950.0).round() as i64; // 50..2000（严格=要更"被证明"过）
-    let up_free_h = 1 + (s * 23.0).round() as i64; // 1..24h（严格=刚放免费、剩余久）
-    let up_size = (cap * (0.30 - s * 0.27)).clamp(4.0, 200.0); // 严格→更小：~cap*0.30→cap*0.03
-    let upload_base = |demand: Condition| {
+    // 模板只保留**绝对硬约束**（is_free / free 窗口 / 体积上限=带宽空间物理上限 / completed=已证明热度 /
+    // leechers≥1=非零需求 / 竞争不过分）；「需求多少、体积多大、多冷门」这类**相对好坏**改由
+    // orchestrator 的「组合反馈式动态准入」按当前持仓判定（不再用固定值阈值）。
+    let up_completed = 30 + (s * 570.0).round() as i64; // 30..600（已证明热度，绝对信号）
+    let up_free_h = 1 + (s * 23.0).round() as i64; // 1..24h
+    let up_size = (cap * (0.30 - s * 0.25)).clamp(5.0, 200.0); // 体积上限：cap*0.30→0.05（物理上限）
+    // 竞争比（rhai，整数乘法规避 int×float）：seeders ≤ leechers×K，越严格 K 越小（更不容忍竞争）。
+    let comp_k = (20.0 - s * 17.0).round() as i64; // 20..3
+    let upload_free = || {
         vec![
             c("is_free", Op::Eq, json!("true")),
             c("free_remaining_secs", Op::Gt, json!((up_free_h * H).to_string())),
-            demand,
             c("size_gb", Op::Le, json!(fmt(up_size))),
         ]
     };
+    // A：当前有人下（leechers≥1）+ 竞争不过分（rhai）。
+    let mut rule_a_conds = upload_free();
+    rule_a_conds.push(c("leechers", Op::Ge, json!("1")));
+    let rule_a = Rule {
+        name: "刷上行：当前有人下载".into(),
+        conditions: rule_a_conds,
+        combine: Combine::And,
+        rhai: Some(format!("leechers * {comp_k} >= seeders")),
+        enabled: true,
+    };
+    // B：已证明热门（completed≥C，绝对信号；不加竞争比——可能此刻 leechers 少）。
+    let mut rule_b_conds = upload_free();
+    rule_b_conds.push(c("completed", Op::Ge, json!(up_completed.to_string())));
     let upload_rules = RuleSet {
-        rules: vec![
-            rule("刷上行：当前有人下载的免费种", upload_base(c("leechers", Op::Ge, json!(up_leechers.to_string())))),
-            rule("刷上行：已证明热门的免费种", upload_base(c("completed", Op::Ge, json!(up_completed.to_string())))),
-        ],
+        rules: vec![rule_a, rule("刷上行：已证明热门", rule_b_conds)],
     };
 
-    // 刷魔力：魔力∝体积×稀有度×msUp×官方（仅前 50 计入）→ 偏好**大 + 冷门**。
-    // 越严格→体积下限更大、做种数上限更低（更稀有）、free 窗口更长。
-    let bn_min = 1.0 + s * 29.0; // 1..30 GB（严格=只要大种）
-    let bn_seeders = (50.0 - s * 45.0).round() as i64; // 50..5（严格=要更冷门=魔力倍率更高）
+    // 刷魔力：体积下限/稀有度上限**改由动态准入（挤进基础池前 50）承担**——大+冷门自然 a=S·rarity 高。
+    // 模板只留 free + 窗口 + 体积上限（物理）。
     let bn_free_h = 1 + (s * 23.0).round() as i64; // 1..24h
     let bn_size = (cap * 0.40).clamp(30.0, 300.0);
     let bonus_rules = RuleSet {
         rules: vec![rule(
-            "刷魔力：免费、大体积、冷门",
+            "刷魔力：免费、非超大体积",
             vec![
                 c("is_free", Op::Eq, json!("true")),
                 c("free_remaining_secs", Op::Gt, json!((bn_free_h * H).to_string())),
-                c("size_gb", Op::Ge, json!(fmt(bn_min))),
                 c("size_gb", Op::Le, json!(fmt(bn_size))),
-                c("seeders", Op::Le, json!(bn_seeders.to_string())),
             ],
         )],
     };
@@ -105,11 +111,11 @@ fn mteam(download_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation 
         bonus_rules,
         max_add_per_cycle: max_add,
         note: format!(
-            "已生成两套规则（严格度「{}」{:.0}%）：刷上行(免费·下载≥{}人 或 历史完成≥{}·体积≤{:.0}GB)、\
-             刷魔力(免费·体积{:.0}–{:.0}GB·做种≤{}=冷门)；每轮最多加 {} 个（按下行带宽 {} MB/s）。\
-             越严格→质量更高但数量更少。用「配额滑动条」决定两类各占多少。",
-            strictness_label(s), s * 100.0, up_leechers, up_completed, up_size, bn_min, bn_size,
-            bn_seeders, max_add, download_mbs
+            "已生成规则（严格度「{}」{:.0}%）：刷上行(免费·有人下且竞争≤{}×·或历史完成≥{}·体积≤{:.0}GB)、\
+             刷魔力(免费·体积≤{:.0}GB)；每轮最多加 {} 个（按下行带宽 {} MB/s）。\
+             「需求多少/体积多大/多冷门」由<b>组合反馈式动态准入</b>按当前持仓实时判定（不再用固定阈值）：\
+             魔力候选须能挤进做种前 50、上行候选须优于现有最弱上行种。越严格→相对持仓要求越高、每轮越少。",
+            strictness_label(s), s * 100.0, comp_k, up_completed, up_size, bn_size, max_add, download_mbs
         ),
     }
 }
@@ -132,8 +138,9 @@ mod tests {
         assert!(!r.bonus_rules.rules[0].conditions.is_empty());
         // 已证明热门规则用 completed 门槛。
         assert!(r.upload_rules.rules[1].conditions.iter().any(|c| c.field == "completed"));
-        // 魔力规则含稀有度（做种数上限）。
-        assert!(r.bonus_rules.rules[0].conditions.iter().any(|c| c.field == "seeders"));
+        // 「当前有人下」规则带竞争比 rhai；魔力规则不再含固定 seeders/size 下限（交动态准入）。
+        assert!(r.upload_rules.rules[0].rhai.as_deref().unwrap_or("").contains("seeders"));
+        assert!(!r.bonus_rules.rules[0].conditions.iter().any(|c| c.field == "seeders"));
     }
 
     #[test]
@@ -172,16 +179,16 @@ mod tests {
         let strict = recommend("mteam", 30, 1000.0, 100);
         // 严格 → 每轮加种更少。
         assert!(strict.max_add_per_cycle < loose.max_add_per_cycle);
-        // 严格 → 刷上行要求的 leechers 下限更高。
-        let leech_of = |r: &Recommendation| {
-            r.upload_rules.rules[0]
+        // 严格 → 「已证明热门」的 completed 门槛更高（leechers 已改固定下限 1，相对好坏交动态准入）。
+        let completed_of = |r: &Recommendation| {
+            r.upload_rules.rules[1]
                 .conditions
                 .iter()
-                .find(|c| c.field == "leechers")
+                .find(|c| c.field == "completed")
                 .and_then(|c| c.value.as_str().and_then(|s| s.parse::<i64>().ok()))
                 .unwrap()
         };
-        assert!(leech_of(&strict) > leech_of(&loose), "strict应更高");
+        assert!(completed_of(&strict) > completed_of(&loose), "strict completed 应更高");
     }
 
     #[test]
