@@ -151,10 +151,18 @@ const SATURATED_BASE_FACTOR: f64 = 0.25;
 ///
 /// `base_saturated`：账号同站做种数（含**非托管同站种子**，即用户自有种子）已达 50 上限时，
 /// 基础做种魔力不再随新增非官方种子增长，故折扣其基础项——此时优先官方/高上传种子。
+/// 上传竞争因子 (0,1]：做种人数（竞争对手）越多，你能分到的下载需求越少。
+/// `1/(1+seeders/10)`：独种=1.0、10 人≈0.5、越多越趋 0。是「刷上行」的核心变量之一
+/// （上传量主要取决于下载人数 leechers 与做种人数 seeders 的此消彼长）。
+/// 注：当前为简单固定权重；后续由长期数据分析/云端调参精细化（见 telemetry 设计）。
+fn swarm_competition(seeders: u64) -> f64 {
+    1.0 / (1.0 + seeders as f64 / 10.0)
+}
+
 pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights, base_saturated: bool) -> f64 {
     let mult = mv.discount.upload_multiplier(); // 2xfree → 上传按 2 倍计入
-                                                // 上传预期 [0,2]：需求(leechers) 经 sat 归一，再乘折扣加成
-    let upload_expect = sat(mv.leechers as f64, 8.0) * mult;
+                                                // 上传预期 [0,2]：需求(leechers)/竞争(seeders) 经 sat 归一，再乘折扣加成
+    let upload_expect = sat(mv.leechers as f64, 8.0) * swarm_competition(mv.seeders) * mult;
     // 魔力贡献：基础项 + 官方项（官方无 50 上限）。饱和时折扣非官方基础项。
     let (base, official) = bonus_parts(mv);
     let base_eff = if base_saturated { base * SATURATED_BASE_FACTOR } else { base };
@@ -457,6 +465,18 @@ mod tests {
         let hot = mv(5.0, 0, 3, 50, true);
         let cold = mv(5.0, 0, 3, 1, true);
         assert!(candidate_score(&hot, &w, false) > candidate_score(&cold, &w, false));
+    }
+
+    #[test]
+    fn candidate_fewer_seeders_scores_higher_for_upload() {
+        // 同样的下载需求下，做种竞争者越少→你能上传得越多→评分更高（上行核心变量）。
+        let w = Objective::MaxUpload.weights();
+        let low_comp = mv(20.0, 0, 1, 30, true); // 1 个做种、30 人下载
+        let high_comp = mv(20.0, 0, 40, 30, true); // 40 个做种、30 人下载
+        assert!(candidate_score(&low_comp, &w, false) > candidate_score(&high_comp, &w, false));
+        // 竞争因子标定：独种≈1.0、10 人≈0.5。
+        assert!((swarm_competition(0) - 1.0).abs() < 1e-9);
+        assert!((swarm_competition(10) - 0.5).abs() < 1e-9);
     }
 
     #[test]

@@ -120,11 +120,13 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
     // 累计增删计数（来自 audit_log，全账号、全历史）。
     let added_total = st.store.count_kind("add").await;
     let deleted_total = st.store.count_kind("delete").await;
+    let obs_total = st.store.count_obs().await;
     Ok(Json(json!({
         "server_now": now,
         "accounts": out_accounts,
         "added_total": added_total,
         "deleted_total": deleted_total,
+        "obs_total": obs_total,
     })))
 }
 

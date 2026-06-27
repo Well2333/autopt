@@ -277,6 +277,8 @@ export interface Dashboard {
   added_total?: number;
   /** 累计已删除（回收）做种数（全历史）。 */
   deleted_total?: number;
+  /** 本地长期观测样本累计条数（用于后续数据分析/调参）。 */
+  obs_total?: number;
 }
 
 // ===== Torrents =====

@@ -7,6 +7,7 @@ mod embed;
 mod events;
 mod http;
 mod notify_manager;
+mod observe;
 mod orchestrator;
 mod recommend;
 mod schema;
@@ -53,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
     let orch = Arc::new(Orchestrator::new(state.clone()));
     orch.clone().spawn();
     cache::spawn(state.clone());
+    observe::spawn(state.clone());
     notify_manager::spawn(state.clone());
     notify_manager::spawn_summary(state.clone());
     state.log("info", "autopt 启动完成");

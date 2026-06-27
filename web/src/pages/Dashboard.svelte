@@ -84,6 +84,8 @@
   // 累计增删（全历史，来自 audit_log）
   const addedTotal = $derived(data?.added_total ?? 0);
   const deletedTotal = $derived(data?.deleted_total ?? 0);
+  // 长期观测样本累计（本地积累，供后续优化）
+  const obsTotal = $derived(data?.obs_total ?? 0);
 
   async function runScan(accountId: string) {
     if (scanning) return;
@@ -164,6 +166,11 @@
       <div class="num mt-0.5 text-[0.7rem] text-[var(--color-ink-faint)]">
         累计 <span class="text-[var(--color-teal)]">+{fmtNum(addedTotal)}</span> 加 · <span class="text-[var(--color-danger)]">−{fmtNum(deletedTotal)}</span> 删
       </div>
+      {#if obsTotal > 0}
+        <div class="num mt-0.5 text-[0.7rem] text-[var(--color-ink-faint)]" title="本地长期观测样本，用于后续数据分析与调参（不外发）">
+          观测样本 <span class="text-[var(--color-violet)]">{fmtNum(obsTotal)}</span> 条
+        </div>
+      {/if}
     </div>
     <div class="panel-flat px-4 py-3">
       <div class="lbl">合计空闲空间</div>

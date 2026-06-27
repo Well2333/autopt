@@ -488,6 +488,31 @@ impl ConfigStore {
         )
         .execute(&pool)
         .await?;
+        // 长期观测样本（本地积累，供日后数据分析/云端调参）：逐个托管种的群体(做种/下载人数)
+        // 与实测产出快照。无隐私字段（不含站点用户名/IP/凭据/种子名）。
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS obs_torrent (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL, account TEXT NOT NULL, tid TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL, seeders INTEGER NOT NULL, leechers INTEGER NOT NULL,
+                discount TEXT NOT NULL, free_remaining INTEGER NOT NULL, official INTEGER NOT NULL,
+                uploaded INTEGER NOT NULL, seeding_secs INTEGER NOT NULL, upspeed INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_obs_torrent_ts ON obs_torrent(ts)")
+            .execute(&pool)
+            .await?;
+        // 账号级快照：用于反推「魔力」相关变量（魔力是账号级、官方不按种归属，只能靠增量分析）。
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS obs_account (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL, account TEXT NOT NULL,
+                uploaded INTEGER NOT NULL, downloaded INTEGER NOT NULL,
+                bonus REAL NOT NULL, managed INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await?;
         Ok(ConfigStore { pool })
     }
 
@@ -543,6 +568,48 @@ impl ConfigStore {
             .await
             .map(|(n,)| n)
             .unwrap_or(0)
+    }
+
+    /// 写入一条逐种观测样本（长期数据积累）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_obs_torrent(
+        &self, ts: i64, account: &str, tid: &str, size_bytes: u64, seeders: u64, leechers: u64,
+        discount: &str, free_remaining: i64, official: bool, uploaded: u64, seeding_secs: i64,
+        upspeed: u64,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO obs_torrent(ts,account,tid,size_bytes,seeders,leechers,discount,\
+             free_remaining,official,uploaded,seeding_secs,upspeed) \
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(ts).bind(account).bind(tid).bind(size_bytes as i64).bind(seeders as i64)
+        .bind(leechers as i64).bind(discount).bind(free_remaining).bind(official as i64)
+        .bind(uploaded as i64).bind(seeding_secs).bind(upspeed as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 写入一条账号级观测样本（魔力/分享率增量分析用）。
+    pub async fn insert_obs_account(
+        &self, ts: i64, account: &str, uploaded: u64, downloaded: u64, bonus: f64, managed: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO obs_account(ts,account,uploaded,downloaded,bonus,managed) VALUES(?,?,?,?,?,?)",
+        )
+        .bind(ts).bind(account).bind(uploaded as i64).bind(downloaded as i64).bind(bonus).bind(managed)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// 观测样本累计条数（torrent + account），用于 UI/诊断展示。
+    pub async fn count_obs(&self) -> i64 {
+        let t = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM obs_torrent")
+            .fetch_one(&self.pool).await.map(|(n,)| n).unwrap_or(0);
+        let a = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM obs_account")
+            .fetch_one(&self.pool).await.map(|(n,)| n).unwrap_or(0);
+        t + a
     }
 }
 
@@ -623,6 +690,18 @@ mod tests {
         let back = store.load().await.unwrap();
         assert_eq!(back.accounts.len(), 1);
         assert_eq!(back.accounts[0].tag(), "autopt:acct:a1");
+    }
+
+    #[tokio::test]
+    async fn obs_insert_and_count() {
+        let store = ConfigStore::open("sqlite::memory:").await.unwrap();
+        assert_eq!(store.count_obs().await, 0);
+        store
+            .insert_obs_torrent(100, "a1", "t9", 20 * 1_073_741_824, 3, 40, "free", 9000, false, 500, 1234, 800)
+            .await
+            .unwrap();
+        store.insert_obs_account(100, "a1", 1000, 500, 12.5, 7).await.unwrap();
+        assert_eq!(store.count_obs().await, 2); // 1 torrent + 1 account
     }
 
     #[test]
