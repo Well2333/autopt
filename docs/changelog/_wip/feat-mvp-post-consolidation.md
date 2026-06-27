@@ -9,6 +9,12 @@
   前端「在管种子」卡片下显示「累计 +X 加 · −Y 删」。
 
 ## 选种/回收增强（spec 2026-06-27-downloader-refresh-tiers）— 分阶段
+### Phase 4：上行饱和「每下载器·按权重级联」+ 极高价值破例
+- 刷上行候选放置时排除「上行已饱和」的下载器（按 weight−fill 在未饱和者中择优）；
+  极高价值种(upload_potential≥0.5)破例无视饱和；魔力候选不受影响。
+- 被动/突发回收同样限制在未饱和下载器集合（evict_cands/try_*_evict 加 allowed 过滤）。
+- 所有下载器都饱和时刷上行候选放弃（级联耗尽）。
+
 ### Phase 5：回收双维度双排行（不参与偏好）
 - scoring：`upload_value`(上行速率+单位空间累计上传) + `bonus_value`(每GB魔力性价比)；
   `select_reclaim`：按两维度各自排名，`keep_rank=min`，二者皆低者先删，腾够即停；某档归0禁用对应维度。

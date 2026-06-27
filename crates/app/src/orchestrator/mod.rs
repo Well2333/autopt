@@ -313,26 +313,31 @@ impl Orchestrator {
                 _ => {}
             }
             // 刷上行类受上行饱和约束；极高价值种破例。刷魔力类不受上行饱和。
-            if matches!(kind, CandKind::Upload)
-                && upload_saturated
-                && scoring::upload_potential(&candidate_view(&c)) < scoring::HIGH_UPLOAD_POTENTIAL
-            {
-                continue;
-            }
             // 刷魔力类的 50 名额门控：名额已满且本种非官方 → 跳过（官方破例，无 50 上限）。
             if matches!(kind, CandKind::Bonus) && base_saturated && !c.official {
                 continue;
             }
+            // 上行饱和门控：刷上行候选避开「上行已饱和」的下载器（按权重级联到未饱和者）；
+            // 极高价值种破例（无视饱和）；刷魔力候选不受影响。
+            let extreme = scoring::upload_potential(&candidate_view(&c)) >= scoring::HIGH_UPLOAD_POTENTIAL;
+            let gate_upload = matches!(kind, CandKind::Upload) && !extreme;
             self.state.log(
                 "info",
                 format!("账号 {} 候选: [{}] {} ({:.2}GiB, 评分 {:.2})", acct.id, c.torrent_id, c.name, c.size_gb, score),
             );
-            // 加权选下载器（所有启用下载器都参与；本次是否实际执行由 dry_run 参数决定）
+            // 加权选下载器：启用 + （刷上行且非极高价值时）排除上行已饱和的下载器。
             let bindings: Vec<alloc::Binding> = acct
                 .downloaders
                 .iter()
                 .enumerate()
                 .filter(|(_, d)| d.enabled)
+                .filter(|(_, d)| {
+                    if !gate_upload {
+                        return true;
+                    }
+                    let di = idx_of(&dl_clients, &d.id);
+                    !dl_up_sat.get(di).copied().flatten().unwrap_or(false)
+                })
                 .map(|(i, d)| alloc::Binding {
                     index: i,
                     weight: d.weight,
@@ -340,14 +345,24 @@ impl Orchestrator {
                     capacity_cap: d.capacity_cap,
                 })
                 .collect();
+            // 刷上行候选若所有下载器都上行饱和 → 本候选放弃（级联耗尽）。
+            if gate_upload && bindings.is_empty() {
+                self.state.log(
+                    "info",
+                    format!("账号 {} 跳过 {}：所有下载器上行已饱和（极高价值种才破例）", acct.id, c.name),
+                );
+                continue;
+            }
 
             // 先尝试不超额放下（used+size ≤ cap）；放不下再走被动回收（删更劣旧种以旧换新，
             // 仍以压回 cap 内为目标）；若旧种都未达 H&R 无法回收，则**仅对上传潜力非常高的**
             // 新种动用「额外缓存容量」先收下（之后回收继续清理至 cap 内）。普通种宁可不收，
             // 不浪费稀缺的突发空间。
+            // 允许放置/回收的下载器集合 = 上面 bindings 的下标（刷上行已排除饱和者）。
+            let allowed: HashSet<usize> = bindings.iter().map(|b| b.index).collect();
             let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes) {
                 Some(i) => (i, vec![]),
-                None => match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
+                None => match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w, &allowed) {
                     Some(plan) => plan,
                     None => {
                         let up_pot = scoring::upload_potential(&candidate_view(&c));
@@ -359,7 +374,7 @@ impl Orchestrator {
                             continue;
                         }
                         if !burst_used {
-                            if let Some(plan) = try_burst_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
+                            if let Some(plan) = try_burst_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w, &allowed) {
                                 burst_used = true;
                                 self.state.log(
                                     "info",
@@ -876,11 +891,12 @@ fn evict_cands<'a>(
     dl_clients: &[(String, Arc<dyn Downloader>)],
     dl_used: &[u64],
     dl_views: &'a [Vec<ManagedView>],
+    allowed: &HashSet<usize>,
 ) -> Vec<EvictCand<'a>> {
     acct.downloaders
         .iter()
         .enumerate()
-        .filter(|(_, d)| d.enabled && d.does_passive_reclaim() && d.capacity_cap.is_some())
+        .filter(|(i, d)| allowed.contains(i) && d.enabled && d.does_passive_reclaim() && d.capacity_cap.is_some())
         .map(|(i, d)| {
             let di = idx_of(dl_clients, &d.id);
             EvictCand {
@@ -903,9 +919,10 @@ fn try_passive_evict(
     dl_used: &[u64],
     dl_views: &[Vec<ManagedView>],
     w: &scoring::ScoringWeights,
+    allowed: &HashSet<usize>,
 ) -> Option<(usize, Vec<ManagedView>)> {
     let c_val = scoring::value_per_gb(&candidate_view(c), w);
-    let cands = evict_cands(acct, dl_clients, dl_used, dl_views);
+    let cands = evict_cands(acct, dl_clients, dl_used, dl_views, allowed);
     plan_placement(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w, false)
 }
 
@@ -917,9 +934,10 @@ fn try_burst_evict(
     dl_used: &[u64],
     dl_views: &[Vec<ManagedView>],
     w: &scoring::ScoringWeights,
+    allowed: &HashSet<usize>,
 ) -> Option<(usize, Vec<ManagedView>)> {
     let c_val = scoring::value_per_gb(&candidate_view(c), w);
-    let cands = evict_cands(acct, dl_clients, dl_used, dl_views);
+    let cands = evict_cands(acct, dl_clients, dl_used, dl_views, allowed);
     plan_placement(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w, true)
 }
 
