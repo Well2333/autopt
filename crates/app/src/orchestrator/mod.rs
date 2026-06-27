@@ -152,7 +152,7 @@ impl Orchestrator {
         // 各下载器当前用量（本账号标签内）+ 在管视图（被动回收挑 victim 用）
         let mut dl_used: Vec<u64> = Vec::with_capacity(dl_clients.len());
         let mut dl_views: Vec<Vec<ManagedView>> = Vec::with_capacity(dl_clients.len());
-        // 同站「非托管」做种数（死重）：不计空间、绝不触碰，但计入魔力/50 做种上限。
+        // 同站「非托管」（用户自有）做种数：不计空间、绝不触碰，但计入魔力/50 做种上限。
         let tracker_hosts = site.tracker_hosts();
         let mut nonmanaged_seeds = 0usize;
         for (dl_id, client) in &dl_clients {
@@ -173,7 +173,7 @@ impl Orchestrator {
             dl_views.push(views);
         }
 
-        // 账号同站做种总数（托管 + 非托管死重）；≥50 则基础做种魔力饱和（m-team 50 上限）。
+        // 账号同站做种总数（托管 + 非托管）；≥50 则基础做种魔力饱和（m-team 50 上限）。
         let managed_seeds: usize = dl_views.iter().map(|v| v.len()).sum();
         let total_seeds = managed_seeds + nonmanaged_seeds;
         let base_saturated = total_seeds >= 50;
@@ -181,7 +181,7 @@ impl Orchestrator {
             self.state.log(
                 "info",
                 format!(
-                    "账号 {} 同站做种 {}（托管 {} + 非托管死重 {}）{}",
+                    "账号 {} 同站做种 {}（托管 {} + 非托管 {}）{}",
                     acct.id, total_seeds, managed_seeds, nonmanaged_seeds,
                     if base_saturated { "；已达 50 做种上限，优先官方/高上传种子" } else { "" },
                 ),
@@ -247,26 +247,25 @@ impl Orchestrator {
                     weight: d.weight,
                     used: dl_used.get(idx_of(&dl_clients, &d.id)).copied().unwrap_or(0),
                     capacity_cap: d.capacity_cap,
-                    reserve: d.reserve_bytes,
-                    burst_headroom: d.burst_headroom_bytes,
                 })
                 .collect();
 
-            // 先尝试常规放下（不动突发预留）；放不下再走被动回收（以旧换新）；
-            // 仍不行（多因旧种未达 H&R 无法回收）则本轮把突发预留留给最优的这一个新种。
-            let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes, false) {
+            // 先尝试不超额放下（used+size ≤ cap）；放不下再走被动回收（删更劣旧种以旧换新，
+            // 仍以压回 cap 内为目标）；若旧种都未达 H&R 无法回收，则本轮把「额外缓存容量」
+            // 借给最优的这一个高价值新种先收下（之后回收继续清理至 cap 内）。
+            let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes) {
                 Some(i) => (i, vec![]),
                 None => match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
                     Some(plan) => plan,
                     None => {
                         if !burst_used {
-                            if let Some(i) = alloc::select(&bindings, c.size_bytes, true) {
+                            if let Some(plan) = try_burst_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
                                 burst_used = true;
                                 self.state.log(
                                     "info",
-                                    format!("账号 {} 动用突发预留纳入高价值新种 {}（常规空间满且旧种未达 H&R）", acct.id, c.name),
+                                    format!("账号 {} 借用额外缓存容量收下高价值新种 {}（常规空间满、旧种未达 H&R）", acct.id, c.name),
                                 );
-                                (i, vec![])
+                                plan
                             } else {
                                 continue;
                             }
@@ -418,8 +417,9 @@ impl Orchestrator {
                 continue;
             }
             let managed = self.assemble_dl(client.as_ref(), &acct, dl, &st).await;
-            let available = client.free_space(None).await.ok().flatten().unwrap_or(0);
-            let need = compute_need_bytes(dl, available);
+            // 托管总量 vs 容量上限：超出部分即需回收（仅统计 autopt 托管种子，非托管不计）。
+            let managed_used: u64 = managed.iter().map(|m| m.size_bytes).sum();
+            let need = compute_need_bytes(dl, managed_used);
             let ranked = scoring::rank_candidates(&managed, &w, acct.allow_break_hnr);
             let to_delete: HashSet<usize> = if need > 0 {
                 scoring::select_for_space(&managed, &ranked, need, acct.eviction, &w)
@@ -538,10 +538,13 @@ fn idx_of(dls: &[(String, Arc<dyn Downloader>)], id: &str) -> usize {
     dls.iter().position(|(i, _)| i == id).unwrap_or(0)
 }
 
-/// 计算某下载器需腾出的字节数（reserve 之下即回收）。
-pub fn compute_need_bytes(dl: &DownloaderConfig, available: u64) -> u64 {
-    let target = dl.reserve_bytes.saturating_add(dl.buffer_bytes);
-    target.saturating_sub(available)
+/// 计算某下载器需腾出的字节数：托管总量超出 `capacity_cap` 的部分（回收的目标是压回 cap 以内）。
+/// 无 cap 则不主动回收。
+pub fn compute_need_bytes(dl: &DownloaderConfig, managed_used: u64) -> u64 {
+    match dl.capacity_cap {
+        Some(cap) => managed_used.saturating_sub(cap),
+        None => 0,
+    }
 }
 
 /// 把搜索候选近似成 ManagedView，用于按同一评分体系算其「单位空间收益」。
@@ -576,37 +579,40 @@ fn candidate_view(c: &TorrentView) -> ManagedView {
     }
 }
 
-/// 一个可被动回收的下载器快照（纯逻辑入参）。
-pub struct PassiveCand<'a> {
+/// 一个候选下载器的回收规划快照（纯逻辑入参）。
+pub struct EvictCand<'a> {
     /// account.downloaders 下标。
     pub idx: usize,
     pub cap: u64,
+    /// 额外缓存容量：仅 `allow_buffer=true`（突发收种）时可借用，把上限抬到 cap+extra_buffer。
+    pub extra_buffer: u64,
     pub used: u64,
-    pub reserve: u64,
     pub weight: f64,
     pub views: &'a [ManagedView],
 }
 
-/// 被动回收规划（纯逻辑，可单测）：在各候选下载器里挑「单位空间收益严格低于候选」的
-/// 旧种，按收益升序累计直到腾够 cap 缺口；多个可行者选 `weight − 腾位后填充率` 最大者。
-/// 腾不够或无更劣旧种则 None。返回 (downloaders 下标, 待删 victim 视图)。
-pub fn plan_passive(
-    cands: &[PassiveCand],
+/// 回收放置规划（纯逻辑，可单测）：在各候选下载器里挑「单位空间收益严格低于候选」的旧种，
+/// 按收益升序删除，目标始终是把 `used' + size` 压回 `cap` 以内。
+/// - `allow_buffer=false`（被动以旧换新）：必须删到 `used' + size ≤ cap`，否则该下载器不可行。
+/// - `allow_buffer=true`（突发收下高价值新种）：删尽所有更劣旧种后，剩余超出部分可借用
+///   额外缓存容量，只要 `used' + size ≤ cap + extra_buffer` 即可行（之后回收继续清理至 cap 内）。
+///
+/// 多个可行下载器选 `weight − 腾位后填充率` 最大者。返回 (downloaders 下标, 待删 victim 视图)。
+pub fn plan_placement(
+    cands: &[EvictCand],
     c_size: u64,
     c_val: f64,
     allow_break_hnr: bool,
     w: &scoring::ScoringWeights,
+    allow_buffer: bool,
 ) -> Option<(usize, Vec<ManagedView>)> {
     let mut best: Option<(usize, Vec<ManagedView>, f64)> = None; // (idx, victims, score)
     for cand in cands {
-        // 要让 used' + size + reserve ≤ cap，需腾出的字节
-        let deficit = cand
-            .used
-            .saturating_add(c_size)
-            .saturating_add(cand.reserve)
-            .saturating_sub(cand.cap);
-        if deficit == 0 {
-            continue;
+        let ceiling = if allow_buffer { cand.cap.saturating_add(cand.extra_buffer) } else { cand.cap };
+        // 压回 cap 内需腾出的字节（始终以 cap 为删种目标，缓存容量仅兜底超出量）。
+        let deficit_to_cap = cand.used.saturating_add(c_size).saturating_sub(cand.cap);
+        if deficit_to_cap == 0 {
+            continue; // 不超 cap 的情形已由 alloc::select 处理
         }
         // victim：可回收 + 单位收益严格低于新种，按收益升序
         let mut vics: Vec<&ManagedView> = cand
@@ -622,16 +628,17 @@ pub fn plan_passive(
         let mut freed = 0u64;
         let mut victims: Vec<ManagedView> = vec![];
         for v in vics {
-            if freed >= deficit {
-                break;
+            if freed >= deficit_to_cap {
+                break; // 已能压回 cap 内，无需再删
             }
             freed += v.size_bytes;
             victims.push(v.clone());
         }
-        if freed < deficit {
-            continue; // 腾不够
-        }
         let used_after = cand.used.saturating_sub(freed);
+        // 可行性：删完更劣旧种后，used'+size 须落在上限内（被动=cap；突发=cap+缓存）。
+        if used_after.saturating_add(c_size) > ceiling {
+            continue;
+        }
         let fill = if cand.cap > 0 { used_after as f64 / cand.cap as f64 } else { 0.0 };
         let score = cand.weight - fill;
         if best.as_ref().map(|(_, _, s)| score > *s).unwrap_or(true) {
@@ -641,7 +648,32 @@ pub fn plan_passive(
     best.map(|(i, victims, _)| (i, victims))
 }
 
-/// 被动回收入口：从运行态拼出候选下载器快照，委托 `plan_passive`。
+/// 从运行态拼出候选下载器快照。
+fn evict_cands<'a>(
+    acct: &AccountConfig,
+    dl_clients: &[(String, Arc<dyn Downloader>)],
+    dl_used: &[u64],
+    dl_views: &'a [Vec<ManagedView>],
+) -> Vec<EvictCand<'a>> {
+    acct.downloaders
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.enabled && d.does_passive_reclaim() && d.capacity_cap.is_some())
+        .map(|(i, d)| {
+            let di = idx_of(dl_clients, &d.id);
+            EvictCand {
+                idx: i,
+                cap: d.capacity_cap.unwrap_or(0),
+                extra_buffer: d.extra_buffer_bytes,
+                used: dl_used.get(di).copied().unwrap_or(0),
+                weight: d.weight,
+                views: dl_views.get(di).map(|v| v.as_slice()).unwrap_or(&[]),
+            }
+        })
+        .collect()
+}
+
+/// 被动以旧换新：删更劣旧种把 used+size 压回 cap 内，腾不够则放弃（不超额）。
 fn try_passive_evict(
     c: &TorrentView,
     acct: &AccountConfig,
@@ -651,24 +683,22 @@ fn try_passive_evict(
     w: &scoring::ScoringWeights,
 ) -> Option<(usize, Vec<ManagedView>)> {
     let c_val = scoring::value_per_gb(&candidate_view(c), w);
-    let cands: Vec<PassiveCand> = acct
-        .downloaders
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.enabled && d.does_passive_reclaim() && d.capacity_cap.is_some())
-        .map(|(i, d)| {
-            let di = idx_of(dl_clients, &d.id);
-            PassiveCand {
-                idx: i,
-                cap: d.capacity_cap.unwrap_or(0),
-                used: dl_used.get(di).copied().unwrap_or(0),
-                reserve: d.reserve_bytes,
-                weight: d.weight,
-                views: dl_views.get(di).map(|v| v.as_slice()).unwrap_or(&[]),
-            }
-        })
-        .collect();
-    plan_passive(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w)
+    let cands = evict_cands(acct, dl_clients, dl_used, dl_views);
+    plan_placement(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w, false)
+}
+
+/// 突发收种：删尽更劣旧种后仍超 cap 的部分借用额外缓存容量（每轮仅给最优的那一个新种）。
+fn try_burst_evict(
+    c: &TorrentView,
+    acct: &AccountConfig,
+    dl_clients: &[(String, Arc<dyn Downloader>)],
+    dl_used: &[u64],
+    dl_views: &[Vec<ManagedView>],
+    w: &scoring::ScoringWeights,
+) -> Option<(usize, Vec<ManagedView>)> {
+    let c_val = scoring::value_per_gb(&candidate_view(c), w);
+    let cands = evict_cands(acct, dl_clients, dl_used, dl_views);
+    plan_placement(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w, true)
 }
 
 #[cfg(test)]
@@ -676,22 +706,20 @@ mod tests {
     use super::*;
     use autopt_core::scope::ManagementScope;
 
-    fn dl(reserve: u64, buffer: u64) -> DownloaderConfig {
+    fn dl(cap: Option<u64>) -> DownloaderConfig {
         DownloaderConfig {
             id: "d".into(),
             kind: "qbittorrent".into(),
             url: String::new(),
             username: String::new(),
             password_enc: String::new(),
-            capacity_cap: None,
+            capacity_cap: cap,
             save_path: None,
             category: None,
             management_scope: ManagementScope::default(),
             weight: 1.0,
-            reserve_bytes: reserve,
-            buffer_bytes: buffer,
             upload_mbps: None,
-            burst_headroom_bytes: 0,
+            extra_buffer_bytes: 0,
             reclaim_strategy: crate::config::ReclaimStrategy::Passive,
             paused_on_add: true,
             enabled: true,
@@ -702,12 +730,13 @@ mod tests {
 
     #[test]
     fn need_bytes() {
-        assert_eq!(compute_need_bytes(&dl(10 * GB, 0), 5 * GB), 5 * GB);
-        assert_eq!(compute_need_bytes(&dl(10 * GB, 0), 100 * GB), 0);
-        assert_eq!(compute_need_bytes(&dl(10 * GB, 5 * GB), 12 * GB), 3 * GB);
+        // 托管总量超出 cap 的部分即需回收；不超则 0；无 cap 不回收。
+        assert_eq!(compute_need_bytes(&dl(Some(100 * GB)), 130 * GB), 30 * GB);
+        assert_eq!(compute_need_bytes(&dl(Some(100 * GB)), 80 * GB), 0);
+        assert_eq!(compute_need_bytes(&dl(None), 999 * GB), 0);
     }
 
-    // ---- 被动回收规划 plan_passive ----
+    // ---- 回收放置规划 plan_placement ----
 
     fn mview(name: &str, size_gb: f64, seeders: u64, protected: bool) -> ManagedView {
         ManagedView {
@@ -743,13 +772,24 @@ mod tests {
         scoring::Objective::default().weights()
     }
 
+    fn cand(used_gb: u64, cap_gb: u64, extra_gb: u64, views: &[ManagedView]) -> EvictCand {
+        EvictCand {
+            idx: 0,
+            cap: cap_gb * GB,
+            extra_buffer: extra_gb * GB,
+            used: used_gb * GB,
+            weight: 1.0,
+            views,
+        }
+    }
+
     #[test]
     fn passive_evicts_enough_lower_value() {
         let w = weights();
         let views = vec![mview("a", 6.0, 100, false), mview("b", 6.0, 100, false)];
-        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
-        // 缺口 = 100+10+0-100 = 10GB；c_val 极大 → 旧种都更劣
-        let (idx, victims) = plan_passive(&cands, 10 * GB, 1e9, false, &w).expect("应可腾位");
+        let cands = vec![cand(100, 100, 0, &views)];
+        // 缺口到 cap = 100+10-100 = 10GB；c_val 极大 → 旧种都更劣
+        let (idx, victims) = plan_placement(&cands, 10 * GB, 1e9, false, &w, false).expect("应可腾位");
         assert_eq!(idx, 0);
         assert_eq!(victims.len(), 2); // 两个 6GB 凑够 10GB
     }
@@ -758,24 +798,53 @@ mod tests {
     fn passive_guard_blocks_when_new_not_better() {
         let w = weights();
         let views = vec![mview("a", 6.0, 100, false)];
-        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
+        let cands = vec![cand(100, 100, 0, &views)];
         // c_val = 0 → 没有「严格更劣」的旧种可换 → 不换（防抖动护栏）
-        assert!(plan_passive(&cands, 10 * GB, 0.0, false, &w).is_none());
+        assert!(plan_placement(&cands, 10 * GB, 0.0, false, &w, false).is_none());
     }
 
     #[test]
     fn passive_none_when_cannot_free_enough() {
         let w = weights();
-        let views = vec![mview("a", 3.0, 100, false)]; // 仅 3GB 可腾
-        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
-        assert!(plan_passive(&cands, 10 * GB, 1e9, false, &w).is_none());
+        let views = vec![mview("a", 3.0, 100, false)]; // 仅 3GB 可腾，不够压回 cap
+        let cands = vec![cand(100, 100, 0, &views)];
+        assert!(plan_placement(&cands, 10 * GB, 1e9, false, &w, false).is_none());
     }
 
     #[test]
     fn passive_skips_protected_victims() {
         let w = weights();
         let views = vec![mview("a", 20.0, 100, true)]; // 够大但受保护
-        let cands = vec![PassiveCand { idx: 0, cap: 100 * GB, used: 100 * GB, reserve: 0, weight: 1.0, views: &views }];
-        assert!(plan_passive(&cands, 10 * GB, 1e9, false, &w).is_none());
+        let cands = vec![cand(100, 100, 0, &views)];
+        assert!(plan_placement(&cands, 10 * GB, 1e9, false, &w, false).is_none());
+    }
+
+    #[test]
+    fn burst_uses_extra_buffer_when_no_evictable() {
+        let w = weights();
+        // 用户场景：950G 已用、cap 1000G、额外缓存 300G，250G 突发新种；旧种都未达 H&R（不可回收）。
+        let mut locked = mview("old", 800.0, 100, false);
+        locked.hnr_satisfied = false; // 未达 H&R → reclaim_eligible=false
+        let views = vec![locked];
+        let cands = vec![cand(950, 1000, 300, &views)];
+        // 被动（不超额）：腾不出、压不回 cap → None
+        assert!(plan_placement(&cands, 250 * GB, 1e9, false, &w, false).is_none());
+        // 突发（借缓存）：950+250=1200 ≤ 1000+300 → 可收下，且无可删 victim
+        let (idx, victims) = plan_placement(&cands, 250 * GB, 1e9, false, &w, true).expect("应借缓存收下");
+        assert_eq!(idx, 0);
+        assert!(victims.is_empty());
+    }
+
+    #[test]
+    fn burst_still_deletes_what_it_can_first() {
+        let w = weights();
+        // 950G 已用、cap 1000、额外 300；其中 100G 是可回收的低价值旧种。250G 突发新种。
+        // 应先删那 100G（压向 cap），再借缓存兜剩余：850+250=1100 ≤ 1300。
+        let evictable = mview("cheap", 100.0, 100, false); // hnr_satisfied=true 默认 → 可回收
+        let views = vec![evictable];
+        let cands = vec![cand(950, 1000, 300, &views)];
+        let (idx, victims) = plan_placement(&cands, 250 * GB, 1e9, false, &w, true).expect("应可收下");
+        assert_eq!(idx, 0);
+        assert_eq!(victims.len(), 1); // 删掉那 100G 低价值旧种
     }
 }

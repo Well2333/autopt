@@ -162,7 +162,7 @@ const SATURATED_BASE_FACTOR: f64 = 0.25;
 /// 稀缺加成），归一后与「上传量预期（leechers·折扣）」「免费加成」按账号 `objective`
 /// 权重综合。**偏好大体积、冷门、官方的种子（集中优于分散）**。越高越值得下载。
 ///
-/// `base_saturated`：账号同站做种数（含**非托管同站种子**这类「死重」）已达 50 上限时，
+/// `base_saturated`：账号同站做种数（含**非托管同站种子**，即用户自有种子）已达 50 上限时，
 /// 基础做种魔力不再随新增非官方种子增长，故折扣其基础项——此时优先官方/高上传种子。
 pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights, base_saturated: bool) -> f64 {
     let mult = mv.discount.upload_multiplier(); // 2xfree → 上传按 2 倍计入

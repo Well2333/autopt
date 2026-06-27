@@ -98,12 +98,11 @@ export interface DownloaderCfg {
   category: string | null;
   management_scope: ManagementScope;
   weight: number;
-  reserve_bytes: number;
-  buffer_bytes: number;
   /** 该下载器所在主机的上传带宽 Mbps（推荐配置用）。 */
   upload_mbps?: number | null;
-  /** 突发预留字节：常规加种留出的冗余空间，供突发高价值新种落地。 */
-  burst_headroom_bytes: number;
+  /** 额外缓存容量（字节）：常规加种以容量上限为目标；仅当空间已满且旧种都未达 H&R 无法回收时，
+   *  允许临时超出上限、借这部分空间先收一个高价值突发新种，之后回收会把总量压回上限内。 */
+  extra_buffer_bytes: number;
   /** 回收策略（始终启用其一）：passive=仅被动以旧换新；active=主动(含被动)。 */
   reclaim_strategy: ReclaimStrategy;
   paused_on_add: boolean;
@@ -249,7 +248,7 @@ export interface DashboardAccount {
   kind: string;
   profile: ProfileStatus | null;
   managed_count: number;
-  /** 同站但非 autopt 托管的做种数（死重：不计空间、不触碰，但计入魔力/50 上限）。 */
+  /** 同站但非 autopt 托管（用户自有）的做种数：不计空间、绝不触碰，但计入魔力/50 上限。 */
   nonmanaged_same_site?: number;
   /** 站点基础做种魔力计数上限（m-team=50）。 */
   seed_cap?: number;

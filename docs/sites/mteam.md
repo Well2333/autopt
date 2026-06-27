@@ -1,5 +1,8 @@
 # 站点适配：m-team
 
+> 本文是 **API/适配器集成参考**（端点、字段映射、坑点）。做种魔力公式与选种策略另见
+> [`docs/research/mteam-seeding-bonus.md`](../research/mteam-seeding-bonus.md)。
+
 - **实现**：`crates/site/src/mteam.rs`（`MTeamAdapter`）
 - **Base**：`https://api.m-team.cc`（可经 `SiteConfig.base` 覆盖，旧域 `api.m-team.io`）
 - **认证**：HTTP 头 `x-api-key: <密钥>`。密钥在 m-team 站点「控制台/实验室（API 密钥）」生成。

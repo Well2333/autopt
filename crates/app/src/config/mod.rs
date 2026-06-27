@@ -204,18 +204,15 @@ pub struct DownloaderConfig {
     /// 账号内多下载器加权分配的目标填充率。
     #[serde(default = "default_weight")]
     pub weight: f64,
-    #[serde(default = "default_reserve")]
-    pub reserve_bytes: u64,
-    #[serde(default)]
-    pub buffer_bytes: u64,
     /// 该下载器所在主机的上传带宽（Mbps）；养号偏好向导据此推荐每轮加种数/体积上限。
     #[serde(default)]
     pub upload_mbps: Option<u32>,
-    /// 突发预留：常规加种只填到 `capacity_cap - burst_headroom_bytes`，留出这部分冗余空间；
-    /// 当常规空间被未达 H&R 的旧种占满、无法回收时，每轮最优的那个高价值新种仍可落入此预留，
-    /// 避免白白错过好种子。0=不预留。
+    /// 额外缓存容量（字节）。常规加种始终以 `capacity_cap` 为目标上限；
+    /// 仅当常规空间已满、且现有旧种都未达 H&R 无法回收时，允许临时超出 `capacity_cap`、
+    /// 借用这部分空间先收下一个高价值突发新种，随后的回收会继续清理低价值旧种，
+    /// 把托管总量压回 `capacity_cap` 以内。0=不允许超额。
     #[serde(default)]
-    pub burst_headroom_bytes: u64,
+    pub extra_buffer_bytes: u64,
     /// 回收策略（始终启用其一）：
     /// - `Passive`（仅被动）：只在加种空间不足时以旧换新；
     /// - `Active`（主动，含被动）：定时维持预留 + 加种时以旧换新。
@@ -345,9 +342,6 @@ fn yes() -> bool {
 }
 fn default_weight() -> f64 {
     1.0
-}
-fn default_reserve() -> u64 {
-    10 * 1_073_741_824
 }
 fn default_min_seed() -> i64 {
     3 * 86_400
@@ -585,10 +579,8 @@ mod tests {
                 category: None,
                 management_scope: ManagementScope::default(),
                 weight: 1.0,
-                reserve_bytes: 0,
-                buffer_bytes: 0,
                 upload_mbps: None,
-                burst_headroom_bytes: 0,
+                extra_buffer_bytes: 0,
                 reclaim_strategy: ReclaimStrategy::Passive,
                 paused_on_add: true,
                 enabled: true,

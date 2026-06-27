@@ -34,10 +34,8 @@
       category: null,
       management_scope: { mode: 'by_tag' },
       weight: 1,
-      reserve_bytes: 10 * 1024 ** 3,
-      buffer_bytes: 0,
       upload_mbps: null,
-      burst_headroom_bytes: 0,
+      extra_buffer_bytes: 0,
       reclaim_strategy: 'passive',
       paused_on_add: true,
       enabled: true,
@@ -89,7 +87,7 @@
   function gibInput(bytes: number): number {
     return +(bytes / 1024 ** 3).toFixed(2);
   }
-  function setGib(k: 'reserve_bytes' | 'buffer_bytes' | 'burst_headroom_bytes', gib: number) {
+  function setGib(k: 'extra_buffer_bytes', gib: number) {
     d = { ...d, [k]: Math.round((isNaN(gib) ? 0 : gib) * 1024 ** 3) };
   }
   function applyCap() {
@@ -137,7 +135,7 @@
     </div>
 
     <div class="grid grid-cols-2 gap-3">
-      <Field label="标识 (id)" hint="该账号下唯一。">
+      <Field label="标识 (id)" hint="本下载器的名称，同账号内不可重复；用于日志与分配中区分多个下载器。例：qbit-main。创建后不可改。">
         <input class="field" value={d.id} disabled={isEdit} oninput={(e) => (d = { ...d, id: (e.currentTarget as HTMLInputElement).value })} placeholder="qbit" />
       </Field>
       <Field label="类型 (kind)">
@@ -159,9 +157,9 @@
       </Field>
     </div>
 
-    <!-- capacity & buffers -->
-    <div class="hairline grid gap-3 pt-4 sm:grid-cols-3">
-      <Field label="容量上限 capacity_cap" hint={d.capacity_cap == null ? '最多占用空间；留空=不限。' : `当前 ${fmtBytes(d.capacity_cap)}`}>
+    <!-- 容量上限 + 额外缓存容量 -->
+    <div class="hairline grid gap-3 pt-4 sm:grid-cols-2">
+      <Field label="容量上限 capacity_cap" hint={d.capacity_cap == null ? 'autopt 托管种子的目标占用上限；留空=不限。' : `当前 ${fmtBytes(d.capacity_cap)}`}>
         <div class="flex gap-2">
           <input class="field" type="number" min="0" step="0.1" placeholder="无限制" bind:value={capValue} oninput={applyCap} />
           <select class="field !w-20" bind:value={capUnit} onchange={applyCap}>
@@ -170,21 +168,15 @@
           </select>
         </div>
       </Field>
-      <Field label="预留空间 reserve (GiB)" hint={`预留底线：主动回收维持它，被动回收据它判断是否需腾位。当前 ${fmtBytes(d.reserve_bytes)}`}>
-        <input class="field" type="number" min="0" step="1" value={gibInput(d.reserve_bytes)} oninput={(e) => setGib('reserve_bytes', +(e.currentTarget as HTMLInputElement).value)} />
-      </Field>
-      <Field label="缓冲空间 buffer (GiB)" hint={`主动回收时多删到 reserve+buffer，留更多余量；0=只删到 reserve。当前 ${fmtBytes(d.buffer_bytes)}`}>
-        <input class="field" type="number" min="0" step="1" value={gibInput(d.buffer_bytes)} oninput={(e) => setGib('buffer_bytes', +(e.currentTarget as HTMLInputElement).value)} />
+      <Field label="额外缓存容量 extra buffer (GiB)" hint={`仅当容量已满、且旧种都未达 H&R 无法回收时，允许临时超出上限、借这部分空间先收一个高价值突发新种；之后回收会把托管总量压回上限内。0=不允许超额。当前 ${fmtBytes(d.extra_buffer_bytes)}`}>
+        <input class="field" type="number" min="0" step="1" value={gibInput(d.extra_buffer_bytes)} oninput={(e) => setGib('extra_buffer_bytes', +(e.currentTarget as HTMLInputElement).value)} />
       </Field>
     </div>
 
-    <!-- 带宽 + 突发预留 -->
+    <!-- 上传带宽 -->
     <div class="grid gap-3 sm:grid-cols-2">
       <Field label="上传带宽 upload (Mbps)" hint="该下载器所在主机的上传带宽，养号偏好向导据此推荐每轮加种数/体积上限。">
         <input class="field" type="number" min="0" step="10" placeholder="如 100" value={d.upload_mbps ?? ''} oninput={(e) => (d = { ...d, upload_mbps: (e.currentTarget as HTMLInputElement).value === '' ? null : +(e.currentTarget as HTMLInputElement).value })} />
-      </Field>
-      <Field label="突发预留 burst headroom (GiB)" hint={`常规加种留出的冗余空间：旧种未达 H&R 无法回收、常规空间满时，每轮最优的高价值新种仍可落入此预留，避免错过好种。0=不预留。当前 ${fmtBytes(d.burst_headroom_bytes)}`}>
-        <input class="field" type="number" min="0" step="1" value={gibInput(d.burst_headroom_bytes)} oninput={(e) => setGib('burst_headroom_bytes', +(e.currentTarget as HTMLInputElement).value)} />
       </Field>
     </div>
 
@@ -230,7 +222,7 @@
         {#if d.reclaim_strategy === 'passive'}
           <b>仅被动</b>：只在加种时空间不足，才删「单位空间收益更低」的旧种给更优新种腾位（以旧换新，仅当新种严格更优才换）。不下新种就不触发。
         {:else}
-          <b>主动（含被动）</b>：在被动以旧换新之外，还按回收计划<b>定时巡检</b>，剩余空间低于预留线（reserve）即删低效种维持 headroom。
+          <b>主动（含被动）</b>：在被动以旧换新之外，还按回收计划<b>定时巡检</b>，只要托管总量超出容量上限（如借用过额外缓存后），就删低价值旧种，把总量压回上限以内。
         {/if}
       </p>
       <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">挑哪些种子按账号的「驱逐策略」。是否实际删除由运行模式决定——启用即实际运行；预演请用账号级的「模拟运行测试」。</p>
@@ -243,7 +235,7 @@
       {#if isEdit && onadopt}
         <div class="hairline pt-3">
           <button class="btn btn-ghost btn-xs w-full" onclick={() => onadopt?.()}>接管该下载器内全部现有种子</button>
-          <p class="mt-1 text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">给下载器内尚无 autopt 标签的种子打标签纳管（仅打标签，不修改/删除文件）。</p>
+          <p class="mt-1 text-[0.7rem] leading-snug text-[var(--color-warn)]">⚠ 给下载器内尚无 autopt 标签的现有种子补打标签，纳入 autopt 托管。接管动作本身只加标签、不动文件；但<b>纳管后这些种子会计入容量、并和其他托管种子一样可能被回收策略删除（含文件）</b>。请只对希望交给 autopt 管理的种子使用。</p>
         </div>
       {/if}
     </div>

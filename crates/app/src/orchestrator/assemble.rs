@@ -62,7 +62,7 @@ fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams) -> ManagedV
     }
 }
 
-/// 统计「同站但非 autopt 托管」的种子（死重）：tracker 命中本站、且无 autopt 根标签。
+/// 统计「同站但非 autopt 托管」（用户自有）的种子：tracker 命中本站、且无 autopt 根标签。
 /// 这些种子**绝不**被 autopt 修改/删除、其体积**不计入** autopt 容量；但它们在站点照常
 /// 做种、计入魔力与 50 做种上限，故选种时需把它们算作已占用的做种额度。
 /// 返回 (数量, 总体积字节)。
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn nonmanaged_same_site_counts_only_untagged_same_tracker() {
         let hosts = ["tracker.m-team.cc"];
-        let mut mteam_untagged = dl("a", &[], "/d", 0, 0.0); // 同站、未托管 → 死重
+        let mut mteam_untagged = dl("a", &[], "/d", 0, 0.0); // 同站、未托管（用户自有）
         mteam_untagged.tracker = "https://tracker.m-team.cc/announce?x".into();
         let mut mteam_managed = dl("b", &["autopt"], "/d", 0, 0.0); // 同站、已托管 → 不算
         mteam_managed.tracker = "https://tracker.m-team.cc/announce?y".into();

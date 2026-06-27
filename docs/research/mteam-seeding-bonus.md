@@ -2,6 +2,7 @@
 
 > 来源：m-team 官方 wiki《官方種子魔力獎勵公式》(`/zh-tw/official-torrent-bonus`，
 > 2026-06-10 由 Mib 更新)。本文是 autopt 选种/评分算法的依据；公式以官方为准。
+> API/适配器集成（端点、字段映射）另见 [`docs/sites/mteam.md`](../sites/mteam.md)。
 
 ## 1. 每小时做种魔力总公式
 
@@ -80,19 +81,19 @@ $$P = \sqrt{\;\sum_{j \in \text{官方}} \left(1 - 10^{-T_j/T_0}\right)\left(1 +
 | 稀缺因子 | `scoring::rarity(N)=1+√2·10^(-(N-1)/6)` | 与官方一致 |
 | 基础做种值单项 | `bonus_parts().0 = S·rarity` | 线性体积 |
 | 官方加成单项 | `bonus_parts().1 = K·S^1.5·rarity`（官方种子）| `OFFICIAL_K=0.5` |
-| 50 做种上限 | `candidate_score(base_saturated)`：同站做种(含非托管死重)≥50 时折扣非官方基础项 | 见 [非托管死重](#8) |
+| 50 做种上限 | `candidate_score(base_saturated)`：同站做种(含非托管同站种子)≥50 时折扣非官方基础项 | 见 [非托管同站种子](#8) |
 | 时间因子 | 略去（长期做种视为饱和=1） | 选种用稳态价值 |
 | 上传量预期 | `sat(leechers,8)·折扣倍数` | 新种无实际速率，用 leechers 作需求代理 |
 | 官方识别 | `mteam.rs`：`status.pickType=="official"` 或标签含「官方」 | 尽力而为 |
 
-## 8. 非托管同站种子（「死重」）与 50 上限
+## 8. 非托管同站种子与 50 上限
 
 用户自行下载、不归 autopt 托管的**同站**种子（按 tracker `tracker.m-team.cc` 识别）也在站点做种、
 占用基础做种的 50 名额、产生魔力。autopt：
 
 - **绝不**修改/删除它们、其体积**不计入** autopt 容量上限；
 - 但把它们**计入** 50 做种上限的饱和判定（`nonmanaged_same_site()` 统计数量）；
-- 同站做种总数（托管+死重）≥50 → `base_saturated=true` → 选种转向官方/高上传种子。
+- 同站做种总数（托管 + 非托管）≥50 → `base_saturated=true` → 选种转向官方/高上传种子。
 
 ## 9. 参考
 
