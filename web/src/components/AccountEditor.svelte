@@ -178,16 +178,22 @@
     applying = true;
     try {
       const rec = await api.recommendRules(account.id, account.objective, uploadMbps);
-      // 评分(objective/eviction/max_add)+带宽 即时保存；规则填入草稿（需点「保存规则」生效）
+      const admission = structuredClone(rec.admission_rules) as RuleSet;
+      // 应用即自动保存：评分(objective/eviction/max_add)+带宽+准入规则 一并落库。
       patch({
         objective: rec.objective,
         eviction: rec.eviction,
         max_add_per_cycle: rec.max_add_per_cycle,
         upload_mbps: uploadMbps,
+        admission_rules: admission,
+        retention_rules: draft.retention,
       });
-      draft = { admission: structuredClone(rec.admission_rules) as RuleSet, retention: draft.retention };
+      // 同步规则草稿为「已保存」态（与账号一致），避免又提示未保存
+      draft = { admission, retention: draft.retention };
+      syncedSig = rulesSig(admission, draft.retention);
+      const ok = await onsavenow();
       recNote = rec.note;
-      toasts.ok('已应用推荐：评分已保存；准入规则已填入草稿，去「高级·自定义规则」里点保存生效');
+      if (ok) toasts.ok('已应用并自动保存推荐配置（准入规则 + 评分）');
     } catch (e) {
       toasts.err(e instanceof ApiError ? e.body || e.message : '获取推荐失败');
     } finally {
