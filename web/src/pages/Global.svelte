@@ -73,6 +73,20 @@
       probing = false;
     }
   }
+  let testing = $state(false);
+  let testMsg = $state<string | null>(null);
+  async function sendTest() {
+    if (testing) return;
+    testing = true; testMsg = null;
+    try {
+      const r = await api.telemetryTest();
+      testMsg = r.ok ? `已发送测试事件到 ${r.endpoint}（去 PostHog 项目里确认收到）` : `失败：${r.error ?? '未知'}`;
+    } catch (e) {
+      testMsg = '失败：' + (e instanceof Error ? e.message : '请求错误');
+    } finally {
+      testing = false;
+    }
+  }
 
   // ---- 数据分级刷新（高级）----
   const REFRESH_DEFAULTS: RefreshConfig = {
@@ -272,8 +286,18 @@
                 {/if}
               </div>
 
+              <div class="rounded-lg border border-[var(--color-line)] p-3.5">
+                <div class="flex items-center justify-between">
+                  <div class="text-sm font-semibold">上报自检</div>
+                  <button class="btn btn-ghost btn-xs" disabled={testing} onclick={sendTest}>{testing ? '发送中…' : '发送测试事件'}</button>
+                </div>
+                <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">向当前应选区发送一条合成测试事件，验证 key/网络是否打通（需构建/运行时已注入 PostHog 写入 key）。</p>
+                {#if testMsg}<p class="mt-2 text-xs text-[var(--color-ink-dim)]">{testMsg}</p>{/if}
+              </div>
+
               <p class="text-[0.7rem] text-[var(--color-ink-faint)]">
-                说明：实际上报与「云端参数拉取」尚未接通（需先建好两个 PostHog 项目并填入写入 key）；当前仅可做可达性自检。
+                说明：写入 key 通过环境变量注入（<code class="num">AUTOPT_POSTHOG_US_KEY</code> / <code class="num">AUTOPT_POSTHOG_EU_KEY</code>），<b>不写进源码</b>。
+                开启后每约 6 小时把本地新观测样本批量上报；「云端参数拉取并应用」待积累足量数据、离线分析出参数后再接。
               </p>
             </div>
           {/if}

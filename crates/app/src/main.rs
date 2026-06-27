@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     orch.clone().spawn();
     cache::spawn(state.clone());
     observe::spawn(state.clone());
+    telemetry::spawn_uploader(state.clone());
     notify_manager::spawn(state.clone());
     notify_manager::spawn_summary(state.clone());
     state.log("info", "autopt 启动完成");

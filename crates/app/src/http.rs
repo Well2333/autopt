@@ -54,6 +54,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/notifications/telegram/pair/status/:sid", get(pair_status))
         .route("/api/notifications/telegram/tunnel", get(tunnel_status).post(create_tunnel_ep))
         .route("/api/telemetry/probe", get(telemetry_probe))
+        .route("/api/telemetry/test", post(telemetry_test))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -138,6 +139,14 @@ async fn telemetry_probe(State(st): State<AppState>) -> R<Json<Value>> {
     let probes = crate::telemetry::probe(proxy.as_deref()).await;
     let best = crate::telemetry::pick_best(&probes);
     Ok(Json(json!({ "probes": probes, "best": best })))
+}
+
+/// 发送一条合成测试事件，验证遥测上报是否打通（需已注入 PostHog key）。
+async fn telemetry_test(State(st): State<AppState>) -> R<Json<Value>> {
+    match crate::telemetry::send_test(&st).await {
+        Ok(base) => Ok(Json(json!({ "ok": true, "endpoint": base }))),
+        Err(e) => Ok(Json(json!({ "ok": false, "error": e }))),
+    }
 }
 
 async fn torrents(State(st): State<AppState>) -> R<Json<Value>> {

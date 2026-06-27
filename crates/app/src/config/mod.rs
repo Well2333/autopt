@@ -490,6 +490,34 @@ pub struct AuditEvent {
     pub detail: String,
 }
 
+/// 一条逐种观测样本（遥测上报读取用）。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ObsTorrentRow {
+    pub ts: i64,
+    pub account: String,
+    pub tid: String,
+    pub size_bytes: i64,
+    pub seeders: i64,
+    pub leechers: i64,
+    pub discount: String,
+    pub free_remaining: i64,
+    pub official: bool,
+    pub uploaded: i64,
+    pub seeding_secs: i64,
+    pub upspeed: i64,
+}
+
+/// 生成 128bit 随机十六进制 id（用系统熵，不引入额外依赖；仅作匿名分组用，非安全用途）。
+fn random_hex_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut s = String::with_capacity(32);
+    for _ in 0..2 {
+        let h = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        s.push_str(&format!("{h:016x}"));
+    }
+    s
+}
+
 #[derive(Clone)]
 pub struct ConfigStore {
     pool: SqlitePool,
@@ -628,6 +656,40 @@ impl ConfigStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 取 `ts` 之后的逐种观测样本（遥测上报用，limit 防一次过多）。
+    pub async fn obs_torrent_since(&self, ts: i64, limit: i64) -> Vec<ObsTorrentRow> {
+        sqlx::query_as::<_, ObsTorrentRow>(
+            "SELECT ts,account,tid,size_bytes,seeders,leechers,discount,free_remaining,official,\
+             uploaded,seeding_secs,upspeed FROM obs_torrent WHERE ts > ? ORDER BY ts ASC LIMIT ?",
+        )
+        .bind(ts)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default()
+    }
+
+    /// 取（不存在则生成并持久化）匿名安装 id——仅用于把同一安装的遥测事件归组，绝不含身份信息。
+    pub async fn get_or_create_anon_id(&self) -> String {
+        if let Ok(Some((v,))) =
+            sqlx::query_as::<_, (String,)>("SELECT value FROM kv WHERE key='telemetry_anon_id'")
+                .fetch_optional(&self.pool)
+                .await
+        {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+        let id = random_hex_id();
+        let _ = sqlx::query(
+            "INSERT INTO kv(key,value) VALUES('telemetry_anon_id',?1) ON CONFLICT(key) DO NOTHING",
+        )
+        .bind(&id)
+        .execute(&self.pool)
+        .await;
+        id
     }
 
     /// 观测样本累计条数（torrent + account），用于 UI/诊断展示。

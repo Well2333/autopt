@@ -99,6 +99,8 @@ export const api = {
 
   // ===== telemetry reachability probe (no data sent) =====
   telemetryProbe: () => req<TelemetryProbeResult>(`/telemetry/probe`),
+  // ===== telemetry: send one synthetic test event =====
+  telemetryTest: () => req<{ ok: boolean; endpoint?: string; error?: string }>(`/telemetry/test`, { method: 'POST' }),
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>
