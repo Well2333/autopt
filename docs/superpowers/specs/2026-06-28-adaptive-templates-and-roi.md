@@ -1,97 +1,136 @@
-# 自适应规则模板 + 逐种 ROI 学习闭环（设计）
+# 选种算法优化 + 一次性遥测数据 schema（实机重研版）
 
-> 日期：2026-06-28　分支：feat/mvp
-> 背景：用户指出「应用推荐」的规则模板只是套固定 GB 预设，忽略下载器真实空间/带宽与 m-team 机制，
-> 毫无意义。要求结合「下载器情况（上下带宽、可用空间、冗余缓存）+ m-team 机制 + 历史数据」重设计。
-> 用户决策：① 新建逐种 ROI 追踪；② 模板用「自适应 rhai 表达式」承载真实状态阈值。
-> 沟通约定：应用推荐无需用户看懂每个细节，讲清大致逻辑即可。
+> 日期：2026-06-28（基于实机 m-team API 返回 + 下载器字段重新研究后**完全重写**）
+> 分支：feat/mvp
+> 取代此前的「自适应模板/ROI 闭环」草案。核心结论：
+> ① 现在用启发式（rhai/规则 + 评分）做选种，**先优化、先跑**；
+> ② 同时在本地**一次性、周全地**采集数据（发布后几乎无法再改字段），积累一段时间；
+> ③ 之后离线大数据分析 → 产出「云端参数」下发给 opt-in 用户（见
+> `[[posthog-telemetry-keys]]`、`[[telemetry-dev-tooling-and-schema]]`）。
+> **取数工具只属开发者，绝不进软件。**
 
-## 总体逻辑（给用户的「大致逻辑」）
+---
 
-推荐规则不再写死「体积 ≤ 80GB」这类常数，而是写成**引用实时状态的表达式**，每次扫描按
-当下的下载器空间/带宽/free 窗口自动判定；同时系统持续记录每个托管种的**真实上传产出**
-（魔力按公式估算并用账号实际增量校准），把高产特征喂回评分、把低产种子优先回收。
-严格度滑条只调「选择性」（要多热门/多大/多稀有、每轮加几个），不再决定死数字。
+## 0. 实机研究：m-team 单种实际返回字段（2026-06-28 实测）
 
-## A. 自适应模板（运行态注入 + rhai）
+`POST /api/torrent/search` 每个种子（顶层 + `status` 子对象）实际含：
 
-### A1 运行态上下文注入
-扫描候选求规则时，把每账号聚合的下载器真实状态合并进候选 JSON 再 evaluate：
-- `headroom_gb` = Σ max(0, capacity_cap − 托管已用) + extra_buffer_bytes（可用头寸，GB）
-- `free_gb` = Σ free_space（GB）
-- `cap_gb` = Σ capacity_cap（GB）
-- `dl_mbs` = Σ 下载限速（MB/s，字节制；0=未知/不限）
-- `concurrency` = 当前正在下载的种子数（free 窗口竞争估算）
+**顶层**：`id, createdDate, lastModifiedDate, name, smallDescr, imdb, imdbRating, douban,
+doubanRating, dmmCode, author, category(数字码), source, medium, standard, videoCodec,
+audioCodec, team, processing, countries[], numfiles, size, labels, labelsNew[], msUp,
+anonymous, infoHash(下载后才有), hasChineseSubtitle, collection, inRss, canVote, imageList[]`。
 
-注入对 dry-run 也生效；状态未知时给**安全默认**（headroom/free 取大值、dl_mbs=0=不约束），
-保证 rhai 不因缺变量报错。集中在 `RuntimeCtx{..}` + `enrich_ctx(v,&rt)`。
+**status**：`pickType(normal/official…), toppingLevel, toppingEndTime, discount(FREE/…),
+discountEndTime, timesCompleted(累计完成数), comments, views, hits, support, oppose,
+status, seeders, leechers, banned, visible, promotionRule, mallSingleFree,
+lastAction, lastSeederAction`。
 
-### A2 模板表达式（recommend() 产 rhai 规则）
-严格度 `s∈[0,1]` 烘焙为常数 L/S/小时/比例；空间与带宽留作实时变量：
+**关键新信号（此前没用到）**：
+- `timesCompleted`：累计下载完成数 = **已被证明的需求/热度**（比瞬时 leechers 更稳）。
+- `msUp`：**单种上传/做种加成倍率**（直接影响魔力产出；实测值 "10"，**量纲未确证** → 先采集别硬编）。
+- `views/hits/comments/support/oppose`：站内关注度（潜在需求先行指标）。
+- `toppingLevel/toppingEndTime`：置顶（曝光高→更多 leechers）。
+- `imdbRating/doubanRating`：外部口碑（热度代理）。
+- `lastAction/lastSeederAction`：活跃度新鲜度。
+- `numfiles/source/medium/standard/videoCodec/audioCodec/team/category/countries/hasChineseSubtitle`：
+  内容类型与制作属性（不同类型的上传/魔力表现可能差异大）。
 
-- **刷上行**（吃上传=要有人下、能在 free 窗口内下完、别占满盘）：
-  `is_free && free_remaining_secs > <Hh>*3600 && leechers >= <L>
-   && size_gb <= headroom_gb * <fUp>
-   && (dl_mbs <= 0 || size_gb <= dl_mbs * free_remaining_secs / 1024.0 * 0.7 / (concurrency + 1.0))`
-  - `<L>` 1..12、`<Hh>` 1..24、`<fUp>` 0.30..0.03（严格→更小）。
-- **刷魔力**（魔力∝体积×稀有×时间，仅前 50 名计入）：偏好**大 + 冷门**：
-  `is_free && free_remaining_secs > <Hh>*3600
-   && size_gb >= <Mmin> && seeders <= <S>
-   && size_gb <= headroom_gb * <fBn>`
-  - `<Mmin>` 1..30GB、`<S>`（做种人数上限，稀有度）从 ~∞(宽松) 收到小值(严格)、`<fBn>` 0.45..0.10。
-  - 官种走独立无上限池：评分阶段加权，不在准入里硬筛。
+下载器侧每种可得：`uploaded(累计上传), ratio, upspeed(当前), seeding_time, progress, state, size`。
+环境/账号侧：上/下行限速、可用空间、capacity_cap、并发下载数、托管数、同站非托管数、50 槽占用、
+当前策略(objective/upload_share/strictness)、该种**准入归类**(刷上行/刷魔力)。
 
-`max_add_per_cycle` 由**下行带宽**决定（已改），并受 free_gb 头寸再夹一层。
+---
 
-## ⚠️ 方向修订（2026-06-28，用户进一步指示）
+## 1. 启发式算法优化（现在做，rhai/规则 + 评分）
 
-放弃「本地立刻建 ROI 机器学习闭环」，改为**长期数据驱动**：
+原则：准入模板做「粗筛」、评分做「精排」、回收与添加独立、运行态门控（带宽/空间/饱和/50 槽）实时。
+基于 §0 的优化点（保守、可解释；不确定量纲的 msUp 只采集不硬编）：
 
-1. **上行核心变量修正**：刷上行主要看**做种人数(seeders)+下载人数(leechers)**的此消彼长
-   （非体积/带宽为主）。已实现：`scoring::swarm_competition = 1/(1+seeders/10)` 进 candidate_score。
-   魔力相关变量**尚不明确**，需靠数据积累后分析。
-2. **先本地长期记录**：已实现 `observe.rs` + `obs_torrent`/`obs_account` 表，每小时快照群体+实测产出。
-3. **可选匿名遥测 + 云端调参（待定/需确认平台与数据范围）**：
-   - 愿意分享的用户：opt-in 把**匿名化、非隐私**特征上报到免费分析平台；可从云端拉取经长期
-     分析调教后的**参数组合**。
-   - 不愿分享的用户：继续用**当前简单固定权重**（默认）。
-   - **平台定为 PostHog Cloud**（用户无自托管资源 → 选成熟托管免费档）：免费 100 万事件/月、内置
-     SQL 分析 + 导出、**特征开关/远程配置同档免费**可直接做「云端参数下发」。
-   - **双区择优**（用户定）：EU + US 各建一个项目，客户端按可达性/延迟择优上报与拉参；分析离线合并两项目。
-   - **遥测走已配置代理**（network scope `telemetry`），便于大陆经代理稳定收发。
-   - **不变量**：默认关闭，未 opt-in 绝不外发；上报前剔除一切隐私（站点用户名/IP/凭据/种子名）。
+### 1.1 准入模板（`recommend.rs`，按 strictness 生成）
+- **刷上行**（吃上传：要有人下、且能在 free 窗口内下完——可下完性交实时门控）：
+  - 规则 A「当前有人下」：`is_free && free_remaining>Hh && leechers>=L && size<=up_size`
+  - 规则 B「已证明热门」：`is_free && free_remaining>Hh && timesCompleted>=C && size<=up_size`
+    （任一命中即准入——抓住"此刻 leechers 少但历史很热"的种子）
+  - L 1→12、C ~2000→50（越严格门槛越高）、Hh 1→24、up_size = cap 头寸×(0.30→0.03)。
+- **刷魔力**（魔力∝体积×稀有×msUp×官方，仅前 50 计入）：偏好**大 + 冷门**：
+  - `is_free && free_remaining>Hh && size>=bn_min && size<=bn_size && seeders<=S`
+  - bn_min 1→30GB、S（稀有度上限）∞→收紧、bn_size = cap 头寸×0.40（夹 30..300）。
+- 每轮加种数 = **下行带宽**决定（已实现），再受可用空间头寸夹一层。
 
-   **已实现（基础）**：`config::TelemetryConfig{enabled=false,region="auto"}` + `ProxyScopes.telemetry`；
-   `telemetry.rs`（双区端点 + `probe()` 可达性自检 + `pick_best()` 择优，仅 HTTP 探测、不外发数据）；
-   `GET /api/telemetry/probe`；「全局」页「匿名遥测与云端调参（实验）」折叠区（opt-in 开关默认关 +
-   区域偏好 + 「测试可达性」按钮 + 数据范围说明）。
-   **待接（需先建好 2 个 PostHog 项目、拿到写入 key）**：`/batch/` 事件上报（匿名特征、按周期批量）、
-   `/flags/` 云端参数拉取与应用、随 observe 采样触发上报。
+### 1.2 评分（`scoring.rs`，精排）
+- 刷上行价值：`leechers`（当前需求）× `swarm_competition=1/(1+seeders/10)`（做种竞争）× 折扣倍数。已实现。
+- 魔力价值：维持 `size×rarity(seeders)+官方 S^1.5`；**msUp 暂只采集**（量纲未定，待数据定标后再纳入）。
+- 回收：上行维度用实测 `up_rate/upspeed`，魔力维度用估算；双排行取低移除。已实现，不变。
+- `timesCompleted` 的对数热度项进评分，**随 P2 给 ManagedView 扩字段时一并加入**（避免现在为单字段
+  改动全部构造点）。准入阶段已用 `completed`（见 §1.1 规则 B），核心收益已落地。
 
-下面 B 节为「原 ROI 闭环」设计，保留作参考，实际按上面修订执行（评分/回收用简单权重，
-学习交给离线分析+云端）。
+> msUp/外部评分/置顶等「不确定如何加权」的信号：**现在一律只进数据采集**，靠后续分析定权重，
+> 避免拍脑袋硬编。
 
-## B.（原案·参考）逐种 ROI 追踪 + 反馈闭环
+---
 
-### B1 采样与存储
-新表 `torrent_roi(account, tid, hash, size, first_seen, last_ts, last_uploaded,
-up_rate_bps, est_bonus_rate, category, leechers0, seeders0)`。
-后台采样（复用分级刷新 T3/独立低频）：读各托管种 `uploaded`/`seeding_time` →
-`up_rate = Δuploaded / Δt`；`up_value = uploaded / (size_gb * seeding_day)` 类性价比。
-魔力：按 `estimate_bonus_rate` 估每种速率；账号 `bonus` 实际增量 / Σ估算 → 求**校准系数**，
-回乘修正估算（让模型贴近真实账号魔力增长）。
+## 2. 一次性遥测数据 schema（周全设计；发布后基本不可改）
 
-### B2 反馈（评分加权 + 回收优先）
-- **回收**：`select_reclaim` 的上行维度由「当前 upspeed」升级为**实测 up_rate/up_value**
-  （历史真实产出），低者优先删；魔力维度用校准后的估算。
-- **评分（选种）**：候选无自身历史 → 按**特征桶**（体积带 × 做种人数带 × 分类）聚合历史 up_value，
-  作为 `candidate_score` 的一个乘子，偏向历史高产特征。冷启动（无桶数据）退化为现有评分。
+事件 `obs_torrent`（每条种子一个 event，即时上报、失败顺延；详见 §3）。属性分五组，**全部采集**：
 
-## 范围与阶段
-- Phase A（本次）：运行态注入 + rhai 自适应模板 + recommend 重写 + 单测 + 浏览器核查。
-- Phase B（随后）：ROI 表 + 采样 + 校准 + 回收/评分接入 + 单测。
+### 2.1 标识/分组（匿名）
+`ts`(采样 unix)、`acct_h`/`tid_h`(加盐哈希)、`region`(eu/us)、`app_ver`。
 
-## 不变量 / 安全
+### 2.2 种子静态属性（站点侧）
+`size_bytes`、`numfiles`、`category`、`source`、`medium`、`standard`、`video_codec`、`audio_codec`、
+`team`、`countries`(数组→拼字符串)、`has_chinese_subtitle`、`age_secs`(now-createdDate)、
+`imdb_present`/`imdb_rating`、`douban_present`/`douban_rating`、`official`(pickType)、`topping_level`。
+
+### 2.3 促销/折扣（成本与魔力）
+`discount`(FREE/2XFREE/…)、`free_remaining_secs`、`ms_up`(原始值)、`mall_single_free`、`promotion_rule`。
+
+### 2.4 群体/需求（核心）
+`seeders`、`leechers`、`times_completed`、`views`、`hits`、`comments`、`support`、`oppose`、
+`last_action_age`、`last_seeder_action_age`。
+
+### 2.5 实测产出（下载器侧，随时间）
+`uploaded`(累计)、`up_rate_bps`(uploaded/seeding_secs)、`upspeed`(当前)、`ratio`、`progress`、
+`seeding_secs`、`held_secs`(我方持有时长)。
+
+### 2.6 环境/策略上下文（用于归一与「策略有效性」分析）
+`dl_limit_bps`、`up_limit_bps`、`free_space_bytes`、`capacity_cap_bytes`、`used_bytes`、
+`concurrency`(在下载数)、`managed_count`、`nonmanaged_same_site`、`seed_cap`(50)、
+`up_ema_bps`(平滑上行)、`sat_pct`(饱和阈值)、`objective`、`upload_share`、`strictness`、
+`admitted_as`(upload/bonus/none)。
+
+**为何如此全**：上传/魔力的真实产出受「带宽、空间、并发、50 槽、当时策略」强烈调制；只有把这些上下文
+一并记下，离线分析才能把「种子特征→产出」与「我方环境→产出」解耦，学到可迁移的参数。缺任一组都可能
+让历史数据无法用于某类分析，而**后期补不回来**。
+
+### 2.7 账号级快照 `obs_account`（魔力反推）
+`ts, acct_h, uploaded, downloaded, bonus, bonus_per_hour(增量/Δt), managed, seed_slots_used,
+nonmanaged, region, app_ver`。魔力是账号级、不按种归属 → 靠**增量 + 当时在做种集合**离线归因。
+
+### 2.8 本地存储
+本地 SQLite（已有 `obs_torrent`/`obs_account`）扩列承载以上全部字段；本地长期留存（即便不 opt-in
+也本地记，供本机自适应的未来可能）。上报只在 opt-in 时进行。
+
+---
+
+## 3. 上报与云端参数（机制已就位）
+- **即时上报**：观测采样写完本轮即发 `/batch/`（每条 1 event），失败则水位不前、整批顺延（抗抖动）。已实现。
+- **拉参资格** = 最近 3 天内有有效上报（person 属性 `last_upload` + 服务端 flag 门槛），非开关。已实现。
+- **同意弹窗**：未决定用户初次访问征询。已实现。
+- **云端参数应用**（待数据足量后）：离线分析产出参数组（评分权重、swarm_k、各信号系数、msUp 定标、
+  分类型策略…）→ PostHog flag/remote-config 下发 → opt-in 且有资格者拉取应用；其余用内置固定权重。
+- **取数**：开发者本地用 Personal API Key 拉 US/EU 两项目合并分析（**工具不进软件**）。
+
+---
+
+## 4. 不变量 / 安全
 - m-team API Key 不外泄、不过量调用；非托管同站种子绝不动。
-- 运行态缺失给安全默认，rhai 不报错；模板对空下载器仍可用。
-- 回收仍受保护标签 + H&R 约束（§retention/§hnr 不变）。
+- 遥测默认关、未 opt-in 绝不外发；上报剔除一切隐私（站点用户名/IP/凭据/种子名/原始 tid→哈希）。
+- 写入 key 走环境变量、取数 Personal Key 仅开发者本地（gitignored）；源码零 key。
+- 回收仍受保护标签 + H&R 约束。
+
+## 5. 阶段
+- **P1（本次）**：实机研究 ✓；优化 rhai/规则模板（proven-demand `completed` 第二条规则 + 魔力稀有度
+  `seeders` 上限）✓。
+- **P2（确认 §2 schema 后）**：把 §2 全字段落进 m-team 解析 → SiteInfo/ManagedView 扩展 →
+  obs_torrent/obs_account 扩列 → 遥测事件属性扩展；并把 `timesCompleted` 热度项加入评分。**一次成型**。
+- **P3（数据足量后）**：离线分析 → 云端参数下发与应用。

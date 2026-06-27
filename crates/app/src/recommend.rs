@@ -55,35 +55,43 @@ fn mteam(download_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation 
     let cap = if capacity_gb > 1.0 { capacity_gb } else { 500.0 };
     let s = (strictness.min(100) as f64) / 100.0; // 0..1，越大越严格
 
-    // 刷上行：越严格→要求下载人数更多、free 窗口更长、体积更收紧（高需求快周转）。
-    // 各维度都拉开大跨度，让最宽松与最严格明显不同。
+    // 刷上行：越严格→要求需求更多、free 窗口更长、体积更收紧（高需求快周转）。
+    // 需求用「当前 leechers」或「已证明热门 timesCompleted」二者之一（任一命中即准入）——
+    // 抓住"此刻 leechers 少但历史很热"的种子（实机研究：timesCompleted 是更稳的需求信号）。
     let up_leechers = 1 + (s * 11.0).round() as i64; // 1..12（严格=很热门）
+    let up_completed = 50 + (s * 1950.0).round() as i64; // 50..2000（严格=要更"被证明"过）
     let up_free_h = 1 + (s * 23.0).round() as i64; // 1..24h（严格=刚放免费、剩余久）
     let up_size = (cap * (0.30 - s * 0.27)).clamp(4.0, 200.0); // 严格→更小：~cap*0.30→cap*0.03
+    let upload_base = |demand: Condition| {
+        vec![
+            c("is_free", Op::Eq, json!("true")),
+            c("free_remaining_secs", Op::Gt, json!((up_free_h * H).to_string())),
+            demand,
+            c("size_gb", Op::Le, json!(fmt(up_size))),
+        ]
+    };
     let upload_rules = RuleSet {
-        rules: vec![rule(
-            "刷上行：有人下载的免费种",
-            vec![
-                c("is_free", Op::Eq, json!("true")),
-                c("free_remaining_secs", Op::Gt, json!((up_free_h * H).to_string())),
-                c("leechers", Op::Ge, json!(up_leechers.to_string())),
-                c("size_gb", Op::Le, json!(fmt(up_size))),
-            ],
-        )],
+        rules: vec![
+            rule("刷上行：当前有人下载的免费种", upload_base(c("leechers", Op::Ge, json!(up_leechers.to_string())))),
+            rule("刷上行：已证明热门的免费种", upload_base(c("completed", Op::Ge, json!(up_completed.to_string())))),
+        ],
     };
 
-    // 刷魔力：越严格→体积下限更大（大冷门高性价比）、free 窗口更长；非超大、冷门由评分挑。
+    // 刷魔力：魔力∝体积×稀有度×msUp×官方（仅前 50 计入）→ 偏好**大 + 冷门**。
+    // 越严格→体积下限更大、做种数上限更低（更稀有）、free 窗口更长。
     let bn_min = 1.0 + s * 29.0; // 1..30 GB（严格=只要大种）
+    let bn_seeders = (50.0 - s * 45.0).round() as i64; // 50..5（严格=要更冷门=魔力倍率更高）
     let bn_free_h = 1 + (s * 23.0).round() as i64; // 1..24h
     let bn_size = (cap * 0.40).clamp(30.0, 300.0);
     let bonus_rules = RuleSet {
         rules: vec![rule(
-            "刷魔力：免费、非超大体积",
+            "刷魔力：免费、大体积、冷门",
             vec![
                 c("is_free", Op::Eq, json!("true")),
                 c("free_remaining_secs", Op::Gt, json!((bn_free_h * H).to_string())),
                 c("size_gb", Op::Ge, json!(fmt(bn_min))),
                 c("size_gb", Op::Le, json!(fmt(bn_size))),
+                c("seeders", Op::Le, json!(bn_seeders.to_string())),
             ],
         )],
     };
@@ -97,10 +105,11 @@ fn mteam(download_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation 
         bonus_rules,
         max_add_per_cycle: max_add,
         note: format!(
-            "已生成两套规则（严格度「{}」{:.0}%）：刷上行(免费·下载≥{}人·体积≤{:.0}GB)、\
-             刷魔力(免费·体积{:.0}–{:.0}GB)；每轮最多加 {} 个（按下行带宽 {} MB/s）。\
+            "已生成两套规则（严格度「{}」{:.0}%）：刷上行(免费·下载≥{}人 或 历史完成≥{}·体积≤{:.0}GB)、\
+             刷魔力(免费·体积{:.0}–{:.0}GB·做种≤{}=冷门)；每轮最多加 {} 个（按下行带宽 {} MB/s）。\
              越严格→质量更高但数量更少。用「配额滑动条」决定两类各占多少。",
-            strictness_label(s), s * 100.0, up_leechers, up_size, bn_min, bn_size, max_add, download_mbs
+            strictness_label(s), s * 100.0, up_leechers, up_completed, up_size, bn_min, bn_size,
+            bn_seeders, max_add, download_mbs
         ),
     }
 }
@@ -116,10 +125,26 @@ mod tests {
     #[test]
     fn produces_both_rule_sets() {
         let r = recommend("mteam", 100, 1024.0, 50);
-        assert_eq!(r.upload_rules.rules.len(), 1);
+        // 刷上行两条：当前有人下 / 已证明热门（任一命中即准入）。
+        assert_eq!(r.upload_rules.rules.len(), 2);
         assert_eq!(r.bonus_rules.rules.len(), 1);
         assert!(!r.upload_rules.rules[0].conditions.is_empty());
         assert!(!r.bonus_rules.rules[0].conditions.is_empty());
+        // 已证明热门规则用 completed 门槛。
+        assert!(r.upload_rules.rules[1].conditions.iter().any(|c| c.field == "completed"));
+        // 魔力规则含稀有度（做种数上限）。
+        assert!(r.bonus_rules.rules[0].conditions.iter().any(|c| c.field == "seeders"));
+    }
+
+    #[test]
+    fn proven_hot_torrent_admitted_even_with_few_leechers() {
+        // 此刻 leechers 少，但历史完成数高 → 仍应被「已证明热门」规则准入。
+        let cand = json!({
+            "is_free": true, "size_gb": 15.0, "seeders": 8, "leechers": 0,
+            "completed": 5000, "free_remaining_secs": 100_000, "official": false
+        });
+        let r = recommend("mteam", 50, 1024.0, 50);
+        assert!(r.upload_rules.evaluate(&cand).matched, "{}", r.upload_rules.evaluate(&cand).reason);
     }
 
     #[test]
