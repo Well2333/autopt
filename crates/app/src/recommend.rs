@@ -27,12 +27,14 @@ fn rule(name: &str, conds: Vec<Condition>) -> Rule {
 const H: i64 = 3600;
 
 /// 入口：按站点类型分派（目前 m-team；未知站点回退 m-team 模板）。
-/// `upload_mbs`：上传带宽（MB/s，字节制，与 qBit KiB/s 对齐；非 Mbps 比特）。
+/// `download_mbs`：下载带宽（MB/s，字节制，与 qBit KiB/s 对齐；非 Mbps 比特）。
+///   决定「每轮加种数」——加种=要把种子下载下来，受下行带宽约束；上行带宽不影响加几个
+///   （上行饱和另有独立门控，见 orchestrator）。
 /// `strictness`：筛选严格度 0–100（0=宽松/数量多·质量散，100=严格/质量高·数量少）。
-pub fn recommend(site_kind: &str, upload_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
+pub fn recommend(site_kind: &str, download_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
     // 目前仅 m-team；未知站点也回退 m-team 模板。
     let _ = site_kind;
-    mteam(upload_mbs, capacity_gb, strictness)
+    mteam(download_mbs, capacity_gb, strictness)
 }
 
 /// 严格度档位描述（仅用于说明文案）。
@@ -47,15 +49,17 @@ fn strictness_label(s: f64) -> &'static str {
 }
 
 /// m-team 双模板。`capacity_gb` 为该账号下载器容量上限合计（GB），<=0 时给个保底。
+/// `download_mbs` 为下行带宽（决定每轮加种数）。
 /// `strictness` 0–100：越严格，门槛越高（需求人数更多、free 窗口更长、体积带更窄、每轮更少）。
-fn mteam(upload_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
+fn mteam(download_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
     let cap = if capacity_gb > 1.0 { capacity_gb } else { 500.0 };
     let s = (strictness.min(100) as f64) / 100.0; // 0..1，越大越严格
 
     // 刷上行：越严格→要求下载人数更多、free 窗口更长、体积更收紧（高需求快周转）。
-    let up_leechers = 1 + (s * 4.0).round() as i64; // 1..5
-    let up_free_h = 6 + (s * 18.0).round() as i64; // 6..24h
-    let up_size = (cap * (0.15 - s * 0.08)).clamp(8.0, 80.0); // 严格→更小
+    // 各维度都拉开大跨度，让最宽松与最严格明显不同。
+    let up_leechers = 1 + (s * 11.0).round() as i64; // 1..12（严格=很热门）
+    let up_free_h = 1 + (s * 23.0).round() as i64; // 1..24h（严格=刚放免费、剩余久）
+    let up_size = (cap * (0.30 - s * 0.27)).clamp(4.0, 200.0); // 严格→更小：~cap*0.30→cap*0.03
     let upload_rules = RuleSet {
         rules: vec![rule(
             "刷上行：有人下载的免费种",
@@ -69,8 +73,8 @@ fn mteam(upload_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
     };
 
     // 刷魔力：越严格→体积下限更大（大冷门高性价比）、free 窗口更长；非超大、冷门由评分挑。
-    let bn_min = 2.0 + s * 8.0; // 2..10 GB
-    let bn_free_h = 6 + (s * 18.0).round() as i64; // 6..24h
+    let bn_min = 1.0 + s * 29.0; // 1..30 GB（严格=只要大种）
+    let bn_free_h = 1 + (s * 23.0).round() as i64; // 1..24h
     let bn_size = (cap * 0.40).clamp(30.0, 300.0);
     let bonus_rules = RuleSet {
         rules: vec![rule(
@@ -84,18 +88,19 @@ fn mteam(upload_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
         )],
     };
 
-    // 上传带宽越大每轮可多喂几个（每 3 MB/s 一档）；越严格越少（最多减半）。
-    let base_add = (upload_mbs / 3).clamp(3, 12);
-    let max_add = ((base_add as f64) * (1.0 - 0.5 * s)).round().max(1.0) as u32;
+    // 下行带宽越大每轮可多下几个（每 3 MB/s 一档）；越严格越少（最多降到 1/4）。
+    // 加种=要下载，受下行约束；上行带宽不影响加几个（上行饱和另有独立门控）。
+    let base_add = (download_mbs / 3).clamp(3, 12);
+    let max_add = ((base_add as f64) * (1.0 - 0.75 * s)).round().max(1.0) as u32;
     Recommendation {
         upload_rules,
         bonus_rules,
         max_add_per_cycle: max_add,
         note: format!(
             "已生成两套规则（严格度「{}」{:.0}%）：刷上行(免费·下载≥{}人·体积≤{:.0}GB)、\
-             刷魔力(免费·体积{:.0}–{:.0}GB)；每轮最多加 {} 个（按带宽 {} MB/s）。\
+             刷魔力(免费·体积{:.0}–{:.0}GB)；每轮最多加 {} 个（按下行带宽 {} MB/s）。\
              越严格→质量更高但数量更少。用「配额滑动条」决定两类各占多少。",
-            strictness_label(s), s * 100.0, up_leechers, up_size, bn_min, bn_size, max_add, upload_mbs
+            strictness_label(s), s * 100.0, up_leechers, up_size, bn_min, bn_size, max_add, download_mbs
         ),
     }
 }

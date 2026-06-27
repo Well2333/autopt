@@ -410,16 +410,17 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         }
     }
 
-    // 上传带宽：从下载器实时读取「全局上传限速」合计（带宽不再手填）。未读到则默认 100 并标注。
-    let mut up_limit_bps: u64 = 0;
+    // 下载带宽：从下载器实时读取「全局下载限速」合计（决定每轮加种数：加种=要下载，受下行约束；
+    // 上行带宽不影响加几个，上行饱和另有独立门控）。未读到则默认估算并标注。
+    let mut dl_limit_bps: u64 = 0;
     let mut bandwidth_known = false;
     {
         let accounts = st.accounts.read().await;
         if let Some(rt) = accounts.iter().find(|a| a.id == aid) {
             for d in &rt.downloaders {
                 if let Ok(Some(si)) = d.client.speed_info().await {
-                    if let Some(lim) = si.up_limit {
-                        up_limit_bps += lim;
+                    if let Some(lim) = si.dl_limit {
+                        dl_limit_bps += lim;
                         bandwidth_known = true;
                     }
                 }
@@ -434,8 +435,8 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         }
     }
     // 字节/秒 → MB/s（字节制 MiB，与 qBit KiB/s 对齐；不做 ×8 比特换算）。
-    let upload_mbs: u32 = if bandwidth_known && up_limit_bps > 0 {
-        (up_limit_bps / 1_048_576).max(1) as u32
+    let download_mbs: u32 = if bandwidth_known && dl_limit_bps > 0 {
+        (dl_limit_bps / 1_048_576).max(1) as u32
     } else {
         20
     };
@@ -446,11 +447,11 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         .get("strictness")
         .and_then(|s| s.parse::<u8>().ok())
         .unwrap_or_else(|| acct.map(|a| a.recommend_strictness).unwrap_or(50));
-    let rec = crate::recommend::recommend(site_kind, upload_mbs, capacity_gb, strictness);
+    let rec = crate::recommend::recommend(site_kind, download_mbs, capacity_gb, strictness);
     let note = if bandwidth_known {
-        format!("{}（上传带宽 {} MB/s，读自下载器限速）", rec.note, upload_mbs)
+        format!("{}（下载带宽 {} MB/s，读自下载器限速）", rec.note, download_mbs)
     } else {
-        format!("{}（未在下载器读到上传限速，按 {} MB/s 估算；可在下载器设置全局限速以更准）", rec.note, upload_mbs)
+        format!("{}（未在下载器读到下载限速，按 {} MB/s 估算；可在下载器设置全局下载限速以更准）", rec.note, download_mbs)
     };
     Ok(Json(json!({
         "upload_rules": rec.upload_rules,
@@ -458,7 +459,7 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         "max_add_per_cycle": rec.max_add_per_cycle,
         "note": note,
         "capacity_gb": capacity_gb,
-        "upload_mbs": upload_mbs,
+        "download_mbs": download_mbs,
         "bandwidth_known": bandwidth_known,
     })))
 }
