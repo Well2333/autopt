@@ -95,6 +95,9 @@ pub struct SiteTypeConfig {
     /// 该类站点是否默认走代理（与全局代理范围 site 取或）。
     #[serde(default)]
     pub use_proxy: bool,
+    /// 是否默认下载成人区种子（账号可覆盖）。默认关。
+    #[serde(default)]
+    pub include_adult: bool,
 }
 
 fn default_site_types() -> Vec<SiteTypeConfig> {
@@ -109,6 +112,7 @@ fn default_site_types() -> Vec<SiteTypeConfig> {
         hnr_min_seed_secs: 0,
         hnr_target_ratio: 0.0,
         use_proxy: false,
+        include_adult: false,
     }]
 }
 
@@ -148,6 +152,9 @@ pub struct AccountConfig {
     pub max_add_per_cycle: u32,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// 是否下载成人区种子；None=继承站点类型默认。
+    #[serde(default)]
+    pub include_adult: Option<bool>,
     /// 下设的若干下载器（嵌套，1:1 归属本账号）。
     #[serde(default)]
     pub downloaders: Vec<DownloaderConfig>,
@@ -167,6 +174,10 @@ impl AccountConfig {
     #[allow(dead_code)]
     pub fn monitor_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.monitor_cron.as_deref().unwrap_or(&st.monitor_cron)
+    }
+    /// 是否下载成人区（账号覆盖优先，否则站点类型默认）。
+    pub fn include_adult(&self, st: &SiteTypeConfig) -> bool {
+        self.include_adult.unwrap_or(st.include_adult)
     }
     pub fn min_seed_secs(&self, st: &SiteTypeConfig) -> i64 {
         self.min_seed_secs.unwrap_or(st.hnr_min_seed_secs)
@@ -524,6 +535,7 @@ mod tests {
             weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
+            include_adult: None,
             downloaders: vec![],
         });
         store.save(&cfg).await.unwrap();
@@ -552,6 +564,7 @@ mod tests {
             weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
+            include_adult: None,
             downloaders: vec![],
         };
         assert_eq!(acct.scan_cron(st), "0 0 * * * *"); // 覆盖
@@ -578,6 +591,7 @@ mod tests {
             weights_override: None,
             max_add_per_cycle: 5,
             enabled: true,
+            include_adult: None,
             downloaders: vec![DownloaderConfig {
                 id: "d".into(),
                 kind: "qbittorrent".into(),

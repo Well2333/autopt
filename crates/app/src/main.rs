@@ -113,6 +113,7 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         weights_override: None,
         max_add_per_cycle: 5,
         enabled: true,
+        include_adult: None,
         downloaders: vec![],
     };
     acct.downloaders.push(DownloaderConfig {

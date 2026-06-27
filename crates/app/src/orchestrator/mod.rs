@@ -211,18 +211,29 @@ impl Orchestrator {
         }
 
         // 搜索候选：多拉一些（最新 100），规则粗筛后按「优秀度」评分排序、挑最优的至多 N 个。
-        let q = SearchQuery {
-            page: 1,
-            page_size: 100,
-            ..Default::default()
-        };
-        let candidates = match site.search(&q).await {
-            Ok(c) => c,
-            Err(e) => {
-                self.state.log("error", format!("账号 {} 搜索失败: {e}", acct.id));
-                return Ok(0);
+        // 默认综合区(normal)；账号开启成人区则额外拉取 adult 区并合并。
+        let mut modes: Vec<&str> = vec!["normal"];
+        if acct.include_adult(&st) {
+            modes.push("adult");
+        }
+        let mut candidates: Vec<TorrentView> = Vec::new();
+        for mode in modes {
+            let q = SearchQuery {
+                mode: Some(mode.to_string()),
+                page: 1,
+                page_size: 100,
+                ..Default::default()
+            };
+            match site.search(&q).await {
+                Ok(mut c) => candidates.append(&mut c),
+                Err(e) => {
+                    self.state.log("error", format!("账号 {} {mode} 区搜索失败: {e}", acct.id));
+                    if mode == "normal" {
+                        return Ok(0); // 综合区失败才中止；成人区失败仅跳过
+                    }
+                }
             }
-        };
+        }
 
         // 规则筛选 + 去重，并按候选优秀度（魔力/上传预期/免费，结合账号权重）打分排序
         let mut admitted: Vec<(TorrentView, f64)> = candidates

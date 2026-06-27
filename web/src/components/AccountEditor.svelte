@@ -364,6 +364,12 @@
             <Toggle checked={account.enabled} onchange={(v) => patch({ enabled: v })} />
           </div>
         </div>
+        <div class="flex items-end">
+          <div class="flex w-full items-center justify-between rounded-lg border border-[var(--color-line)] p-3">
+            <div><span class="lbl">下载成人区</span><div class="text-[0.7rem] text-[var(--color-ink-faint)]">开启后扫描含成人(adult)分区；默认关。</div></div>
+            <Toggle checked={account.include_adult === true} onchange={(v) => patch({ include_adult: v })} />
+          </div>
+        </div>
       </section>
 
       <!-- schedule -->

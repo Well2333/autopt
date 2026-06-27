@@ -8,6 +8,10 @@
   ConfigStore 加 `count_kind`；`/api/dashboard` 暴露 `added_total`/`deleted_total`；
   前端「在管种子」卡片下显示「累计 +X 加 · −Y 删」。
 
+## 成人区下载开关（默认关）
+- SiteTypeConfig.include_adult(默认关) + AccountConfig.include_adult(Option,继承)；
+  scan_account 开启时额外拉 m-team `mode=adult` 区并合并；前端账号编辑器加「下载成人区」开关。
+
 ## free 临近到期未下完：停下载留上传（无需观察列表）
 - 加种时给有限期 free 种打 `free_until:<unix>` 标签（`tags::free_until`/`parse_free_until`，
   不用 `autopt:` 前缀以免与 parse_site 冲突）。

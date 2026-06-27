@@ -140,6 +140,8 @@ export interface AccountCfg {
   eviction: Eviction;
   max_add_per_cycle: number;
   enabled: boolean;
+  /** 是否下载成人区；null=继承站点类型默认（默认关）。 */
+  include_adult?: boolean | null;
 
   weights_override?: unknown;
 
