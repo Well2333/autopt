@@ -36,6 +36,8 @@
       weight: 1,
       reserve_bytes: 10 * 1024 ** 3,
       buffer_bytes: 0,
+      upload_mbps: null,
+      burst_headroom_bytes: 0,
       reclaim_strategy: 'passive',
       paused_on_add: true,
       enabled: true,
@@ -87,7 +89,7 @@
   function gibInput(bytes: number): number {
     return +(bytes / 1024 ** 3).toFixed(2);
   }
-  function setGib(k: 'reserve_bytes' | 'buffer_bytes', gib: number) {
+  function setGib(k: 'reserve_bytes' | 'buffer_bytes' | 'burst_headroom_bytes', gib: number) {
     d = { ...d, [k]: Math.round((isNaN(gib) ? 0 : gib) * 1024 ** 3) };
   }
   function applyCap() {
@@ -173,6 +175,16 @@
       </Field>
       <Field label="缓冲空间 buffer (GiB)" hint={`主动回收时多删到 reserve+buffer，留更多余量；0=只删到 reserve。当前 ${fmtBytes(d.buffer_bytes)}`}>
         <input class="field" type="number" min="0" step="1" value={gibInput(d.buffer_bytes)} oninput={(e) => setGib('buffer_bytes', +(e.currentTarget as HTMLInputElement).value)} />
+      </Field>
+    </div>
+
+    <!-- 带宽 + 突发预留 -->
+    <div class="grid gap-3 sm:grid-cols-2">
+      <Field label="上传带宽 upload (Mbps)" hint="该下载器所在主机的上传带宽，养号偏好向导据此推荐每轮加种数/体积上限。">
+        <input class="field" type="number" min="0" step="10" placeholder="如 100" value={d.upload_mbps ?? ''} oninput={(e) => (d = { ...d, upload_mbps: (e.currentTarget as HTMLInputElement).value === '' ? null : +(e.currentTarget as HTMLInputElement).value })} />
+      </Field>
+      <Field label="突发预留 burst headroom (GiB)" hint={`常规加种留出的冗余空间：旧种未达 H&R 无法回收、常规空间满时，每轮最优的高价值新种仍可落入此预留，避免错过好种。0=不预留。当前 ${fmtBytes(d.burst_headroom_bytes)}`}>
+        <input class="field" type="number" min="0" step="1" value={gibInput(d.burst_headroom_bytes)} oninput={(e) => setGib('burst_headroom_bytes', +(e.currentTarget as HTMLInputElement).value)} />
       </Field>
     </div>
 

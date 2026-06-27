@@ -8,6 +8,8 @@ pub struct Binding {
     pub used: u64,
     pub capacity_cap: Option<u64>,
     pub reserve: u64,
+    /// 突发预留：常规加种不得占用这部分（仅高优先突发种可用）。
+    pub burst_headroom: u64,
 }
 
 impl Binding {
@@ -18,10 +20,14 @@ impl Binding {
             _ => 0.0,
         }
     }
-    /// 能否放下 `size`（已用 + 候选 + reserve ≤ cap；无 cap 不限）。
-    fn fits(&self, size: u64) -> bool {
+    /// 能否放下 `size`。`allow_burst=false` 时只能用到 `cap - reserve - burst_headroom`；
+    /// `allow_burst=true`（高优先突发种）可动用突发预留，用到 `cap - reserve`。无 cap 不限。
+    fn fits(&self, size: u64, allow_burst: bool) -> bool {
         match self.capacity_cap {
-            Some(cap) => self.used.saturating_add(size).saturating_add(self.reserve) <= cap,
+            Some(cap) => {
+                let headroom = if allow_burst { 0 } else { self.burst_headroom };
+                self.used.saturating_add(size).saturating_add(self.reserve).saturating_add(headroom) <= cap
+            }
             None => true,
         }
     }
@@ -32,10 +38,11 @@ impl Binding {
 }
 
 /// 在能放下候选的绑定中，选「weight − 填充率」最大者；返回其 `index`。
-pub fn select(bindings: &[Binding], size: u64) -> Option<usize> {
+/// `allow_burst`：本候选是否允许动用突发预留（每轮仅给最优的那个高价值新种）。
+pub fn select(bindings: &[Binding], size: u64, allow_burst: bool) -> Option<usize> {
     bindings
         .iter()
-        .filter(|b| b.fits(size))
+        .filter(|b| b.fits(size, allow_burst))
         .max_by(|a, b| a.score().partial_cmp(&b.score()).unwrap_or(std::cmp::Ordering::Equal))
         .map(|b| b.index)
 }
@@ -53,29 +60,28 @@ mod tests {
             used: used_gb * GB,
             capacity_cap: Some(cap_gb * GB),
             reserve: 0,
+            burst_headroom: 0,
         }
     }
 
     #[test]
     fn picks_most_underfilled_vs_weight() {
-        // A: weight .8, fill .5 -> score .3 ; B: weight .5, fill .1 -> score .4 -> B 更欠填
         let bs = vec![b(0, 0.8, 50, 100), b(1, 0.5, 10, 100)];
-        assert_eq!(select(&bs, GB), Some(1));
+        assert_eq!(select(&bs, GB, false), Some(1));
     }
 
     #[test]
     fn skips_full() {
-        // A 满（used+size+reserve > cap），B 有空间
         let mut a = b(0, 1.0, 100, 100);
         a.reserve = 0;
         let bs = vec![a, b(1, 0.1, 0, 100)];
-        assert_eq!(select(&bs, GB), Some(1));
+        assert_eq!(select(&bs, GB, false), Some(1));
     }
 
     #[test]
     fn none_when_all_full() {
         let bs = vec![b(0, 1.0, 100, 100), b(1, 1.0, 100, 100)];
-        assert_eq!(select(&bs, GB), None);
+        assert_eq!(select(&bs, GB, false), None);
     }
 
     #[test]
@@ -86,7 +92,18 @@ mod tests {
             used: 999 * GB,
             capacity_cap: None,
             reserve: 0,
+            burst_headroom: 0,
         }];
-        assert_eq!(select(&bs, GB), Some(3));
+        assert_eq!(select(&bs, GB, false), Some(3));
+    }
+
+    #[test]
+    fn burst_headroom_only_for_high_priority() {
+        // cap 100, used 85, headroom 10 → 常规只能用到 90，放 8GB 不行；突发可用到 100，放得下
+        let mut x = b(0, 1.0, 85, 100);
+        x.burst_headroom = 10 * GB;
+        let bs = vec![x];
+        assert_eq!(select(&bs, 8 * GB, false), None); // 常规：85+8 > 90
+        assert_eq!(select(&bs, 8 * GB, true), Some(0)); // 突发：85+8 ≤ 100
     }
 }

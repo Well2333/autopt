@@ -167,9 +167,10 @@
     }
   }
 
-  // ---- 养号偏好向导：偏好 + 带宽 + 容量 → 推荐规则/评分 ----
-  // svelte-ignore state_referenced_locally
-  let uploadMbps = $state(account.upload_mbps ?? 100);
+  // ---- 养号偏好向导：偏好 + 容量 → 推荐规则/评分（带宽取各下载器合计）----
+  const totalUploadMbps = $derived(
+    account.downloaders.reduce((s, d) => s + (d.upload_mbps ?? 0), 0),
+  );
   let recNote = $state<string | null>(null);
   let applying = $state(false);
   let advancedOpen = $state(false);
@@ -177,14 +178,13 @@
     if (applying) return;
     applying = true;
     try {
-      const rec = await api.recommendRules(account.id, account.objective, uploadMbps);
+      const rec = await api.recommendRules(account.id, account.objective);
       const admission = structuredClone(rec.admission_rules) as RuleSet;
-      // 应用即自动保存：评分(objective/eviction/max_add)+带宽+准入规则 一并落库。
+      // 应用即自动保存：评分(objective/eviction/max_add)+准入规则 一并落库。
       patch({
         objective: rec.objective,
         eviction: rec.eviction,
         max_add_per_cycle: rec.max_add_per_cycle,
-        upload_mbps: uploadMbps,
         admission_rules: admission,
         retention_rules: draft.retention,
       });
@@ -437,8 +437,8 @@
             </div>
             <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{OBJECTIVE_DESC[account.objective]}</p>
           </Field>
-          <Field label="上传带宽 (Mbps)" hint="影响每轮加种数与体积上限（上传偏好尤其用到）。">
-            <input class="field" type="number" min="1" step="10" value={uploadMbps} oninput={(e) => (uploadMbps = +(e.currentTarget as HTMLInputElement).value || 1)} />
+          <Field label="上传带宽合计 (Mbps)" hint="自动取各下载器的上传带宽合计（带宽在「下载器设置」里填）。影响每轮加种数与体积上限。">
+            <div class="field flex items-center !cursor-default text-[var(--color-ink-dim)]">{totalUploadMbps > 0 ? totalUploadMbps + ' Mbps' : '未填（按 100 估）'}</div>
           </Field>
           <div class="flex items-end">
             <button class="btn btn-primary btn-sm w-full" onclick={applyRecommend} disabled={applying}>{applying ? '生成中…' : '✨ 应用推荐'}</button>

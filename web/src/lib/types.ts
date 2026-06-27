@@ -100,6 +100,10 @@ export interface DownloaderCfg {
   weight: number;
   reserve_bytes: number;
   buffer_bytes: number;
+  /** 该下载器所在主机的上传带宽 Mbps（推荐配置用）。 */
+  upload_mbps?: number | null;
+  /** 突发预留字节：常规加种留出的冗余空间，供突发高价值新种落地。 */
+  burst_headroom_bytes: number;
   /** 回收策略（始终启用其一）：passive=仅被动以旧换新；active=主动(含被动)。 */
   reclaim_strategy: ReclaimStrategy;
   paused_on_add: boolean;
@@ -133,8 +137,6 @@ export interface AccountCfg {
   // scoring
   objective: Objective;
   eviction: Eviction;
-  /** 养号偏好向导：上传带宽 Mbps（推荐配置用）。 */
-  upload_mbps?: number | null;
   max_add_per_cycle: number;
   enabled: boolean;
 

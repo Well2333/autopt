@@ -142,9 +142,6 @@ pub struct AccountConfig {
     pub eviction: EvictionGranularity,
     #[serde(default)]
     pub weights_override: Option<ScoringWeights>,
-    /// 养号偏好向导用：上传带宽（Mbps），用于推荐每轮加种数与体积上限。
-    #[serde(default)]
-    pub upload_mbps: Option<u32>,
     #[serde(default = "default_max_add")]
     pub max_add_per_cycle: u32,
     #[serde(default = "yes")]
@@ -211,6 +208,14 @@ pub struct DownloaderConfig {
     pub reserve_bytes: u64,
     #[serde(default)]
     pub buffer_bytes: u64,
+    /// 该下载器所在主机的上传带宽（Mbps）；养号偏好向导据此推荐每轮加种数/体积上限。
+    #[serde(default)]
+    pub upload_mbps: Option<u32>,
+    /// 突发预留：常规加种只填到 `capacity_cap - burst_headroom_bytes`，留出这部分冗余空间；
+    /// 当常规空间被未达 H&R 的旧种占满、无法回收时，每轮最优的那个高价值新种仍可落入此预留，
+    /// 避免白白错过好种子。0=不预留。
+    #[serde(default)]
+    pub burst_headroom_bytes: u64,
     /// 回收策略（始终启用其一）：
     /// - `Passive`（仅被动）：只在加种空间不足时以旧换新；
     /// - `Active`（主动，含被动）：定时维持预留 + 加种时以旧换新。
@@ -513,7 +518,6 @@ mod tests {
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
             weights_override: None,
-            upload_mbps: None,
             max_add_per_cycle: 5,
             enabled: true,
             downloaders: vec![],
@@ -542,7 +546,6 @@ mod tests {
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
             weights_override: None,
-            upload_mbps: None,
             max_add_per_cycle: 5,
             enabled: true,
             downloaders: vec![],
@@ -569,7 +572,6 @@ mod tests {
             objective: Objective::default(),
             eviction: EvictionGranularity::default(),
             weights_override: None,
-            upload_mbps: None,
             max_add_per_cycle: 5,
             enabled: true,
             downloaders: vec![DownloaderConfig {
@@ -585,6 +587,8 @@ mod tests {
                 weight: 1.0,
                 reserve_bytes: 0,
                 buffer_bytes: 0,
+                upload_mbps: None,
+                burst_headroom_bytes: 0,
                 reclaim_strategy: ReclaimStrategy::Passive,
                 paused_on_add: true,
                 enabled: true,

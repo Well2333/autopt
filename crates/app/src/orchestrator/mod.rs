@@ -226,6 +226,8 @@ impl Orchestrator {
         }
 
         let mut added = 0usize;
+        // 突发预留每轮只给最优的那一个高价值新种（候选已按评分降序，故首个用到突发的即最优）。
+        let mut burst_used = false;
         for (c, score) in admitted.into_iter().take(try_n) {
             if added >= max_add {
                 break;
@@ -246,18 +248,33 @@ impl Orchestrator {
                     used: dl_used.get(idx_of(&dl_clients, &d.id)).copied().unwrap_or(0),
                     capacity_cap: d.capacity_cap,
                     reserve: d.reserve_bytes,
+                    burst_headroom: d.burst_headroom_bytes,
                 })
                 .collect();
 
-            // 先尝试直接放下；放不下再走被动回收（以旧换新）
-            let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes) {
+            // 先尝试常规放下（不动突发预留）；放不下再走被动回收（以旧换新）；
+            // 仍不行（多因旧种未达 H&R 无法回收）则本轮把突发预留留给最优的这一个新种。
+            let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes, false) {
                 Some(i) => (i, vec![]),
-                None => {
-                    match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
-                        Some(plan) => plan,
-                        None => continue, // 无处可放，且不满足被动回收条件
+                None => match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &w) {
+                    Some(plan) => plan,
+                    None => {
+                        if !burst_used {
+                            if let Some(i) = alloc::select(&bindings, c.size_bytes, true) {
+                                burst_used = true;
+                                self.state.log(
+                                    "info",
+                                    format!("账号 {} 动用突发预留纳入高价值新种 {}（常规空间满且旧种未达 H&R）", acct.id, c.name),
+                                );
+                                (i, vec![])
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
                     }
-                }
+                },
             };
             let dl_cfg = &acct.downloaders[pick];
             let Some((_, client)) = dl_clients.iter().find(|(id, _)| id == &dl_cfg.id) else {
@@ -673,6 +690,8 @@ mod tests {
             weight: 1.0,
             reserve_bytes: reserve,
             buffer_bytes: buffer,
+            upload_mbps: None,
+            burst_headroom_bytes: 0,
             reclaim_strategy: crate::config::ReclaimStrategy::Passive,
             paused_on_add: true,
             enabled: true,

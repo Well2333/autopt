@@ -381,20 +381,24 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         Some("max_bonus") => Objective::MaxBonus,
         _ => Objective::Balanced,
     };
-    let upload_mbps: u32 = q.get("upload_mbps").and_then(|s| s.parse().ok()).unwrap_or(100);
     let cfg = st.config.read().await.clone();
     let aid = q.get("account").cloned().unwrap_or_default();
     let acct = cfg.account(&aid);
     let site_kind = acct.map(|a| a.kind.as_str()).unwrap_or("mteam");
 
-    // 账号下载器容量合计（GB）：优先用 capacity_cap，否则用实时空闲空间。
+    // 上传带宽：合计该账号各下载器的 upload_mbps（带宽绑定在下载器上）；未配则默认 100。
     let mut cap_bytes: u64 = 0;
+    let mut upload_mbps: u32 = 0;
     if let Some(a) = acct {
         for d in &a.downloaders {
             if let Some(cap) = d.capacity_cap {
                 cap_bytes += cap;
             }
+            upload_mbps += d.upload_mbps.unwrap_or(0);
         }
+    }
+    if upload_mbps == 0 {
+        upload_mbps = 100;
     }
     if cap_bytes == 0 {
         // 回退：取该账号下载器的实时空闲空间合计
@@ -416,6 +420,7 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         "max_add_per_cycle": rec.max_add_per_cycle,
         "note": rec.note,
         "capacity_gb": capacity_gb,
+        "upload_mbps": upload_mbps,
     })))
 }
 

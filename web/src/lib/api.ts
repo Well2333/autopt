@@ -89,10 +89,10 @@ export const api = {
     );
   },
 
-  // ===== 养号偏好推荐 =====
-  recommendRules: (account: string, objective: string, uploadMbps: number) =>
+  // ===== 养号偏好推荐 =====（带宽自动取各下载器合计）
+  recommendRules: (account: string, objective: string) =>
     req<Recommendation>(
-      `/rules/recommend?account=${encodeURIComponent(account)}&objective=${objective}&upload_mbps=${uploadMbps}`,
+      `/rules/recommend?account=${encodeURIComponent(account)}&objective=${objective}`,
     ),
 
   // ===== cron preview =====
