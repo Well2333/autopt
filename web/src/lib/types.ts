@@ -174,6 +174,8 @@ export interface NetworkScopes {
 export interface TelemetryConfig {
   /** 总开关，默认关；未开启绝不外发数据。 */
   enabled: boolean;
+  /** 用户是否已就「是否参与」做过选择（决定是否再弹窗征询）。 */
+  decided?: boolean;
   /** "auto" 按可达性择优，或固定 "eu"/"us"。 */
   region: string;
 }

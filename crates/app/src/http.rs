@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/notifications/telegram/tunnel", get(tunnel_status).post(create_tunnel_ep))
         .route("/api/telemetry/probe", get(telemetry_probe))
         .route("/api/telemetry/test", post(telemetry_test))
+        .route("/api/telemetry/status", get(telemetry_status))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -139,6 +140,13 @@ async fn telemetry_probe(State(st): State<AppState>) -> R<Json<Value>> {
     let probes = crate::telemetry::probe(proxy.as_deref()).await;
     let best = crate::telemetry::pick_best(&probes);
     Ok(Json(json!({ "probes": probes, "best": best })))
+}
+
+/// 遥测状态：能否拉取云端参数（取决于最近 3 天是否有有效上报）+ 上次上报时间。
+async fn telemetry_status(State(st): State<AppState>) -> R<Json<Value>> {
+    let can_pull = crate::telemetry::can_pull(&st).await;
+    let last_upload_ts = crate::telemetry::last_upload_ts(&st).await;
+    Ok(Json(json!({ "can_pull": can_pull, "last_upload_ts": last_upload_ts })))
 }
 
 /// 发送一条合成测试事件，验证遥测上报是否打通（需已注入 PostHog key）。

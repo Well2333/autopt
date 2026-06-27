@@ -75,18 +75,24 @@
   }
   let testing = $state(false);
   let testMsg = $state<string | null>(null);
+  let telStatus = $state<{ can_pull: boolean; last_upload_ts: number } | null>(null);
+  async function loadStatus() {
+    try { telStatus = await api.telemetryStatus(); } catch { /* ignore */ }
+  }
   async function sendTest() {
     if (testing) return;
     testing = true; testMsg = null;
     try {
       const r = await api.telemetryTest();
       testMsg = r.ok ? `已发送测试事件到 ${r.endpoint}（去 PostHog 项目里确认收到）` : `失败：${r.error ?? '未知'}`;
+      await loadStatus();
     } catch (e) {
       testMsg = '失败：' + (e instanceof Error ? e.message : '请求错误');
     } finally {
       testing = false;
     }
   }
+  $effect(() => { loadStatus(); });
 
   // ---- 数据分级刷新（高级）----
   const REFRESH_DEFAULTS: RefreshConfig = {
@@ -295,10 +301,22 @@
                 {#if testMsg}<p class="mt-2 text-xs text-[var(--color-ink-dim)]">{testMsg}</p>{/if}
               </div>
 
-              <p class="text-[0.7rem] text-[var(--color-ink-faint)]">
-                说明：写入 key 通过环境变量注入（<code class="num">AUTOPT_POSTHOG_US_KEY</code> / <code class="num">AUTOPT_POSTHOG_EU_KEY</code>），<b>不写进源码</b>。
-                开启后每约 6 小时把本地新观测样本批量上报；「云端参数拉取并应用」待积累足量数据、离线分析出参数后再接。
-              </p>
+              {#if telStatus}
+                <div class="rounded-lg border border-[var(--color-line)] p-3.5 text-xs">
+                  <div class="flex items-center justify-between">
+                    <span class="font-semibold">云端参数资格</span>
+                    {#if telStatus.can_pull}
+                      <span class="text-[var(--color-teal)]">可拉取（最近 3 天内有有效上报）</span>
+                    {:else}
+                      <span class="text-[var(--color-ink-faint)]">暂不可（需最近 3 天内有有效上报）</span>
+                    {/if}
+                  </div>
+                  <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
+                    资格取决于「是否持续贡献数据」而非开关——参与并上报者才享云端调优参数。
+                    {#if telStatus.last_upload_ts > 0}上次成功上报：{new Date(telStatus.last_upload_ts * 1000).toLocaleString()}。{/if}
+                  </p>
+                </div>
+              {/if}
             </div>
           {/if}
         </Collapsible>

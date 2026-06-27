@@ -101,6 +101,8 @@ export const api = {
   telemetryProbe: () => req<TelemetryProbeResult>(`/telemetry/probe`),
   // ===== telemetry: send one synthetic test event =====
   telemetryTest: () => req<{ ok: boolean; endpoint?: string; error?: string }>(`/telemetry/test`, { method: 'POST' }),
+  // ===== telemetry: pull-eligibility status =====
+  telemetryStatus: () => req<{ can_pull: boolean; last_upload_ts: number }>(`/telemetry/status`),
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>

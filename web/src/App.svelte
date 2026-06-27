@@ -5,6 +5,7 @@
   import MobileBar from './components/MobileBar.svelte';
   import LogPanel from './components/LogPanel.svelte';
   import Toasts from './components/Toasts.svelte';
+  import TelemetryConsent from './components/TelemetryConsent.svelte';
   import Dashboard from './pages/Dashboard.svelte';
   import Torrents from './pages/Torrents.svelte';
   import Accounts from './pages/Accounts.svelte';
@@ -51,3 +52,4 @@
 
 <LogPanel open={logOpen} onclose={() => (logOpen = false)} />
 <Toasts />
+<TelemetryConsent />

@@ -16,10 +16,15 @@ use crate::state::AppState;
 pub const REGIONS: &[(&str, &str)] =
     &[("eu", "https://eu.i.posthog.com"), ("us", "https://us.i.posthog.com")];
 
-/// 遥测上报间隔（秒），低频以省免费额度。默认 6 小时。
-const UPLOAD_INTERVAL_SECS: u64 = 6 * 3600;
-/// 单次上报最多带多少条事件（防一次过多）。
+/// 遥测上报间隔（秒）。把一轮 n 条种子聚合成**1 个 event**（数组属性），故 12h 一次很省额度。
+const UPLOAD_INTERVAL_SECS: u64 = 12 * 3600;
+/// 单个聚合 event 最多带多少条种子（防 event 过大；超出留待下次顺延）。
 const UPLOAD_BATCH_LIMIT: i64 = 2000;
+/// kv 键：已成功上报到的样本水位（ts）；上次成功上报时间（unix 秒）。
+const KV_WATERMARK: &str = "telemetry_watermark";
+const KV_LAST_OK: &str = "telemetry_last_ok";
+/// 拉取云端参数的有效期：最近一次成功上报须在此窗口内（防「掐访问白嫖参数」）。
+pub const PULL_VALID_WINDOW_SECS: i64 = 3 * 86_400;
 
 /// 取某区的 PostHog 项目写入 key。**绝不硬编码在源码**：优先运行时环境变量，
 /// 否则取构建时注入的 `option_env!`（构建发布二进制时传入）。拿不到=该区不可上报。
@@ -130,47 +135,57 @@ fn anon_hash(salt: &str, v: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
-/// 把一批观测样本 POST 到 PostHog `/batch/`（匿名特征，无隐私字段）。返回是否成功。
-async fn capture_batch(
+/// 把一轮观测样本**聚合成 1 个 event**（数组属性）POST 到 PostHog `/capture/`。
+/// 仅匿名特征，无隐私字段；同时用 `$set` 写 person 属性 `last_upload`，供服务端用「最近是否上报」
+/// 作为下发参数的门槛（防掐访问白嫖）。返回是否成功。
+async fn capture_aggregate(
     base: &str,
     key: &str,
     distinct_id: &str,
     rows: &[crate::config::ObsTorrentRow],
     proxy: Option<&str>,
 ) -> bool {
+    if rows.is_empty() {
+        return true;
+    }
     let app_ver = env!("CARGO_PKG_VERSION");
-    let batch: Vec<serde_json::Value> = rows
+    let now_iso = chrono::DateTime::from_timestamp(crate::util::now_secs(), 0).map(|d| d.to_rfc3339());
+    let items: Vec<serde_json::Value> = rows
         .iter()
         .map(|r| {
             let up_rate = if r.seeding_secs > 0 { r.uploaded as f64 / r.seeding_secs as f64 } else { 0.0 };
             json!({
-                "event": "obs_torrent",
-                "distinct_id": distinct_id,
-                "timestamp": chrono::DateTime::from_timestamp(r.ts, 0).map(|d| d.to_rfc3339()),
-                "properties": {
-                    // 仅匿名数值/类别特征；标识符做加盐哈希；无站点用户名/IP/凭据/种子名。
-                    "acct_h": anon_hash(distinct_id, &r.account),
-                    "tid_h": anon_hash(distinct_id, &r.tid),
-                    "size_gb": r.size_bytes as f64 / 1_073_741_824.0,
-                    "seeders": r.seeders,
-                    "leechers": r.leechers,
-                    "discount": r.discount,
-                    "free_remaining_secs": r.free_remaining,
-                    "official": r.official,
-                    "uploaded": r.uploaded,
-                    "seeding_secs": r.seeding_secs,
-                    "upspeed": r.upspeed,
-                    "up_rate_bps": up_rate,
-                    "app_ver": app_ver,
-                    "$lib": "autopt",
-                }
+                "ts": r.ts,
+                "acct_h": anon_hash(distinct_id, &r.account),
+                "tid_h": anon_hash(distinct_id, &r.tid),
+                "size_gb": r.size_bytes as f64 / 1_073_741_824.0,
+                "seeders": r.seeders,
+                "leechers": r.leechers,
+                "discount": r.discount,
+                "free_remaining_secs": r.free_remaining,
+                "official": r.official,
+                "uploaded": r.uploaded,
+                "seeding_secs": r.seeding_secs,
+                "upspeed": r.upspeed,
+                "up_rate_bps": up_rate,
             })
         })
         .collect();
-    if batch.is_empty() {
-        return true;
-    }
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(20));
+    let body = json!({
+        "api_key": key,
+        "event": "obs_batch",
+        "distinct_id": distinct_id,
+        "timestamp": now_iso,
+        "properties": {
+            "count": items.len(),
+            "items": items,
+            "app_ver": app_ver,
+            "$lib": "autopt",
+            // person 属性：最近上报时间——服务端据此（最近 3 天内）放行参数下发。
+            "$set": { "last_upload": now_iso }
+        }
+    });
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(30));
     if let Some(p) = proxy.filter(|s| !s.is_empty()) {
         if let Ok(px) = reqwest::Proxy::all(p) {
             b = b.proxy(px);
@@ -180,11 +195,22 @@ async fn capture_batch(
         Ok(c) => c,
         Err(_) => return false,
     };
-    let body = json!({ "api_key": key, "batch": batch });
-    match client.post(format!("{base}/batch/")).json(&body).send().await {
+    match client.post(format!("{base}/capture/")).json(&body).send().await {
         Ok(r) => r.status().is_success(),
         Err(_) => false,
     }
+}
+
+/// 最近一次成功上报的 unix 秒（0=从未）。
+pub async fn last_upload_ts(state: &AppState) -> i64 {
+    state.store.get_kv(KV_LAST_OK).await.and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// 是否允许拉取云端参数：取决于「最近一次成功上报是否在有效窗口内」，而非功能开关
+/// （防有人掐断上报访问却照拉参数白嫖）。
+pub async fn can_pull(state: &AppState) -> bool {
+    let last_ok = last_upload_ts(state).await;
+    last_ok > 0 && crate::util::now_secs() - last_ok <= PULL_VALID_WINDOW_SECS
 }
 
 /// 启动遥测上报循环：每 6h 一次；仅在 opt-in 开启时上报，且严格走配置的代理。
@@ -225,7 +251,9 @@ pub async fn send_test(state: &AppState) -> Result<String, String> {
         seeding_secs: 3600,
         upspeed: 800_000,
     };
-    if capture_batch(base, &key, &anon_id, &[row], proxy.as_deref()).await {
+    if capture_aggregate(base, &key, &anon_id, &[row], proxy.as_deref()).await {
+        // 测试也算一次有效上报，刷新「最近上报时间」。
+        state.store.set_kv(KV_LAST_OK, &crate::util::now_secs().to_string()).await;
         Ok(base.to_string())
     } else {
         Err("上报失败（网络/代理/key？）".into())
@@ -244,24 +272,31 @@ async fn upload_once(state: &AppState) {
     if !enabled {
         return; // 未 opt-in：绝不外发
     }
-    let (base, key) = match resolve_region(&region_pref, proxy.as_deref()).await {
-        Some(x) => x,
-        None => {
-            state.log("warn", "遥测已开启但未注入 PostHog 写入 key（AUTOPT_POSTHOG_*_KEY），跳过上报");
-            return;
-        }
-    };
-    let now = crate::util::now_secs();
-    let rows = state.store.obs_torrent_since(now - UPLOAD_INTERVAL_SECS as i64, UPLOAD_BATCH_LIMIT).await;
+    // 本地 DB 当作上报队列：从「已成功上报水位」之后取新样本；上报成功才推进水位，
+    // 失败则水位不动 → 这批连同新产生的样本顺延到下次（含断网情况）。
+    let watermark: i64 = state.store.get_kv(KV_WATERMARK).await.and_then(|s| s.parse().ok()).unwrap_or(0);
+    let rows = state.store.obs_torrent_since(watermark, UPLOAD_BATCH_LIMIT).await;
     if rows.is_empty() {
         return;
     }
+    let (base, key) = match resolve_region(&region_pref, proxy.as_deref()).await {
+        Some(x) => x,
+        None => {
+            state.log("warn", "遥测已开启但未注入 PostHog 写入 key（AUTOPT_POSTHOG_*_KEY），跳过上报（样本顺延）");
+            return;
+        }
+    };
     let anon_id = state.store.get_or_create_anon_id().await;
     let n = rows.len();
-    if capture_batch(base, &key, &anon_id, &rows, proxy.as_deref()).await {
-        state.log("info", format!("匿名遥测：已上报 {n} 条样本（{base}）"));
+    let max_ts = rows.iter().map(|r| r.ts).max().unwrap_or(watermark);
+    if capture_aggregate(base, &key, &anon_id, &rows, proxy.as_deref()).await {
+        let now = crate::util::now_secs();
+        state.store.set_kv(KV_WATERMARK, &max_ts.to_string()).await; // 推进水位
+        state.store.set_kv(KV_LAST_OK, &now.to_string()).await; // 刷新有效期
+        state.log("info", format!("匿名遥测：已上报 {n} 条样本（聚合 1 event，{base}）"));
     } else {
-        state.log("warn", "匿名遥测上报失败（网络/代理/额度？）");
+        // 不推进水位 → 顺延到下次（断网/失败自动重试）。
+        state.log("warn", "匿名遥测上报失败，样本顺延到下次上报");
     }
 }
 

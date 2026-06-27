@@ -66,6 +66,9 @@ pub struct TelemetryConfig {
     /// 总开关，默认关。未开启绝不外发任何数据。
     #[serde(default)]
     pub enabled: bool,
+    /// 用户是否已就「是否参与」做过选择（用于是否再弹窗征询）。
+    #[serde(default)]
+    pub decided: bool,
     /// 区域偏好："auto"=按可达性/延迟择优，或固定 "eu"/"us"。
     #[serde(default = "default_region")]
     pub region: String,
@@ -73,7 +76,7 @@ pub struct TelemetryConfig {
 
 impl Default for TelemetryConfig {
     fn default() -> Self {
-        TelemetryConfig { enabled: false, region: default_region() }
+        TelemetryConfig { enabled: false, decided: false, region: default_region() }
     }
 }
 
@@ -656,6 +659,26 @@ impl ConfigStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// 通用 kv 读（运行态小状态，如遥测水位/上次成功上报时间）。
+    pub async fn get_kv(&self, key: &str) -> Option<String> {
+        sqlx::query_as::<_, (String,)>("SELECT value FROM kv WHERE key=?")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .map(|(v,)| v)
+    }
+
+    /// 通用 kv 写。
+    pub async fn set_kv(&self, key: &str, value: &str) {
+        let _ = sqlx::query("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2")
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await;
     }
 
     /// 取 `ts` 之后的逐种观测样本（遥测上报用，limit 防一次过多）。
