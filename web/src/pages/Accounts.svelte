@@ -61,6 +61,7 @@
       target_ratio: null,
       allow_break_hnr: false,
       upload_share: 50,
+      recommend_strictness: 50,
       max_add_per_cycle: 5,
       enabled: true,
       downloaders: [],

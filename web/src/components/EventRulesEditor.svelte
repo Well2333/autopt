@@ -37,12 +37,13 @@
   let expanded = $state<Record<string, boolean>>({});
 
   // 未配置事件的默认值取自注册表（与后端一致），保证「UI 显示什么 = 实际是否推送」。
+  // 级别也用注册表的 default_severity，而非一律 info（否则显示的是旧版未改的等级）。
   function defaultRule(id: string): NotifyEventRule {
     const ev = evMap.get(id);
     return {
       enabled: ev?.default_enabled ?? false,
       channels: [],
-      min_severity: 'info',
+      min_severity: ev?.default_severity ?? 'info',
       title_template: null,
       body_template: null,
     };

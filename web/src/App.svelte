@@ -8,7 +8,6 @@
   import Dashboard from './pages/Dashboard.svelte';
   import Torrents from './pages/Torrents.svelte';
   import Accounts from './pages/Accounts.svelte';
-  import SiteTypes from './pages/SiteTypes.svelte';
   import Global from './pages/Global.svelte';
 
   let logOpen = $state(false);
@@ -17,7 +16,7 @@
     events.connect();
   });
 
-  const PAGES = { dashboard: Dashboard, torrents: Torrents, accounts: Accounts, 'site-types': SiteTypes, global: Global };
+  const PAGES = { dashboard: Dashboard, torrents: Torrents, accounts: Accounts, global: Global };
   const Current = $derived(PAGES[router.current]);
   const logCount = $derived(events.logs.length);
 </script>

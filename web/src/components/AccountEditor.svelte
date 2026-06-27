@@ -52,6 +52,14 @@
 
   // ---- 配额滑动条：上行类占比 %（0=纯刷魔力，100=纯刷上行）----
   const uploadShare = $derived(account.upload_share ?? 50);
+  const strictness = $derived(account.recommend_strictness ?? 50);
+  function strictnessLabel(s: number): string {
+    if (s <= 20) return '宽松';
+    if (s <= 40) return '较宽松';
+    if (s <= 60) return '均衡';
+    if (s <= 80) return '较严格';
+    return '严格';
+  }
 
   // ---- rules（刷上行 / 刷魔力 / 回收三套，本地草稿，需点「保存规则」才持久化）----
   type Tab = 'upload' | 'bonus' | 'retention';
@@ -177,7 +185,7 @@
     if (applying) return;
     applying = true;
     try {
-      const rec = await api.recommendRules(account.id);
+      const rec = await api.recommendRules(account.id, strictness);
       const upload = structuredClone(rec.upload_rules) as RuleSet;
       const bonus = structuredClone(rec.bonus_rules) as RuleSet;
       // 应用即自动保存：两套规则 + 每轮加种数一并落库（配额比例由用户的滑动条决定）。
@@ -429,6 +437,23 @@
       <section class="hairline space-y-4 pt-6">
         <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-violet)]">养号偏好</h4>
         <p class="-mt-2 text-xs text-[var(--color-ink-faint)]">选偏好 + 填上传带宽，点「应用推荐」即依据 m-team 做种公式自动生成准入规则与评分策略。无需手写规则。</p>
+
+        <Field label="筛选严格度：宽松 ⟷ 严格">
+          <div class="flex items-center gap-3">
+            <span class="num text-xs font-semibold text-[var(--color-teal)] whitespace-nowrap">宽松</span>
+            <input
+              class="flex-1 accent-[var(--color-violet)]"
+              type="range" min="0" max="100" step="5"
+              value={strictness}
+              oninput={(e) => patch({ recommend_strictness: +(e.currentTarget as HTMLInputElement).value })}
+            />
+            <span class="num text-xs font-semibold text-[var(--color-violet)] whitespace-nowrap">严格</span>
+            <span class="num w-24 text-right text-xs font-bold text-[var(--color-amber)]">{strictnessLabel(strictness)} {strictness}%</span>
+          </div>
+          <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
+            越严格→门槛越高（需求人数更多、free 窗口更长、体积带更窄、每轮更少）：<b>质量更高但数量更少</b>。改后点「应用推荐」生效。
+          </p>
+        </Field>
 
         <div class="grid gap-3 sm:grid-cols-[1fr_auto]">
           <Field label="加种配额：刷上行 ⟷ 刷魔力">

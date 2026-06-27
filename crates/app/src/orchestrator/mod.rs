@@ -250,7 +250,14 @@ impl Orchestrator {
                 ..Default::default()
             };
             match site.search(&q).await {
-                Ok(mut c) => candidates.append(&mut c),
+                Ok(mut c) => {
+                    // 输出每个分区返回的候选数，便于排查「成人区是否有种子」等问题。
+                    self.state.log(
+                        "info",
+                        format!("账号 {} {mode} 区搜索返回 {} 个候选", acct.id, c.len()),
+                    );
+                    candidates.append(&mut c);
+                }
                 Err(e) => {
                     self.state.log("error", format!("账号 {} {mode} 区搜索失败: {e}", acct.id));
                     if mode == "normal" {
@@ -724,12 +731,13 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// 调度：单 ticker 每 30s 检查各账号各 cron 是否到点。
+    /// 调度：单 ticker 每 5s 检查各账号各 cron 是否到点。
+    /// （5s 而非 30s：cron 到点后能很快触发并刷新 `next`，避免仪表盘倒计时归零后长时间停在「即将运行」。）
     pub fn spawn(self: Arc<Self>) {
         tokio::spawn(async move {
             loop {
                 self.tick().await;
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
     }

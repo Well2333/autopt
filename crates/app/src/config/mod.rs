@@ -212,6 +212,9 @@ pub struct AccountConfig {
     /// 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。
     #[serde(default = "default_upload_share")]
     pub upload_share: u8,
+    /// 推荐向导筛选严格度 0–100（0=宽松/量多，100=严格/质量高）。仅用于「应用推荐」生成规则。
+    #[serde(default = "default_strictness")]
+    pub recommend_strictness: u8,
     #[serde(default = "default_max_add")]
     pub max_add_per_cycle: u32,
     #[serde(default = "yes")]
@@ -435,6 +438,9 @@ fn default_max_add() -> u32 {
 fn default_upload_share() -> u8 {
     50
 }
+fn default_strictness() -> u8 {
+    50
+}
 fn default_summary_interval() -> u64 {
     21_600
 }
@@ -607,6 +613,7 @@ mod tests {
             target_ratio: None,
             allow_break_hnr: false,
             upload_share: 50,
+            recommend_strictness: 50,
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,
@@ -635,6 +642,7 @@ mod tests {
             target_ratio: None,
             allow_break_hnr: false,
             upload_share: 50,
+            recommend_strictness: 50,
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,
@@ -661,6 +669,7 @@ mod tests {
             target_ratio: None,
             allow_break_hnr: false,
             upload_share: 50,
+            recommend_strictness: 50,
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,

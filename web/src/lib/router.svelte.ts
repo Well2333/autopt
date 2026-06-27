@@ -1,6 +1,6 @@
-export type Route = 'dashboard' | 'torrents' | 'accounts' | 'site-types' | 'global';
+export type Route = 'dashboard' | 'torrents' | 'accounts' | 'global';
 
-const VALID: Route[] = ['dashboard', 'torrents', 'accounts', 'site-types', 'global'];
+const VALID: Route[] = ['dashboard', 'torrents', 'accounts', 'global'];
 
 function parse(): Route {
   const h = location.hash.replace(/^#\/?/, '').split('?')[0] as Route;

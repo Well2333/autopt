@@ -28,10 +28,27 @@
     }
   }
 
+  // 倒计时归零（next 已过期）时尽快重载，拿到后端刷新后的下一次时间，
+  // 避免长时间停在「即将运行」。带 6s 冷却防抖。
+  let overdueReloadAt = 0;
+  function maybeReloadOverdue() {
+    if (!data || loading) return;
+    let soon = Infinity;
+    for (const a of data.accounts) {
+      for (const n of [a.scan?.next, a.reclaim?.next]) {
+        if (n && n > 0) soon = Math.min(soon, n);
+      }
+    }
+    if (soon !== Infinity && serverNow >= soon) {
+      const t = Date.now();
+      if (t - overdueReloadAt > 6000) { overdueReloadAt = t; load(false); }
+    }
+  }
+
   $effect(() => {
     load(true);
     const t = setInterval(() => load(false), 15000);
-    const c = setInterval(() => (nowMs = Date.now()), 1000);
+    const c = setInterval(() => { nowMs = Date.now(); maybeReloadOverdue(); }, 1000);
     return () => { clearInterval(t); clearInterval(c); };
   });
 

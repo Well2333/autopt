@@ -28,54 +28,74 @@ const H: i64 = 3600;
 
 /// 入口：按站点类型分派（目前 m-team；未知站点回退 m-team 模板）。
 /// `upload_mbs`：上传带宽（MB/s，字节制，与 qBit KiB/s 对齐；非 Mbps 比特）。
-pub fn recommend(site_kind: &str, upload_mbs: u32, capacity_gb: f64) -> Recommendation {
+/// `strictness`：筛选严格度 0–100（0=宽松/数量多·质量散，100=严格/质量高·数量少）。
+pub fn recommend(site_kind: &str, upload_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
     // 目前仅 m-team；未知站点也回退 m-team 模板。
     let _ = site_kind;
-    mteam(upload_mbs, capacity_gb)
+    mteam(upload_mbs, capacity_gb, strictness)
+}
+
+/// 严格度档位描述（仅用于说明文案）。
+fn strictness_label(s: f64) -> &'static str {
+    match (s * 100.0).round() as i64 {
+        0..=20 => "宽松",
+        21..=40 => "较宽松",
+        41..=60 => "均衡",
+        61..=80 => "较严格",
+        _ => "严格",
+    }
 }
 
 /// m-team 双模板。`capacity_gb` 为该账号下载器容量上限合计（GB），<=0 时给个保底。
-fn mteam(upload_mbs: u32, capacity_gb: f64) -> Recommendation {
+/// `strictness` 0–100：越严格，门槛越高（需求人数更多、free 窗口更长、体积带更窄、每轮更少）。
+fn mteam(upload_mbs: u32, capacity_gb: f64, strictness: u8) -> Recommendation {
     let cap = if capacity_gb > 1.0 { capacity_gb } else { 500.0 };
+    let s = (strictness.min(100) as f64) / 100.0; // 0..1，越大越严格
 
-    // 刷上行：免费、有人下载(leechers≥1)、体积按带宽控量；热门细分由评分负责。
-    let up_size = (cap * 0.15).clamp(10.0, 80.0);
+    // 刷上行：越严格→要求下载人数更多、free 窗口更长、体积更收紧（高需求快周转）。
+    let up_leechers = 1 + (s * 4.0).round() as i64; // 1..5
+    let up_free_h = 6 + (s * 18.0).round() as i64; // 6..24h
+    let up_size = (cap * (0.15 - s * 0.08)).clamp(8.0, 80.0); // 严格→更小
     let upload_rules = RuleSet {
         rules: vec![rule(
             "刷上行：有人下载的免费种",
             vec![
                 c("is_free", Op::Eq, json!("true")),
-                c("free_remaining_secs", Op::Gt, json!((6 * H).to_string())),
-                c("leechers", Op::Ge, json!("1")),
+                c("free_remaining_secs", Op::Gt, json!((up_free_h * H).to_string())),
+                c("leechers", Op::Ge, json!(up_leechers.to_string())),
                 c("size_gb", Op::Le, json!(fmt(up_size))),
             ],
         )],
     };
 
-    // 刷魔力：免费、体积足够大(排除小种)、非超大、free 窗口够；冷门/大种/官方由评分挑。
+    // 刷魔力：越严格→体积下限更大（大冷门高性价比）、free 窗口更长；非超大、冷门由评分挑。
+    let bn_min = 2.0 + s * 8.0; // 2..10 GB
+    let bn_free_h = 6 + (s * 18.0).round() as i64; // 6..24h
     let bn_size = (cap * 0.40).clamp(30.0, 300.0);
     let bonus_rules = RuleSet {
         rules: vec![rule(
             "刷魔力：免费、非超大体积",
             vec![
                 c("is_free", Op::Eq, json!("true")),
-                c("free_remaining_secs", Op::Gt, json!((6 * H).to_string())),
-                c("size_gb", Op::Ge, json!("2")),
+                c("free_remaining_secs", Op::Gt, json!((bn_free_h * H).to_string())),
+                c("size_gb", Op::Ge, json!(fmt(bn_min))),
                 c("size_gb", Op::Le, json!(fmt(bn_size))),
             ],
         )],
     };
 
-    // 上传带宽越大，每轮可多喂几个种子（约每 3 MB/s 一档）。
-    let max_add = (upload_mbs / 3).clamp(3, 12);
+    // 上传带宽越大每轮可多喂几个（每 3 MB/s 一档）；越严格越少（最多减半）。
+    let base_add = (upload_mbs / 3).clamp(3, 12);
+    let max_add = ((base_add as f64) * (1.0 - 0.5 * s)).round().max(1.0) as u32;
     Recommendation {
         upload_rules,
         bonus_rules,
         max_add_per_cycle: max_add,
         note: format!(
-            "已生成两套规则：刷上行(免费·有≥1人下载·体积≤{:.0}GB)、刷魔力(免费·体积2–{:.0}GB)；\
-             每轮最多加 {} 个（按带宽 {} MB/s）。用「配额滑动条」决定两类各占多少，评分各按其目标挑选。",
-            up_size, bn_size, max_add, upload_mbs
+            "已生成两套规则（严格度「{}」{:.0}%）：刷上行(免费·下载≥{}人·体积≤{:.0}GB)、\
+             刷魔力(免费·体积{:.0}–{:.0}GB)；每轮最多加 {} 个（按带宽 {} MB/s）。\
+             越严格→质量更高但数量更少。用「配额滑动条」决定两类各占多少。",
+            strictness_label(s), s * 100.0, up_leechers, up_size, bn_min, bn_size, max_add, upload_mbs
         ),
     }
 }
@@ -90,7 +110,7 @@ mod tests {
 
     #[test]
     fn produces_both_rule_sets() {
-        let r = recommend("mteam", 100, 1024.0);
+        let r = recommend("mteam", 100, 1024.0, 50);
         assert_eq!(r.upload_rules.rules.len(), 1);
         assert_eq!(r.bonus_rules.rules.len(), 1);
         assert!(!r.upload_rules.rules[0].conditions.is_empty());
@@ -103,16 +123,35 @@ mod tests {
             "is_free": true, "size_gb": 20.0, "seeders": 5, "leechers": 8,
             "free_remaining_secs": 100_000, "official": false
         });
-        let r = recommend("mteam", 50, 1024.0);
+        // 用宽松档(0)确保 leechers=8、size=20 的常规种命中两套规则。
+        let r = recommend("mteam", 50, 1024.0, 0);
         assert!(r.upload_rules.evaluate(&cand).matched, "{}", r.upload_rules.evaluate(&cand).reason);
         assert!(r.bonus_rules.evaluate(&cand).matched, "{}", r.bonus_rules.evaluate(&cand).reason);
     }
 
     #[test]
     fn bandwidth_scales_max_add() {
-        let low = recommend("mteam", 12, 500.0).max_add_per_cycle;
-        let high = recommend("mteam", 30, 500.0).max_add_per_cycle;
+        let low = recommend("mteam", 12, 500.0, 50).max_add_per_cycle;
+        let high = recommend("mteam", 30, 500.0, 50).max_add_per_cycle;
         assert!(high > low, "low={low} high={high}");
+    }
+
+    #[test]
+    fn strictness_tightens_and_reduces() {
+        let loose = recommend("mteam", 30, 1000.0, 0);
+        let strict = recommend("mteam", 30, 1000.0, 100);
+        // 严格 → 每轮加种更少。
+        assert!(strict.max_add_per_cycle < loose.max_add_per_cycle);
+        // 严格 → 刷上行要求的 leechers 下限更高。
+        let leech_of = |r: &Recommendation| {
+            r.upload_rules.rules[0]
+                .conditions
+                .iter()
+                .find(|c| c.field == "leechers")
+                .and_then(|c| c.value.as_str().and_then(|s| s.parse::<i64>().ok()))
+                .unwrap()
+        };
+        assert!(leech_of(&strict) > leech_of(&loose), "strict应更高");
     }
 
     #[test]
@@ -125,8 +164,8 @@ mod tests {
                 .and_then(|c| c.value.as_str().and_then(|s| s.parse::<f64>().ok()))
                 .unwrap()
         };
-        let r_small = recommend("mteam", 100, 100.0);
-        let r_big = recommend("mteam", 100, 2000.0);
+        let r_small = recommend("mteam", 100, 100.0, 50);
+        let r_big = recommend("mteam", 100, 2000.0, 50);
         assert!(cap_of(&r_big) > cap_of(&r_small));
     }
 }

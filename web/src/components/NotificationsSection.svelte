@@ -100,6 +100,15 @@
   function setEnabled(v: boolean) {
     onchange({ ...notifications, enabled: v });
   }
+  // 清空各事件的显式配置 → 全部回退到注册表默认（开关 + 级别）。
+  let resetting = $state(false);
+  async function resetEventsToDefault() {
+    onchange({ ...notifications, events: {} });
+    resetting = true;
+    const ok = await onsavenow();
+    resetting = false;
+    if (ok) toasts.ok('通知事件已重置为默认（开关与级别）');
+  }
 </script>
 
 <div class="space-y-5">
@@ -171,9 +180,14 @@
   <!-- 事件规则 -->
   {#if schema}
     <section class="panel overflow-hidden">
-      <div class="flex items-center gap-2 border-b border-[var(--color-line)] px-5 py-4">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--color-violet)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3 8-8M21 12v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h11"/></svg>
-        <h3 class="text-sm font-bold">事件规则 · {schema.events.length}</h3>
+      <div class="flex items-center justify-between border-b border-[var(--color-line)] px-5 py-4">
+        <div class="flex items-center gap-2">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--color-violet)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3 8-8M21 12v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h11"/></svg>
+          <h3 class="text-sm font-bold">事件规则 · {schema.events.length}</h3>
+        </div>
+        <button class="btn btn-ghost btn-xs" disabled={resetting} onclick={resetEventsToDefault} title="把所有事件的开关与级别恢复为系统默认">
+          {resetting ? '重置中…' : '↺ 重置为默认'}
+        </button>
       </div>
       <div class="p-4">
         <EventRulesEditor

@@ -90,8 +90,11 @@ export const api = {
   },
 
   // ===== 推荐：生成刷上行+刷魔力两套规则（带宽自动取各下载器合计）=====
-  recommendRules: (account: string) =>
-    req<Recommendation>(`/rules/recommend?account=${encodeURIComponent(account)}`),
+  recommendRules: (account: string, strictness?: number) =>
+    req<Recommendation>(
+      `/rules/recommend?account=${encodeURIComponent(account)}` +
+        (strictness != null ? `&strictness=${strictness}` : ''),
+    ),
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>

@@ -53,3 +53,24 @@
 - `Downloader::set_download_limit`（qBit `setDownloadLimit` / Transmission `torrent-set`）。
 - 实测：给一个已完成 autopt 种子打 `free_until:1`，监控 ~10s 内自动去标签；
   qBit 每种 setDownloadLimit 设 1/复位 0 均生效。
+
+## UI/体验七项修复（2026-06-28）
+1. **推荐严格度滑条**：`recommend()` 加 `strictness` 0–100，调节门槛（越严格→下载人数要求更高、
+   free 窗口更长、体积带更窄、每轮更少 = 质量高数量少）；`AccountConfig.recommend_strictness`(默认50)
+   持久化；`/api/rules/recommend?strictness=` 支持覆盖；账号编辑器「养号偏好」加滑条（宽松⟷严格）。
+   实测端点：0%→leechers≥1/每轮3；100%→leechers≥5/每轮2。
+2. **成人区排查**：`scan_account` 按 mode 输出「{mode} 区搜索返回 N 个候选」日志，便于确认 adult
+   区是否有种子返回（mode=adult 取值正确；若返回 0 多为账号站点侧未开放成人区可见，或开关未开）。
+3. **通知等级回退默认**：`EventRulesEditor.defaultRule` 用注册表 `default_severity`（取代硬编码 info），
+   未配置事件显示其真实默认级别（error→错误/deleted→警告…）；通知区加「↺ 重置为默认」按钮（清空
+   events → 全部回退注册表默认开关+级别）。
+4. **整体字体调大**：`app.css` `html` 基准字号 16→17px（全站 rem 等比放大）。
+5. **站点类型并入全局**：抽出 `SiteTypesSection` 组件并入「全局」页；删除独立 `SiteTypes.svelte`、
+   路由 `site-types`、导航项。
+6. **全局设置分类折叠+搜索**：新增 `Collapsible` 组件；「全局」按类分组（网络/通知/隧道/数据刷新/站点类型），
+   默认折叠、点击展开；顶部搜索框按标题+关键词过滤并自动展开命中类目。
+7. **计时器「即将运行」卡死**：调度 ticker 30s→5s（cron 到点后很快刷新 `next`）；仪表盘倒计时归零
+   （next 过期）时带 6s 冷却地提前重载，拿到刷新后的下一次时间。
+
+实测：cargo 130 测试通过、clippy 无新增告警；前端 build 0 错；浏览器 5 页 0 JS 错；
+字号=17px、搜索过滤+自动展开、站点类型在全局内可编辑、严格度滑条 2 条、通知级别下拉含 warning/error。

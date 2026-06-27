@@ -137,6 +137,8 @@ export interface AccountCfg {
 
   /** 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。 */
   upload_share: number;
+  /** 推荐向导筛选严格度 0–100（0=宽松/量多，100=严格/质量高）。 */
+  recommend_strictness: number;
   max_add_per_cycle: number;
   enabled: boolean;
   /** 是否下载成人区；null=继承站点类型默认（默认关）。 */

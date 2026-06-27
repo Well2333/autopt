@@ -441,7 +441,12 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
     };
 
     let capacity_gb = cap_bytes as f64 / 1_073_741_824.0;
-    let rec = crate::recommend::recommend(site_kind, upload_mbs, capacity_gb);
+    // 严格度：优先 query 参数，否则取账号已存值，再否则 50。
+    let strictness = q
+        .get("strictness")
+        .and_then(|s| s.parse::<u8>().ok())
+        .unwrap_or_else(|| acct.map(|a| a.recommend_strictness).unwrap_or(50));
+    let rec = crate::recommend::recommend(site_kind, upload_mbs, capacity_gb, strictness);
     let note = if bandwidth_known {
         format!("{}（上传带宽 {} MB/s，读自下载器限速）", rec.note, upload_mbs)
     } else {

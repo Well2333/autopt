@@ -46,6 +46,8 @@
     border-color: var(--color-line);
   }
   html {
+    /* 基准字号上调（默认 16px → 17px ≈ +6%）：全站以 rem 度量，字体与间距等比放大，整体更易读。 */
+    font-size: 17px;
     -webkit-text-size-adjust: 100%;
     scrollbar-color: var(--color-line) transparent;
   }
