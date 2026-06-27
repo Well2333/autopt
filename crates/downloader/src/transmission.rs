@@ -222,6 +222,17 @@ impl Downloader for TransmissionClient {
         Ok(args.get("size-bytes").and_then(|v| v.as_u64()))
     }
 
+    async fn set_download_limit(&self, hash: &str, bytes_per_sec: i64) -> anyhow::Result<()> {
+        // Transmission：限速单位 KB/s。停下载传 0 KB/s 且 downloadLimited=true，种子继续上传。
+        let kb = (bytes_per_sec / 1024).max(0);
+        self.rpc(
+            "torrent-set",
+            json!({ "ids": [hash], "downloadLimited": true, "downloadLimit": kb }),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn speed_info(&self) -> anyhow::Result<Option<SpeedInfo>> {
         // session-stats：当前全局速率（B/s）；session-get：生效限速（KB/s，含 alt 模式）。
         let stats = self.rpc("session-stats", json!({})).await?;

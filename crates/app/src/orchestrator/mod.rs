@@ -389,7 +389,13 @@ impl Orchestrator {
                     *u += c.size_bytes;
                 }
             } else {
-                match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref()).await {
+                // 有限期 free → 记下到期时刻供观察监控；非 free / 永久 free 不记。
+                let free_until = if c.is_free && c.free_remaining_secs > 0 {
+                    Some(crate::util::now_secs() + c.free_remaining_secs)
+                } else {
+                    None
+                };
+                match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref(), free_until).await {
                     Ok(_) => {
                         added += 1;
                         added_to[di] += 1;
@@ -427,15 +433,22 @@ impl Orchestrator {
         acct: &AccountConfig,
         dl: &DownloaderConfig,
         client: &dyn Downloader,
+        free_until: Option<i64>,
     ) -> anyhow::Result<()> {
         let src = match site.gen_download(torrent_id).await? {
             DownloadSource::Url(u) => Source::Url(u),
             DownloadSource::Bytes(b) => Source::Bytes(b),
         };
+        let mut tag_list =
+            vec![tags::ROOT.to_string(), tags::site(&acct.kind), acct.tag(), tags::tid(torrent_id)];
+        // 有限期 free 的种子打 free_until 标签，供观察监控判断到期（无限期/非 free 不打）。
+        if let Some(ts) = free_until {
+            tag_list.push(tags::free_until(ts));
+        }
         let opts = AddOpts {
             save_path: dl.save_path.clone(),
             category: dl.category.clone(),
-            tags: vec![tags::ROOT.to_string(), tags::site(&acct.kind), acct.tag(), tags::tid(torrent_id)],
+            tags: tag_list,
             paused: dl.paused_on_add,
         };
         client.add(src, &opts).await?;
@@ -544,6 +557,59 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// 观察监控（绑定 monitor_cron，与其他下载器定时刷新共用 ticker）：处理有限期 free 的
+    /// 在下载种子。**仅查下载器进度 + 本地推算到期，不拉站点；无需单独的观察列表，
+    /// 仅凭种子上的 free_until 标签即可**。
+    /// - 已下完 → 去 free_until 标签（不再观察）。
+    /// - free **临近结束**仍未下完 → 停止下载(限速≈0)、保留上传、去标签，之后按常规种子对待。
+    /// - 仍在 free 期且在下载 → 继续观察，无动作。
+    ///
+    /// 「临近结束」= 距到期 ≤ MONITOR_GRACE（留出余量，确保在 free 真正结束前就停下，
+    /// 不再下载非 free 的字节、避免浪费下载量）。
+    pub async fn monitor_account(&self, account_id: &str) -> anyhow::Result<()> {
+        /// 提前停下载的余量（秒）：须 ≥ 监控周期，确保到期前必停。默认监控每分钟，留 2 分钟。
+        const MONITOR_GRACE: i64 = 120;
+        let now = crate::util::now_secs();
+        let dl_clients: Vec<(String, Arc<dyn Downloader>)> = {
+            let accounts = self.state.accounts.read().await;
+            let Some(rt) = accounts.iter().find(|a| a.id == account_id) else {
+                return Ok(());
+            };
+            rt.downloaders.iter().map(|d| (d.id.clone(), d.client.clone())).collect()
+        };
+        for (_dl_id, client) in &dl_clients {
+            let list = client.list().await.unwrap_or_default();
+            for t in &list {
+                if !t.tags.iter().any(|x| x == tags::ROOT) {
+                    continue;
+                }
+                let Some(free_until) = tags::parse_free_until(&t.tags) else {
+                    continue;
+                };
+                let tag = tags::free_until(free_until);
+                if t.progress >= 1.0 {
+                    // 已下完：不再需要观察。
+                    let _ = client.remove_tags(&[t.hash.clone()], &[tag]).await;
+                } else if now >= free_until - MONITOR_GRACE {
+                    // free 临近结束仍未下完：停下载、留上传，按常规对待。
+                    self.state.log(
+                        "warn",
+                        format!(
+                            "账号 {} 观察：{}（已下 {:.0}%）free 临近结束仍未下完，停止下载、保留上传",
+                            account_id, t.name, t.progress * 100.0
+                        ),
+                    );
+                    if let Err(e) = client.set_download_limit(&t.hash, 1).await {
+                        self.state.log("error", format!("停下载失败 {}: {e}", t.name));
+                    }
+                    let _ = client.remove_tags(&[t.hash.clone()], &[tag]).await;
+                }
+                // 否则：仍在 free 期、继续下载，保持观察（无动作）。
+            }
+        }
+        Ok(())
+    }
+
     /// 调度：单 ticker 每 30s 检查各账号各 cron 是否到点。
     pub fn spawn(self: Arc<Self>) {
         tokio::spawn(async move {
@@ -565,6 +631,7 @@ impl Orchestrator {
             let jobs = [
                 ("scan", acct.scan_cron(st).to_string()),
                 ("reclaim", acct.reclaim_cron(st).to_string()),
+                ("monitor", acct.monitor_cron(st).to_string()),
             ];
             for (job, cron) in jobs {
                 let key = format!("{}:{}", acct.id, job);
@@ -579,6 +646,10 @@ impl Orchestrator {
                     if job == "scan" {
                         if let Err(e) = self.scan_account(&acct.id, false).await {
                             self.state.log("error", format!("账号 {} 扫描出错: {e}", acct.id));
+                        }
+                    } else if job == "monitor" {
+                        if let Err(e) = self.monitor_account(&acct.id).await {
+                            self.state.log("error", format!("账号 {} 观察监控出错: {e}", acct.id));
                         }
                     } else if let Err(e) = self.reclaim_account(&acct.id, false).await {
                         self.state.log("error", format!("账号 {} 回收出错: {e}", acct.id));

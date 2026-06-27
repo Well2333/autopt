@@ -188,6 +188,17 @@ pub mod tags {
         tags.iter()
             .find_map(|t| t.strip_prefix("tid:").map(|s| s.to_string()))
     }
+    /// free 到期时间标签 `free_until:<unix秒>`（不用 `autopt:` 前缀，避免与 parse_site 冲突）。
+    /// 加种时若为有限期 free，打此标签；监控据此判断 free 是否到期。
+    pub fn free_until(unix_secs: i64) -> String {
+        format!("free_until:{unix_secs}")
+    }
+    /// 解析 `free_until:<ts>` 标签为 unix 秒。
+    pub fn parse_free_until(tags: &[String]) -> Option<i64> {
+        tags.iter()
+            .find_map(|t| t.strip_prefix("free_until:").and_then(|s| s.trim().parse::<i64>().ok()))
+    }
+
     /// 从标签集合里解析出 `autopt:<site>` 的 site（排除 root / protected）。
     pub fn parse_site(tags: &[String]) -> Option<String> {
         tags.iter().find_map(|t| {
@@ -273,5 +284,21 @@ mod tests {
         assert_eq!(tags::parse_tid(&t), Some("99".to_string()));
         assert_eq!(tags::parse_site(&t), Some("mteam".to_string()));
         assert_eq!(tags::parse_site(&["autopt:protected".to_string()]), None);
+    }
+
+    #[test]
+    fn free_until_tag_roundtrip_and_no_collision() {
+        assert_eq!(tags::free_until(1700000000), "free_until:1700000000");
+        let t = vec![
+            "autopt".to_string(),
+            "autopt:mteam".to_string(),
+            "tid:99".to_string(),
+            tags::free_until(1700000000),
+        ];
+        assert_eq!(tags::parse_free_until(&t), Some(1700000000));
+        // free_until 标签不应污染 site / tid 解析。
+        assert_eq!(tags::parse_site(&t), Some("mteam".to_string()));
+        assert_eq!(tags::parse_tid(&t), Some("99".to_string()));
+        assert_eq!(tags::parse_free_until(&["autopt".to_string()]), None);
     }
 }

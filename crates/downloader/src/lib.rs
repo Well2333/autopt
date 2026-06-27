@@ -92,6 +92,11 @@ pub trait Downloader: Send + Sync {
     async fn speed_info(&self) -> anyhow::Result<Option<SpeedInfo>> {
         Ok(None)
     }
+    /// 设置某个种子的下载限速（字节/秒）。用于「停止下载但保留上传」：传一个接近 0 的值
+    /// 即可基本停掉下载、同时该种子继续做种上传已有分块。默认 no-op。
+    async fn set_download_limit(&self, _hash: &str, _bytes_per_sec: i64) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -243,6 +243,21 @@ impl Downloader for QbitClient {
         Ok(free)
     }
 
+    async fn set_download_limit(&self, hash: &str, bytes_per_sec: i64) -> anyhow::Result<()> {
+        // qBit：limit 单位 B/s，0=不限速。停下载传 1（≈0），种子仍继续上传。
+        let limit = bytes_per_sec.max(1);
+        let url = self.url("/torrents/setDownloadLimit");
+        let resp = self
+            .client
+            .post(&url)
+            .header("Referer", &self.base)
+            .form(&[("hashes", hash.to_string()), ("limit", limit.to_string())])
+            .send()
+            .await?;
+        resp.error_for_status()?;
+        Ok(())
+    }
+
     async fn speed_info(&self) -> anyhow::Result<Option<SpeedInfo>> {
         // /transfer/info 同时给出当前全局速率与生效的全局限速（含 alt 模式），单位 B/s。
         let url = self.url("/transfer/info");
