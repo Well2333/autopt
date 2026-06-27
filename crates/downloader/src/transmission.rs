@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::{AddOpts, DlTorrent, Downloader, Source};
+use crate::{AddOpts, DlTorrent, Downloader, SpeedInfo, Source};
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 
@@ -221,6 +221,36 @@ impl Downloader for TransmissionClient {
         let args = self.rpc("free-space", json!({ "path": p })).await?;
         Ok(args.get("size-bytes").and_then(|v| v.as_u64()))
     }
+
+    async fn speed_info(&self) -> anyhow::Result<Option<SpeedInfo>> {
+        // session-stats：当前全局速率（B/s）；session-get：生效限速（KB/s，含 alt 模式）。
+        let stats = self.rpc("session-stats", json!({})).await?;
+        let sess = self.rpc("session-get", json!({})).await?;
+        Ok(Some(parse_session(&stats, &sess)))
+    }
+}
+
+/// 由 Transmission `session-stats` + `session-get` 组合出 SpeedInfo。
+/// 限速单位 KB/s → B/s；alt-speed 开启时以 alt 限速为准；某方向未启用限速则 None。
+pub fn parse_session(stats: &Value, sess: &Value) -> SpeedInfo {
+    let kbps = |v: &Value, key: &str| v.get(key).and_then(|x| x.as_u64()).map(|k| k * 1024);
+    let alt = sess.get("alt-speed-enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    let (up_limit, dl_limit) = if alt {
+        (kbps(sess, "alt-speed-up"), kbps(sess, "alt-speed-down"))
+    } else {
+        let up = sess.get("speed-limit-up-enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+        let dn = sess.get("speed-limit-down-enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+        (
+            if up { kbps(sess, "speed-limit-up") } else { None },
+            if dn { kbps(sess, "speed-limit-down") } else { None },
+        )
+    };
+    SpeedInfo {
+        up_speed: stats.get("uploadSpeed").and_then(|x| x.as_u64()).unwrap_or(0),
+        dl_speed: stats.get("downloadSpeed").and_then(|x| x.as_u64()).unwrap_or(0),
+        up_limit: up_limit.filter(|&n| n > 0),
+        dl_limit: dl_limit.filter(|&n| n > 0),
+    }
 }
 
 /// 极简 base64 编码（避免额外依赖）。
@@ -298,5 +328,31 @@ mod tests {
         assert_eq!(state_str(0), "stopped");
         assert_eq!(state_str(4), "downloading");
         assert_eq!(state_str(6), "seeding");
+    }
+
+    #[test]
+    fn session_speed_normal_limits() {
+        let stats = json!({ "uploadSpeed": 1000u64, "downloadSpeed": 2000u64 });
+        let sess = json!({
+            "alt-speed-enabled": false,
+            "speed-limit-up-enabled": true, "speed-limit-up": 100u64,      // 100 KB/s
+            "speed-limit-down-enabled": false, "speed-limit-down": 500u64
+        });
+        let s = parse_session(&stats, &sess);
+        assert_eq!(s.up_speed, 1000);
+        assert_eq!(s.up_limit, Some(100 * 1024));
+        assert_eq!(s.dl_limit, None); // down 限速未启用
+    }
+
+    #[test]
+    fn session_speed_alt_mode_overrides() {
+        let stats = json!({ "uploadSpeed": 0u64, "downloadSpeed": 0u64 });
+        let sess = json!({
+            "alt-speed-enabled": true, "alt-speed-up": 50u64, "alt-speed-down": 80u64,
+            "speed-limit-up-enabled": true, "speed-limit-up": 100u64
+        });
+        let s = parse_session(&stats, &sess);
+        assert_eq!(s.up_limit, Some(50 * 1024)); // alt 覆盖常规
+        assert_eq!(s.dl_limit, Some(80 * 1024));
     }
 }

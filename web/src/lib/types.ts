@@ -81,6 +81,9 @@ export interface Recommendation {
   max_add_per_cycle: number;
   note: string;
   capacity_gb: number;
+  upload_mbps?: number;
+  /** 是否从下载器读到上传限速；false=按默认值估算。 */
+  bandwidth_known?: boolean;
 }
 
 // ===== Config: Downloader (nested in account) =====
@@ -98,8 +101,6 @@ export interface DownloaderCfg {
   category: string | null;
   management_scope: ManagementScope;
   weight: number;
-  /** 该下载器所在主机的上传带宽 Mbps（推荐配置用）。 */
-  upload_mbps?: number | null;
   /** 额外缓存容量（字节）：常规加种以容量上限为目标；仅当空间已满且旧种都未达 H&R 无法回收时，
    *  允许临时超出上限、借这部分空间先收一个高价值突发新种，之后回收会把总量压回上限内。 */
   extra_buffer_bytes: number;

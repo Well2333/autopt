@@ -386,41 +386,62 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
     let acct = cfg.account(&aid);
     let site_kind = acct.map(|a| a.kind.as_str()).unwrap_or("mteam");
 
-    // 上传带宽：合计该账号各下载器的 upload_mbps（带宽绑定在下载器上）；未配则默认 100。
+    // 容量上限：合计配置里各下载器 capacity_cap。
     let mut cap_bytes: u64 = 0;
-    let mut upload_mbps: u32 = 0;
     if let Some(a) = acct {
         for d in &a.downloaders {
             if let Some(cap) = d.capacity_cap {
                 cap_bytes += cap;
             }
-            upload_mbps += d.upload_mbps.unwrap_or(0);
         }
     }
-    if upload_mbps == 0 {
-        upload_mbps = 100;
-    }
-    if cap_bytes == 0 {
-        // 回退：取该账号下载器的实时空闲空间合计
+
+    // 上传带宽：从下载器实时读取「全局上传限速」合计（带宽不再手填）。未读到则默认 100 并标注。
+    let mut up_limit_bps: u64 = 0;
+    let mut bandwidth_known = false;
+    {
         let accounts = st.accounts.read().await;
         if let Some(rt) = accounts.iter().find(|a| a.id == aid) {
             for d in &rt.downloaders {
-                if let Ok(Some(free)) = d.client.free_space(None).await {
-                    cap_bytes += free;
+                if let Ok(Some(si)) = d.client.speed_info().await {
+                    if let Some(lim) = si.up_limit {
+                        up_limit_bps += lim;
+                        bandwidth_known = true;
+                    }
+                }
+            }
+            if cap_bytes == 0 {
+                for d in &rt.downloaders {
+                    if let Ok(Some(free)) = d.client.free_space(None).await {
+                        cap_bytes += free;
+                    }
                 }
             }
         }
     }
+    // 字节/秒 → Mbps（比特）。
+    let upload_mbps: u32 = if bandwidth_known && up_limit_bps > 0 {
+        ((up_limit_bps * 8) / 1_000_000).max(1) as u32
+    } else {
+        100
+    };
+
     let capacity_gb = cap_bytes as f64 / 1_073_741_824.0;
     let rec = crate::recommend::recommend(site_kind, objective, upload_mbps, capacity_gb);
+    let note = if bandwidth_known {
+        format!("{}（上传带宽 {} Mbps，读自下载器限速）", rec.note, upload_mbps)
+    } else {
+        format!("{}（未在下载器读到上传限速，按 {} Mbps 估算；可在下载器设置全局限速以更准）", rec.note, upload_mbps)
+    };
     Ok(Json(json!({
         "admission_rules": rec.admission_rules,
         "objective": rec.objective,
         "eviction": rec.eviction,
         "max_add_per_cycle": rec.max_add_per_cycle,
-        "note": rec.note,
+        "note": note,
         "capacity_gb": capacity_gb,
         "upload_mbps": upload_mbps,
+        "bandwidth_known": bandwidth_known,
     })))
 }
 

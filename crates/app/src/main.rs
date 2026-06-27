@@ -126,7 +126,6 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         category: None,
         management_scope: Default::default(),
         weight: 1.0,
-        upload_mbps: None,
         extra_buffer_bytes: 0,
         reclaim_strategy: ReclaimStrategy::Passive,
         paused_on_add: true,

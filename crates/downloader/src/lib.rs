@@ -50,6 +50,29 @@ pub struct AddOpts {
     pub paused: bool,
 }
 
+/// 下载器全局速率与限速快照（字节/秒）。`*_limit` 为 None 表示该方向未设全局限速。
+#[derive(Debug, Clone, Default)]
+pub struct SpeedInfo {
+    /// 当前全局上传速率（B/s）。
+    pub up_speed: u64,
+    /// 当前全局下载速率（B/s）。
+    pub dl_speed: u64,
+    /// 全局上传限速（B/s）；None=未限速。
+    pub up_limit: Option<u64>,
+    /// 全局下载限速（B/s）；None=未限速。
+    pub dl_limit: Option<u64>,
+}
+
+impl SpeedInfo {
+    /// 上传链路是否已饱和（当前上传速率达限速的 `frac` 以上）。无已知限速则视为未饱和。
+    pub fn upload_saturated(&self, frac: f64) -> bool {
+        match self.up_limit {
+            Some(lim) if lim > 0 => self.up_speed as f64 >= lim as f64 * frac,
+            _ => false,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Downloader: Send + Sync {
     fn id(&self) -> &str;
@@ -65,6 +88,10 @@ pub trait Downloader: Send + Sync {
     async fn delete(&self, hash: &str, delete_files: bool) -> anyhow::Result<()>;
     /// 可用空间（字节）；None 表示该下载器不支持上报。
     async fn free_space(&self, path: Option<&str>) -> anyhow::Result<Option<u64>>;
+    /// 读取全局速率与限速；默认 None（未实现/不支持）。
+    async fn speed_info(&self) -> anyhow::Result<Option<SpeedInfo>> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

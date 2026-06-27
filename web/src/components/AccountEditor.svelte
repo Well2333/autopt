@@ -167,10 +167,7 @@
     }
   }
 
-  // ---- 养号偏好向导：偏好 + 容量 → 推荐规则/评分（带宽取各下载器合计）----
-  const totalUploadMbps = $derived(
-    account.downloaders.reduce((s, d) => s + (d.upload_mbps ?? 0), 0),
-  );
+  // ---- 养号偏好向导：偏好 + 容量 → 推荐规则/评分（上传带宽在 apply 时由后端读自下载器限速）----
   let recNote = $state<string | null>(null);
   let applying = $state(false);
   let advancedOpen = $state(false);
@@ -424,7 +421,7 @@
         <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-violet)]">养号偏好</h4>
         <p class="-mt-2 text-xs text-[var(--color-ink-faint)]">选偏好 + 填上传带宽，点「应用推荐」即依据 m-team 做种公式自动生成准入规则与评分策略。无需手写规则。</p>
 
-        <div class="grid gap-3 sm:grid-cols-[1fr_1fr_auto]">
+        <div class="grid gap-3 sm:grid-cols-[1fr_auto]">
           <Field label="优先目标">
             <div class="inline-flex w-full rounded-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-0.5 text-xs">
               {#each objectiveOpts as o (o.v)}
@@ -437,13 +434,11 @@
             </div>
             <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">{OBJECTIVE_DESC[account.objective]}</p>
           </Field>
-          <Field label="上传带宽合计 (Mbps)" hint="自动取各下载器的上传带宽合计（带宽在「下载器设置」里填）。影响每轮加种数与体积上限。">
-            <div class="field flex items-center !cursor-default text-[var(--color-ink-dim)]">{totalUploadMbps > 0 ? totalUploadMbps + ' Mbps' : '未填（按 100 估）'}</div>
-          </Field>
           <div class="flex items-end">
             <button class="btn btn-primary btn-sm w-full" onclick={applyRecommend} disabled={applying}>{applying ? '生成中…' : '✨ 应用推荐'}</button>
           </div>
         </div>
+        <p class="-mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">上传带宽在应用推荐时<b>自动读自下载器的全局上传限速</b>（无需手填）；下载器未设限速则按默认值估算。</p>
 
         {#if recNote}
           <div class="rounded-lg border px-3.5 py-2.5 text-[0.78rem] leading-relaxed" style="border-color:rgba(157,124,240,0.4);background:rgba(157,124,240,0.06);color:var(--color-ink-dim);">

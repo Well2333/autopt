@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use autopt_core::model::{tags, DownloadSource, ManagedView, TorrentView};
 use autopt_core::scoring;
-use autopt_downloader::{AddOpts, Downloader, Source};
+use autopt_downloader::{AddOpts, DlTorrent, Downloader, SpeedInfo, Source};
 use autopt_notify::{Notification, NotifKind};
 use autopt_site::SearchQuery;
 use serde::Serialize;
@@ -152,6 +152,8 @@ impl Orchestrator {
         // 各下载器当前用量（本账号标签内）+ 在管视图（被动回收挑 victim 用）
         let mut dl_used: Vec<u64> = Vec::with_capacity(dl_clients.len());
         let mut dl_views: Vec<Vec<ManagedView>> = Vec::with_capacity(dl_clients.len());
+        // 各下载器当前「正在下载」的种子数（含非托管，因带宽是全局共享的）——free 窗口下载估算用。
+        let mut dl_active: Vec<usize> = Vec::with_capacity(dl_clients.len());
         // 同站「非托管」（用户自有）做种数：不计空间、绝不触碰，但计入魔力/50 做种上限。
         let tracker_hosts = site.tracker_hosts();
         let mut nonmanaged_seeds = 0usize;
@@ -164,6 +166,7 @@ impl Orchestrator {
                 vec![]
             };
             nonmanaged_seeds += assemble::nonmanaged_same_site(&list, tracker_hosts).0;
+            dl_active.push(list.iter().filter(|t| is_actively_downloading(t)).count());
             for v in &views {
                 if !v.torrent_id.is_empty() {
                     existing.insert(v.torrent_id.clone());
@@ -171,6 +174,25 @@ impl Orchestrator {
             }
             dl_used.push(views.iter().map(|v| v.size_bytes).sum());
             dl_views.push(views);
+        }
+
+        // 读取各下载器全局速率与限速（自动，不再手填带宽）。读不到则该下载器无带宽门控。
+        let mut dl_speed: Vec<Option<SpeedInfo>> = Vec::with_capacity(dl_clients.len());
+        for (_, client) in &dl_clients {
+            dl_speed.push(client.speed_info().await.ok().flatten());
+        }
+        // 上传饱和门控（仅 max_upload）：若所有「已设上传限速」的下载器都已达 ≥90% 限速，
+        // 说明上传链路跑满，再加跑上传的新种也无法多吃上传——本轮停止加种。
+        let upload_saturated = matches!(acct.objective, scoring::Objective::MaxUpload) && {
+            let known: Vec<&SpeedInfo> =
+                dl_speed.iter().flatten().filter(|s| s.up_limit.is_some()).collect();
+            !known.is_empty() && known.iter().all(|s| s.upload_saturated(0.9))
+        };
+        if upload_saturated {
+            self.state.log(
+                "info",
+                format!("账号 {} 上传链路已饱和（≥90% 限速），本轮不再添加上传型种子", acct.id),
+            );
         }
 
         // 账号同站做种总数（托管 + 非托管）；≥50 则基础做种魔力饱和（m-team 50 上限）。
@@ -228,8 +250,11 @@ impl Orchestrator {
         let mut added = 0usize;
         // 突发预留每轮只给最优的那一个高价值新种（候选已按评分降序，故首个用到突发的即最优）。
         let mut burst_used = false;
+        // 本轮已加到各下载器的新种数（都在下载，计入 free 窗口下载竞争）。
+        let mut added_to: Vec<usize> = vec![0; dl_clients.len()];
         for (c, score) in admitted.into_iter().take(try_n) {
-            if added >= max_add {
+            // 上传链路已饱和（max_upload）→ 本轮停止加种（upload_saturated 恒定，首次即退出）。
+            if upload_saturated || added >= max_add {
                 break;
             }
             self.state.log(
@@ -281,6 +306,28 @@ impl Orchestrator {
             };
             let di = idx_of(&dl_clients, &dl_cfg.id);
 
+            // —— 下载带宽门控：free 种子须有较大把握在剩余 free 时间内下完，否则跳过 ——
+            // （避免下到一半 free 过期、已下部分被计入下载量而浪费）。
+            if c.is_free && c.free_remaining_secs > 0 {
+                if let Some(Some(si)) = dl_speed.get(di) {
+                    if let Some(dl_limit) = si.dl_limit {
+                        // 竞争数 = 该下载器「当前在下 + 本轮已加」的种子（带宽全局共享）。
+                        let competitors = dl_active.get(di).copied().unwrap_or(0) + added_to[di];
+                        if !free_window_fits(c.size_bytes, dl_limit, c.free_remaining_secs, competitors) {
+                            self.state.log(
+                                "info",
+                                format!(
+                                    "账号 {} 跳过 {}（{:.1}GiB）：下载带宽不足以在剩余 free {:.1}h 内下完（限速 {:.0}MiB/s、同时在下 {} 个），避免浪费下载量",
+                                    acct.id, c.name, c.size_gb, c.free_remaining_secs as f64 / 3600.0,
+                                    dl_limit as f64 / 1_048_576.0, competitors
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // —— 被动回收：先腾位（dry_run 仅预览）——
             if !victims.is_empty() {
                 let names: Vec<String> = victims.iter().take(8).map(|v| v.name.clone()).collect();
@@ -329,6 +376,7 @@ impl Orchestrator {
                     format!("[模拟] 账号 {} 将加种 [{}] {} @ {}", acct.id, c.torrent_id, c.name, dl_cfg.id),
                 );
                 added += 1;
+                added_to[di] += 1;
                 if let Some(u) = dl_used.get_mut(di) {
                     *u += c.size_bytes;
                 }
@@ -336,6 +384,7 @@ impl Orchestrator {
                 match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref()).await {
                     Ok(_) => {
                         added += 1;
+                        added_to[di] += 1;
                         if let Some(u) = dl_used.get_mut(di) {
                             *u += c.size_bytes;
                         }
@@ -538,6 +587,27 @@ fn idx_of(dls: &[(String, Arc<dyn Downloader>)], id: &str) -> usize {
     dls.iter().position(|(i, _)| i == id).unwrap_or(0)
 }
 
+/// 该种子是否正在占用下载带宽（未完成且非暂停/停止）。用于 free 窗口下载竞争估算。
+fn is_actively_downloading(t: &DlTorrent) -> bool {
+    if t.progress >= 1.0 {
+        return false;
+    }
+    let s = t.state.to_ascii_lowercase();
+    !(s.contains("paus") || s.contains("stop") || s.contains("error") || s.contains("queued"))
+}
+
+/// free 窗口下载可行性（纯逻辑，可单测）：悲观假设下载带宽在 `competitors+1` 个种子间均分、
+/// 整个窗口都在竞争，留 30% 安全余量。返回 true=有较大把握下完。
+/// `dl_limit_bps`=0 视为「未限速/未知」→ 不约束（返回 true）。
+fn free_window_fits(size_bytes: u64, dl_limit_bps: u64, free_secs: i64, competitors: usize) -> bool {
+    if dl_limit_bps == 0 || free_secs <= 0 {
+        return true;
+    }
+    let budget =
+        (dl_limit_bps as u128) * (free_secs as u128) * 7 / 10 / (competitors as u128 + 1);
+    size_bytes as u128 <= budget
+}
+
 /// 计算某下载器需腾出的字节数：托管总量超出 `capacity_cap` 的部分（回收的目标是压回 cap 以内）。
 /// 无 cap 则不主动回收。
 pub fn compute_need_bytes(dl: &DownloaderConfig, managed_used: u64) -> u64 {
@@ -718,7 +788,6 @@ mod tests {
             category: None,
             management_scope: ManagementScope::default(),
             weight: 1.0,
-            upload_mbps: None,
             extra_buffer_bytes: 0,
             reclaim_strategy: crate::config::ReclaimStrategy::Passive,
             paused_on_add: true,
@@ -734,6 +803,42 @@ mod tests {
         assert_eq!(compute_need_bytes(&dl(Some(100 * GB)), 130 * GB), 30 * GB);
         assert_eq!(compute_need_bytes(&dl(Some(100 * GB)), 80 * GB), 0);
         assert_eq!(compute_need_bytes(&dl(None), 999 * GB), 0);
+    }
+
+    #[test]
+    fn free_window_unlimited_or_unknown_never_blocks() {
+        // 限速 0（未知/未限速）→ 不约束；free 时长 0/负 → 不约束。
+        assert!(free_window_fits(100 * GB, 0, 3600, 0));
+        assert!(free_window_fits(100 * GB, 10_000_000, 0, 0));
+    }
+
+    #[test]
+    fn free_window_blocks_when_too_big_for_window() {
+        // 10 MiB/s 限速、剩余 free 1h、独占：预算 = 10Mi×3600×0.7 ≈ 25.2 GiB。
+        let limit = 10 * 1024 * 1024; // 10 MiB/s
+        assert!(free_window_fits(20 * GB, limit, 3600, 0)); // 20 < 25.2 → 可下完
+        assert!(!free_window_fits(30 * GB, limit, 3600, 0)); // 30 > 25.2 → 跳过
+    }
+
+    #[test]
+    fn free_window_concurrency_shrinks_budget() {
+        // 同样 limit/窗口，竞争者越多每个种子分到越少 → 同一体积从可行变不可行。
+        let limit = 10 * 1024 * 1024;
+        assert!(free_window_fits(20 * GB, limit, 3600, 0)); // 独占可行
+        assert!(!free_window_fits(20 * GB, limit, 3600, 3)); // 4 个均分 → 预算约 6.3GiB → 跳过
+    }
+
+    #[test]
+    fn actively_downloading_excludes_paused_and_complete() {
+        let mk = |progress: f64, state: &str| DlTorrent {
+            progress,
+            state: state.into(),
+            ..Default::default()
+        };
+        assert!(is_actively_downloading(&mk(0.5, "downloading")));
+        assert!(!is_actively_downloading(&mk(1.0, "seeding"))); // 已完成
+        assert!(!is_actively_downloading(&mk(0.5, "pausedDL"))); // 暂停不占带宽
+        assert!(!is_actively_downloading(&mk(0.5, "queuedDL"))); // 排队中暂不占
     }
 
     // ---- 回收放置规划 plan_placement ----
@@ -772,7 +877,7 @@ mod tests {
         scoring::Objective::default().weights()
     }
 
-    fn cand(used_gb: u64, cap_gb: u64, extra_gb: u64, views: &[ManagedView]) -> EvictCand {
+    fn cand(used_gb: u64, cap_gb: u64, extra_gb: u64, views: &[ManagedView]) -> EvictCand<'_> {
         EvictCand {
             idx: 0,
             cap: cap_gb * GB,

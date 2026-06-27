@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::{AddOpts, DlTorrent, Downloader, Source};
+use crate::{AddOpts, DlTorrent, Downloader, SpeedInfo, Source};
 
 pub struct QbitClient {
     client: reqwest::Client,
@@ -242,6 +242,31 @@ impl Downloader for QbitClient {
             .and_then(|x| x.as_u64());
         Ok(free)
     }
+
+    async fn speed_info(&self) -> anyhow::Result<Option<SpeedInfo>> {
+        // /transfer/info 同时给出当前全局速率与生效的全局限速（含 alt 模式），单位 B/s。
+        let url = self.url("/transfer/info");
+        let v: Value = self
+            .client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(Some(parse_transfer_info(&v)))
+    }
+}
+
+/// 解析 qBit `/transfer/info`：限速为 0 视为「未限速」(None)。
+pub fn parse_transfer_info(v: &Value) -> SpeedInfo {
+    let nz = |key: &str| v.get(key).and_then(|x| x.as_u64()).filter(|&n| n > 0);
+    SpeedInfo {
+        up_speed: v.get("up_info_speed").and_then(|x| x.as_u64()).unwrap_or(0),
+        dl_speed: v.get("dl_info_speed").and_then(|x| x.as_u64()).unwrap_or(0),
+        up_limit: nz("up_rate_limit"),
+        dl_limit: nz("dl_rate_limit"),
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +302,17 @@ mod tests {
     fn map_torrent_empty_tags() {
         let d = map_torrent(&json!({"hash":"h","tags":""}));
         assert!(d.tags.is_empty());
+    }
+
+    #[test]
+    fn transfer_info_maps_speeds_and_limits() {
+        let s = parse_transfer_info(&json!({
+            "up_info_speed": 1048576u64, "dl_info_speed": 2097152u64,
+            "up_rate_limit": 5242880u64, "dl_rate_limit": 0u64
+        }));
+        assert_eq!(s.up_speed, 1048576);
+        assert_eq!(s.dl_speed, 2097152);
+        assert_eq!(s.up_limit, Some(5242880));
+        assert_eq!(s.dl_limit, None); // 0 → 未限速
     }
 }

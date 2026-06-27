@@ -34,7 +34,6 @@
       category: null,
       management_scope: { mode: 'by_tag' },
       weight: 1,
-      upload_mbps: null,
       extra_buffer_bytes: 0,
       reclaim_strategy: 'passive',
       paused_on_add: true,
@@ -173,12 +172,11 @@
       </Field>
     </div>
 
-    <!-- 上传带宽 -->
-    <div class="grid gap-3 sm:grid-cols-2">
-      <Field label="上传带宽 upload (Mbps)" hint="该下载器所在主机的上传带宽，养号偏好向导据此推荐每轮加种数/体积上限。">
-        <input class="field" type="number" min="0" step="10" placeholder="如 100" value={d.upload_mbps ?? ''} oninput={(e) => (d = { ...d, upload_mbps: (e.currentTarget as HTMLInputElement).value === '' ? null : +(e.currentTarget as HTMLInputElement).value })} />
-      </Field>
-    </div>
+    <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">
+      💡 上传/下载带宽<b>自动读取下载器的全局限速</b>（无需手填）：下载限速用于估算 free 时间内能否下完、
+      跳过来不及下完的种子；上传限速用于判断上传链路是否跑满。若下载器未设全局限速，则相关门控不生效——
+      建议在下载器里设好全局限速以获得最佳调度。
+    </p>
 
     <div class="grid gap-3 sm:grid-cols-3">
       <Field label="权重 weight" hint="多下载器分配候选种子的相对权重。">
