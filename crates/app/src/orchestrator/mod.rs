@@ -824,6 +824,19 @@ fn apply_retention(views: &mut [ManagedView], retention: &autopt_core::rules::Ru
     }
 }
 
+/// 下一次应触发 free 到期监控的延迟秒数（纯逻辑，可单测）。P0 事件驱动定时器用：
+/// 取所有「未到期」free_until 中最早的 `free_until − grace`，相对 `now` 的延迟（不为负）。
+/// 无未到期 free 种 → None（不设定时器）。已过 grace 的 → 0（立即触发）。
+/// 接线（P0.3：用此延迟 arm tokio 定时器触发 monitor）待用户确认 timer-before-lock 后落地。
+#[allow(dead_code)]
+fn next_free_deadline(free_untils: &[i64], now: i64, grace: i64) -> Option<i64> {
+    free_untils
+        .iter()
+        .filter(|&&t| t > now) // 已到期的交给 monitor 常规清理，不计
+        .map(|&t| (t - grace - now).max(0))
+        .min()
+}
+
 /// 该种子是否正在占用下载带宽（未完成且非暂停/停止）。用于 free 窗口下载竞争估算。
 fn is_actively_downloading(t: &DlTorrent) -> bool {
     if t.progress >= 1.0 {
@@ -1058,6 +1071,34 @@ mod tests {
         let limit = 10 * 1024 * 1024; // 10 MiB/s
         assert!(free_window_fits(20 * GB, limit, 3600, 0)); // 20 < 25.2 → 可下完
         assert!(!free_window_fits(30 * GB, limit, 3600, 0)); // 30 > 25.2 → 跳过
+    }
+
+    #[test]
+    fn next_free_deadline_empty_is_none() {
+        assert_eq!(next_free_deadline(&[], 1000, 120), None);
+    }
+
+    #[test]
+    fn next_free_deadline_picks_earliest() {
+        let now = 1000;
+        // 触发时刻 = free_until − grace；取最早的延迟。500 那个最早：(1000+500)−120−1000 = 380。
+        assert_eq!(next_free_deadline(&[now + 1000, now + 500, now + 3000], now, 120), Some(380));
+    }
+
+    #[test]
+    fn next_free_deadline_past_grace_is_zero() {
+        let now = 1000;
+        // free_until 在 grace 窗口内（now+60，grace 120）→ 触发时刻已过 → 立即(0)，不返回负。
+        assert_eq!(next_free_deadline(&[now + 60], now, 120), Some(0));
+    }
+
+    #[test]
+    fn next_free_deadline_ignores_expired() {
+        let now = 1000;
+        // 已到期(≤now)的不计；只剩 now+500 → 380。
+        assert_eq!(next_free_deadline(&[now - 10, now, now + 500], now, 120), Some(380));
+        // 全部已到期 → None。
+        assert_eq!(next_free_deadline(&[now - 100, now - 5], now, 120), None);
     }
 
     #[test]
