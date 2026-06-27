@@ -112,7 +112,6 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         target_ratio: None,
         allow_break_hnr: false,
         upload_share: 50,
-        eviction: Default::default(),
         max_add_per_cycle: 5,
         enabled: true,
         include_adult: None,

@@ -81,15 +81,6 @@ impl CacheStore {
         f(e);
     }
 
-    /// 失效某下载器的 T3（加/删种后调用，使下次轮询立即重取全量）。
-    #[allow(dead_code)] // 后续阶段：各消费方改读缓存时在写操作后调用
-    pub async fn invalidate_full_list(&self, acct: &str, dl: &str) {
-        let mut g = self.map.write().await;
-        if let Some(e) = g.get_mut(&(acct.to_string(), dl.to_string())) {
-            e.t3_at = 0;
-        }
-    }
-
     /// 写入/更新某种子的站点信息（扫描搜索结果顺带填充）。
     pub async fn put_site(&self, acct: &str, tid: &str, info: SiteInfo) {
         if tid.is_empty() {

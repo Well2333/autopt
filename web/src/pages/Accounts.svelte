@@ -61,7 +61,6 @@
       target_ratio: null,
       allow_break_hnr: false,
       upload_share: 50,
-      eviction: 'preserve_large',
       max_add_per_cycle: 5,
       enabled: true,
       downloaders: [],

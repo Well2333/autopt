@@ -6,7 +6,6 @@ pub mod crypto;
 use anyhow::Context;
 use autopt_core::rules::RuleSet;
 use autopt_core::scope::ManagementScope;
-use autopt_core::scoring::EvictionGranularity;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -138,13 +137,6 @@ pub struct TunnelConfig {
     pub named_hostname: String,
 }
 
-impl TunnelConfig {
-    #[allow(dead_code)]
-    pub fn has_named(&self) -> bool {
-        !self.named_token_enc.is_empty() && !self.named_hostname.is_empty()
-    }
-}
-
 // ===================== 站点类型（全局） =====================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,8 +212,6 @@ pub struct AccountConfig {
     /// 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。
     #[serde(default = "default_upload_share")]
     pub upload_share: u8,
-    #[serde(default)]
-    pub eviction: EvictionGranularity,
     #[serde(default = "default_max_add")]
     pub max_add_per_cycle: u32,
     #[serde(default = "yes")]
@@ -254,7 +244,6 @@ impl AccountConfig {
     pub fn reclaim_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.reclaim_cron.as_deref().unwrap_or(&st.reclaim_cron)
     }
-    #[allow(dead_code)]
     pub fn monitor_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.monitor_cron.as_deref().unwrap_or(&st.monitor_cron)
     }
@@ -618,7 +607,6 @@ mod tests {
             target_ratio: None,
             allow_break_hnr: false,
             upload_share: 50,
-            eviction: EvictionGranularity::default(),
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,
@@ -647,7 +635,6 @@ mod tests {
             target_ratio: None,
             allow_break_hnr: false,
             upload_share: 50,
-            eviction: EvictionGranularity::default(),
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,
@@ -674,7 +661,6 @@ mod tests {
             target_ratio: None,
             allow_break_hnr: false,
             upload_share: 50,
-            eviction: EvictionGranularity::default(),
             max_add_per_cycle: 5,
             enabled: true,
             include_adult: None,

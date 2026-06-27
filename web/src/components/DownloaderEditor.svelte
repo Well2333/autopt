@@ -223,7 +223,7 @@
           <b>主动（含被动）</b>：在被动以旧换新之外，还按回收计划<b>定时巡检</b>，只要托管总量超出容量上限（如借用过额外缓存后），就删低价值旧种，把总量压回上限以内。
         {/if}
       </p>
-      <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">挑哪些种子按账号的「驱逐策略」。是否实际删除由运行模式决定——启用即实际运行；预演请用账号级的「模拟运行测试」。</p>
+      <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">删谁=按种子当前「上行价值 / 魔力价值」双维度自动选最低者（无需配置）；想保留特定种子用账号·高级·「回收」规则。是否实际删除由运行模式决定——启用即实际运行，预演用账号级「模拟运行测试」。</p>
 
       <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
         <div><div class="text-sm font-semibold">添加后暂停 paused_on_add</div><div class="text-xs text-[var(--color-ink-faint)]">加种后先暂停，不立即开始下载。</div></div>

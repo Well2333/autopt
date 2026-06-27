@@ -5,8 +5,6 @@
 // ============================================================
 
 // ===== shared enums =====
-export type Objective = 'balanced' | 'max_upload' | 'max_bonus';
-export type Eviction = 'preserve_large' | 'fewest_deletions' | 'min_overshoot';
 export type ScopeMode = 'by_tag' | 'by_path' | 'by_tag_and_path' | 'off';
 export type DownloaderKind = 'qbittorrent' | 'transmission';
 
@@ -139,7 +137,6 @@ export interface AccountCfg {
 
   /** 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。 */
   upload_share: number;
-  eviction: Eviction;
   max_add_per_cycle: number;
   enabled: boolean;
   /** 是否下载成人区；null=继承站点类型默认（默认关）。 */

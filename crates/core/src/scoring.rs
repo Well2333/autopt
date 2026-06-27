@@ -61,19 +61,6 @@ fn sat(x: f64, k: f64) -> f64 {
     x / (x + k)
 }
 
-/// 同优先级淘汰粒度（spec §19.2）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EvictionGranularity {
-    /// 优先删小种，保住大种（默认）。
-    #[default]
-    PreserveLarge,
-    /// 优先删大种，少删几个。
-    FewestDeletions,
-    /// 背包式选「刚好腾够」。
-    MinOvershoot,
-}
-
 const SQRT2: f64 = std::f64::consts::SQRT_2;
 /// 官方种子相对基础贡献的加权系数（其加成独立、体积超线性、无 50 做种上限）。
 const OFFICIAL_K: f64 = 0.5;
@@ -278,104 +265,6 @@ pub fn reclaim_eligible(mv: &ManagedView, allow_break_hnr: bool) -> bool {
     mv.hnr_satisfied || allow_break_hnr
 }
 
-/// 把可回收候选按「单位空间收益」升序排序，返回原始下标。
-pub fn rank_candidates(views: &[ManagedView], w: &ScoringWeights, allow_break_hnr: bool) -> Vec<usize> {
-    let mut idx: Vec<usize> = views
-        .iter()
-        .enumerate()
-        .filter(|(_, mv)| reclaim_eligible(mv, allow_break_hnr))
-        .map(|(i, _)| i)
-        .collect();
-    idx.sort_by(|&a, &b| {
-        value_per_gb(&views[a], w)
-            .partial_cmp(&value_per_gb(&views[b], w))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    idx
-}
-
-/// 为腾出 `need_bytes` 选择要删除的候选下标。
-/// `ranked` 已按价值升序；`w` 为排序所用权重（用于在同价值组内做体积次级排序）。
-pub fn select_for_space(
-    views: &[ManagedView],
-    ranked: &[usize],
-    need_bytes: u64,
-    granularity: EvictionGranularity,
-    w: &ScoringWeights,
-) -> Vec<usize> {
-    if need_bytes == 0 {
-        return vec![];
-    }
-    match granularity {
-        EvictionGranularity::PreserveLarge | EvictionGranularity::FewestDeletions => {
-            // 价值为主键（保持低价值优先），同价值组内按体积做次级排序。
-            let mut order = ranked.to_vec();
-            order.sort_by(|&a, &b| {
-                let va = value_per_gb(&views[a], w);
-                let vb = value_per_gb(&views[b], w);
-                match va.partial_cmp(&vb).unwrap_or(std::cmp::Ordering::Equal) {
-                    std::cmp::Ordering::Equal => {
-                        if granularity == EvictionGranularity::PreserveLarge {
-                            views[a].size_bytes.cmp(&views[b].size_bytes) // 小的先
-                        } else {
-                            views[b].size_bytes.cmp(&views[a].size_bytes) // 大的先
-                        }
-                    }
-                    other => other,
-                }
-            });
-            accumulate(views, &order, need_bytes)
-        }
-        EvictionGranularity::MinOvershoot => min_overshoot(views, ranked, need_bytes),
-    }
-}
-
-fn accumulate(views: &[ManagedView], order: &[usize], need_bytes: u64) -> Vec<usize> {
-    let mut freed = 0u64;
-    let mut chosen = vec![];
-    for &i in order {
-        if freed >= need_bytes {
-            break;
-        }
-        freed += views[i].size_bytes;
-        chosen.push(i);
-    }
-    chosen
-}
-
-/// 贪心近似「刚好腾够」：在低价值候选里挑使溢出最小的组合。
-fn min_overshoot(views: &[ManagedView], ranked: &[usize], need_bytes: u64) -> Vec<usize> {
-    // 先按价值升序取一个能覆盖的前缀，再尝试用更小的单个候选替换以减少溢出。
-    let base = accumulate(views, ranked, need_bytes);
-    let base_freed: u64 = base.iter().map(|&i| views[i].size_bytes).sum();
-    if base.is_empty() {
-        return base;
-    }
-    // 尝试：去掉最后一个，换成「刚好补足」的最小候选。
-    let mut best = base.clone();
-    let mut best_overshoot = base_freed.saturating_sub(need_bytes);
-    let without_last = &base[..base.len() - 1];
-    let freed_wo: u64 = without_last.iter().map(|&i| views[i].size_bytes).sum();
-    if freed_wo < need_bytes {
-        let still_need = need_bytes - freed_wo;
-        // 在 ranked 里找未选中、size >= still_need 且溢出最小者
-        if let Some(&pick) = ranked
-            .iter()
-            .filter(|i| !without_last.contains(i) && views[**i].size_bytes >= still_need)
-            .min_by_key(|i| views[**i].size_bytes)
-        {
-            let overshoot = (freed_wo + views[pick].size_bytes) - need_bytes;
-            if overshoot < best_overshoot {
-                best = without_last.to_vec();
-                best.push(pick);
-                best_overshoot = overshoot;
-            }
-        }
-    }
-    let _ = best_overshoot;
-    best
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,49 +438,16 @@ mod tests {
 
     #[test]
     fn protected_and_hnr_excluded() {
-        let w = Objective::Balanced.weights();
         let mut p = mv(1.0, 0, 1, 0, false);
         p.protected = true;
         let mut h = mv(1.0, 0, 1, 0, false);
         h.hnr_satisfied = false;
-        let views = vec![p, h, mv(1.0, 0, 1, 0, false)];
-        let ranked = rank_candidates(&views, &w, false);
-        assert_eq!(ranked, vec![2]); // 仅第三个可回收
-        // 允许突破 HnR 后，h 也进入
-        let ranked2 = rank_candidates(&views, &w, true);
-        assert!(ranked2.contains(&1));
-        assert!(!ranked2.contains(&0)); // protected 仍排除
-    }
-
-    #[test]
-    fn ranked_lowest_value_per_gb_first() {
-        let w = Objective::MaxUpload.weights();
-        let high = mv(2.0, 20 * 1_048_576, 1, 5, true); // 高上传+free
-        let low = mv(2.0, 0, 40, 0, false); // 零上传+饱和
-        let views = vec![high, low];
-        let ranked = rank_candidates(&views, &w, false);
-        assert_eq!(ranked[0], 1); // low 先被回收
-    }
-
-    #[test]
-    fn preserve_large_deletes_small_first() {
-        let w = Objective::Balanced.weights();
-        // 三个同「单位空间价值」：leechers>0 消除饱和惩罚、零上传零闲置、同 seeders/free，
-        // value = w_bonus·size·rarity ⇒ value_per_gb = w_bonus·rarity，与体积无关（相同）。
-        let small = mv(2.0, 0, 5, 5, false);
-        let mid = mv(10.0, 0, 5, 5, false);
-        let big = mv(40.0, 0, 5, 5, false);
-        let views = vec![big, mid, small]; // 顺序打乱
-        let ranked = rank_candidates(&views, &w, false);
-        let need = (3.0 * 1_073_741_824.0) as u64; // 需 3GB
-        // preserve_large：先删小的，不动 40GB 大种
-        let chosen = select_for_space(&views, &ranked, need, EvictionGranularity::PreserveLarge, &w);
-        assert!(chosen.iter().all(|&i| views[i].size_gb < 40.0));
-        // fewest：直接删一个大的覆盖
-        let chosen2 =
-            select_for_space(&views, &ranked, need, EvictionGranularity::FewestDeletions, &w);
-        assert_eq!(chosen2.len(), 1);
-        assert_eq!(views[chosen2[0]].size_gb, 40.0);
+        let ok = mv(1.0, 0, 1, 0, false);
+        assert!(!reclaim_eligible(&p, false)); // protected 永不回收
+        assert!(!reclaim_eligible(&h, false)); // 未满足 HnR 不回收
+        assert!(reclaim_eligible(&ok, false)); // 正常可回收
+        assert!(reclaim_eligible(&h, true)); // 允许突破 HnR 后 h 进入
+        assert!(!reclaim_eligible(&p, true)); // protected 仍排除
     }
 
     #[test]
@@ -628,15 +484,5 @@ mod tests {
         let mut short = mv(20.0, 0, 5, 10, true);
         short.free_remaining_secs = 3600;
         assert!(candidate_score(&long, &w, false) > candidate_score(&short, &w, false));
-    }
-
-    #[test]
-    fn select_zero_need_is_empty() {
-        let w = Objective::Balanced.weights();
-        let views = vec![mv(1.0, 0, 1, 0, false)];
-        let ranked = rank_candidates(&views, &w, false);
-        assert!(
-            select_for_space(&views, &ranked, 0, EvictionGranularity::PreserveLarge, &w).is_empty()
-        );
     }
 }
