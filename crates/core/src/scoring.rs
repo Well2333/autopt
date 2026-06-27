@@ -159,10 +159,32 @@ fn swarm_competition(seeders: u64) -> f64 {
     1.0 / (1.0 + seeders as f64 / 10.0)
 }
 
+/// 「预测口径」上传价值 [0,2)：需求(leechers)÷竞争(seeders)×折扣倍数。
+/// 候选与在管种**同口径**（都只用 seeders/leechers/discount，不用实测 upspeed），
+/// 供「组合反馈式准入」公平比较（冷启动也可用，因不依赖实测产出）。
+pub fn predicted_upload_value(mv: &ManagedView) -> f64 {
+    sat(mv.leechers as f64, 8.0) * swarm_competition(mv.seeders) * mv.discount.upload_multiplier()
+}
+
+/// 单种「基础魔力贡献」排序键 `a = S · rarity(seeders)`（m-team 官方公式内层项）。
+/// arctan 全局饱和与官方 √ 包络是所有种子的共同因子、在排序里约掉，故准入/排序只用此内层键。
+/// （时间因子 f_time 对长期做种≈1，精确化留后续给 ManagedView 加 age 字段时引入。）
+pub fn base_bonus_contribution(mv: &ManagedView) -> f64 {
+    mv.size_gb * rarity(mv.seeders)
+}
+
+/// 官方种子「内层贡献」排序键 `q = S^1.5 · rarity`（官方独立池，无 50 上限）。非官方=0。
+pub fn official_bonus_contribution(mv: &ManagedView) -> f64 {
+    if mv.official {
+        mv.size_gb.powf(1.5) * rarity(mv.seeders)
+    } else {
+        0.0
+    }
+}
+
 pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights, base_saturated: bool) -> f64 {
-    let mult = mv.discount.upload_multiplier(); // 2xfree → 上传按 2 倍计入
-                                                // 上传预期 [0,2]：需求(leechers)/竞争(seeders) 经 sat 归一，再乘折扣加成
-    let upload_expect = sat(mv.leechers as f64, 8.0) * swarm_competition(mv.seeders) * mult;
+    // 上传预期 [0,2)：需求(leechers)/竞争(seeders)×折扣（与准入同口径）。
+    let upload_expect = predicted_upload_value(mv);
     // 魔力贡献：基础项 + 官方项（官方无 50 上限）。饱和时折扣非官方基础项。
     let (base, official) = bonus_parts(mv);
     let base_eff = if base_saturated { base * SATURATED_BASE_FACTOR } else { base };
