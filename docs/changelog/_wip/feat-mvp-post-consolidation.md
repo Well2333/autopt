@@ -9,6 +9,11 @@
   前端「在管种子」卡片下显示「累计 +X 加 · −Y 删」。
 
 ## 选种/回收增强（spec 2026-06-27-downloader-refresh-tiers）— 分阶段
+### Phase 5：回收双维度双排行（不参与偏好）
+- scoring：`upload_value`(上行速率+单位空间累计上传) + `bonus_value`(每GB魔力性价比)；
+  `select_reclaim`：按两维度各自排名，`keep_rank=min`，二者皆低者先删，腾够即停；某档归0禁用对应维度。
+- reclaim_account 改用 select_reclaim；预览展示「上行/魔力」两值与保留分。
+
 ### Phase 3：刷上行/刷魔力 双规则重构（不兼容）
 - AccountConfig：`admission_rules`/`objective`/`weights_override` → `upload_rules`+`bonus_rules`+`upload_share`(滑动条配额)。
 - 扫描：候选分类(仅匹配上行→上行/仅匹配魔力→魔力/双匹配→魔力/都不匹配→不准入)，各类用各自权重评分；

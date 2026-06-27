@@ -538,7 +538,9 @@ impl Orchestrator {
         let Some(st) = cfg.site_type(&acct.kind).cloned() else {
             return Ok(());
         };
-        let w = scoring::Objective::Balanced.weights(); // 回收用均衡权重（Phase 5 改双维度排行）
+        // 回收用双维度实时价值 + 双排行（不参与偏好）。某档归 0 则禁用对应维度。
+        let use_upload = acct.upload_share() > 0;
+        let use_bonus = acct.upload_share() < 100;
 
         let dl_clients: Vec<(String, Arc<dyn Downloader>)> = {
             let accounts = self.state.accounts.read().await;
@@ -559,29 +561,32 @@ impl Orchestrator {
             // 托管总量 vs 容量上限：超出部分即需回收（仅统计 autopt 托管种子，非托管不计）。
             let managed_used: u64 = managed.iter().map(|m| m.size_bytes).sum();
             let need = compute_need_bytes(dl, managed_used);
-            let ranked = scoring::rank_candidates(&managed, &w, acct.allow_break_hnr);
-            let to_delete: HashSet<usize> = if need > 0 {
-                scoring::select_for_space(&managed, &ranked, need, acct.eviction, &w)
-                    .into_iter()
-                    .collect()
-            } else {
-                HashSet::new()
-            };
+            // 双排行选删：keep_rank=min(上行名次, 魔力名次)，二者皆低者先删。
+            let del_order = scoring::select_reclaim(&managed, need, acct.allow_break_hnr, use_upload, use_bonus);
+            let to_delete: HashSet<usize> = del_order.iter().copied().collect();
 
-            // dry-run 预览 / live 实删
-            for &i in ranked.iter().take(20) {
+            // dry-run 预览：待删的在前，其余按「保留分」高的展示；最多 20 条。
+            let mut shown: Vec<usize> = del_order.clone();
+            for i in 0..managed.len() {
+                if !to_delete.contains(&i) {
+                    shown.push(i);
+                }
+            }
+            for &i in shown.iter().take(20) {
                 let m = &managed[i];
+                let uv = scoring::upload_value(m);
+                let bv = scoring::bonus_value(m);
                 preview.push(ReclaimItem {
                     account_id: acct.id.clone(),
                     downloader_id: dl_id.clone(),
                     info_hash: m.info_hash.clone(),
                     name: m.name.clone(),
                     size_bytes: m.size_bytes,
-                    value_per_gb: scoring::value_per_gb(m, &w),
+                    value_per_gb: uv.max(bv), // 保留分（任一维度高即被保护）
                     reason: if to_delete.contains(&i) {
-                        "空间压力 / 低单位空间收益".into()
+                        format!("二者皆低待删（上行 {:.2} / 魔力 {:.2}）", uv, bv)
                     } else {
-                        "候选（当前无压力）".into()
+                        format!("保留（上行 {:.2} / 魔力 {:.2}）", uv, bv)
                     },
                     would_delete: to_delete.contains(&i),
                 });

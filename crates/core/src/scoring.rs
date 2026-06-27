@@ -197,6 +197,79 @@ pub fn upload_potential(mv: &ManagedView) -> f64 {
 /// 0.5 ≈「很热的大体积普通 free（如 ~50GB、100+ 下载者）」或「中等热度的 2xfree 大种」。
 pub const HIGH_UPLOAD_POTENTIAL: f64 = 0.5;
 
+// ===================== 回收：双维度实时价值 + 双排行取低移除 =====================
+
+/// 上行价值 [0,1)（回收用，实时）：当前上行速率为主 + 单位空间累计上传。
+/// 没人下、长期零上传 → 趋 0。
+pub fn upload_value(mv: &ManagedView) -> f64 {
+    let rate = sat(mv.upload_speed as f64 / 1_048_576.0, 1.0); // 当前上行 MB/s 归一
+    let per_gb = sat(mv.upload_per_gb, 1.0); // 单位空间累计上传归一
+    0.6 * rate + 0.4 * per_gb
+}
+
+/// 魔力价值 [0,1)（回收用，实时）：每 GB 魔力性价比 = 估算魔力 / 体积，归一。
+/// 大/冷/官方/久 → 高。
+pub fn bonus_value(mv: &ManagedView) -> f64 {
+    let per_gb = estimate_bonus_rate(mv) / mv.size_gb.max(1e-6);
+    sat(per_gb, 2.0)
+}
+
+/// 给一组种子按 `key`（值越大越好）赋名次：返回与 `views` 等长的名次数组（1=最高）。
+fn rank_by(views: &[ManagedView], key: impl Fn(&ManagedView) -> f64) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..views.len()).collect();
+    idx.sort_by(|&a, &b| key(&views[b]).partial_cmp(&key(&views[a])).unwrap_or(std::cmp::Ordering::Equal));
+    let mut rank = vec![0usize; views.len()];
+    for (r, &i) in idx.iter().enumerate() {
+        rank[i] = r + 1;
+    }
+    rank
+}
+
+/// 双排行回收选择（纯逻辑）：对在管种子按 `upload_value`/`bonus_value` 各自排名，
+/// `keep_rank = min(两名次)`（在任一维度靠前即被保护）；从**不受保护且不违反 H&R** 的种子里，
+/// 按 `keep_rank` **从大到小**（两榜都靠后=二者皆低者最先）累计移除，直到腾够 `need` 字节。
+/// **不参与账号偏好**。`use_upload`/`use_bonus`：某档归 0 时禁用对应维度（只按另一维度排）。
+/// 返回待删原始下标（保持移除顺序）。
+pub fn select_reclaim(
+    views: &[ManagedView],
+    need: u64,
+    allow_break_hnr: bool,
+    use_upload: bool,
+    use_bonus: bool,
+) -> Vec<usize> {
+    if need == 0 {
+        return vec![];
+    }
+    let up_rank = rank_by(views, upload_value);
+    let bn_rank = rank_by(views, bonus_value);
+    let keep_rank = |i: usize| -> usize {
+        match (use_upload, use_bonus) {
+            (true, false) => up_rank[i],
+            (false, true) => bn_rank[i],
+            _ => up_rank[i].min(bn_rank[i]),
+        }
+    };
+    let mut elig: Vec<usize> = (0..views.len())
+        .filter(|&i| reclaim_eligible(&views[i], allow_break_hnr))
+        .collect();
+    // keep_rank 降序（最该删的在前）；同名次按体积降序（次级用大小，少删几个）。
+    elig.sort_by(|&a, &b| {
+        keep_rank(b)
+            .cmp(&keep_rank(a))
+            .then(views[b].size_bytes.cmp(&views[a].size_bytes))
+    });
+    let mut freed = 0u64;
+    let mut out = vec![];
+    for i in elig {
+        if freed >= need {
+            break;
+        }
+        freed += views[i].size_bytes;
+        out.push(i);
+    }
+    out
+}
+
 /// 是否可作为回收候选（保护 / HnR 守卫）。
 pub fn reclaim_eligible(mv: &ManagedView, allow_break_hnr: bool) -> bool {
     if mv.protected {
@@ -357,6 +430,34 @@ mod tests {
         let big_rare = mv(50.0, 0, 1, 0, false);
         let small_common = mv(1.0, 0, 30, 0, false);
         assert!(estimate_bonus_rate(&big_rare) > estimate_bonus_rate(&small_common));
+    }
+
+    #[test]
+    fn reclaim_protects_high_in_either_dimension() {
+        // A: 高上行(在传)、低魔力(小热门)；B: 低上行、高魔力(大冷门)；C: 二者皆低(小热门零上传)。
+        let mut a = mv(2.0, 20 * 1_048_576, 50, 30, false); // upspeed 高 → upload_value 高
+        a.info_hash = "a".into();
+        let mut b = mv(80.0, 0, 1, 0, false); // 大体积冷门 → bonus_value 高
+        b.info_hash = "b".into();
+        let mut c = mv(2.0, 0, 50, 0, false); // 小、热门(不稀缺)、零上传 → 二者皆低
+        c.info_hash = "c".into();
+        let views = vec![a, b, c];
+        // 需要腾 1GB → 只删一个，应是 C（二者皆低）。
+        let del = select_reclaim(&views, 1_073_741_824, false, true, true);
+        assert_eq!(del.len(), 1);
+        assert_eq!(views[del[0]].info_hash, "c", "应优先删二者皆低的 C");
+    }
+
+    #[test]
+    fn reclaim_dimension_disable_uses_only_other() {
+        // 禁用上行维度后，仅按魔力价值排：删魔力最低者。
+        let big_cold = mv(80.0, 0, 1, 0, false); // 高魔力
+        let small_hot = mv(2.0, 50 * 1_048_576, 50, 50, false); // 低魔力但高上行
+        let views = vec![big_cold, small_hot];
+        // use_bonus only → 删魔力低的 small_hot（尽管它上行高）。
+        let del = select_reclaim(&views, 1_073_741_824, false, false, true);
+        assert_eq!(del.len(), 1);
+        assert!((views[del[0]].size_gb - 2.0).abs() < 1e-6, "应删魔力低的小种");
     }
 
     #[test]
