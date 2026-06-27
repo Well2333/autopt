@@ -1,5 +1,6 @@
 //! autopt 应用入口：装配配置/状态/编排/HTTP，并提供 WebUI 静态资源。
 
+mod cache;
 mod config;
 mod cronutil;
 mod embed;
@@ -51,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
 
     let orch = Arc::new(Orchestrator::new(state.clone()));
     orch.clone().spawn();
+    cache::spawn(state.clone());
     notify_manager::spawn(state.clone());
     notify_manager::spawn_summary(state.clone());
     state.log("info", "autopt 启动完成");

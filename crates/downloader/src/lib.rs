@@ -78,6 +78,10 @@ pub trait Downloader: Send + Sync {
     fn id(&self) -> &str;
     /// 列出全部种子（管理范围过滤由上层用 core::scope 处理）。
     async fn list(&self) -> anyhow::Result<Vec<DlTorrent>>;
+    /// 仅列出"正在下载"的种子（轻量，用于高频 T1 刷新）。默认=从全量过滤未完成的。
+    async fn list_downloading(&self) -> anyhow::Result<Vec<DlTorrent>> {
+        Ok(self.list().await?.into_iter().filter(|t| t.progress < 1.0).collect())
+    }
     /// 加种；返回 info_hash（若下载器提供）。
     async fn add(&self, src: Source, opts: &AddOpts) -> anyhow::Result<Option<String>>;
     /// 给已有种子补打标签（用于接管现有种子）。

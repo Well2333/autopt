@@ -50,6 +50,8 @@ pub struct Inner {
     pub tg_tunnel: tokio::sync::Mutex<Option<crate::telegram::TunnelHandle>>,
     /// 每账号每任务(`<account>:<job>`)的上次/下次运行时间，供主页展示。
     pub schedule: RwLock<std::collections::HashMap<String, AccountSchedule>>,
+    /// 下载器数据分级刷新缓存（运行态、仅内存）。
+    pub dl_cache: crate::cache::CacheStore,
 }
 
 /// 一个 (账号, 任务) 的调度时间（unix 秒，0=未知）。
@@ -84,6 +86,7 @@ impl AppState {
             tg_listener: tokio::sync::Mutex::new(None),
             tg_tunnel: tokio::sync::Mutex::new(None),
             schedule: RwLock::new(std::collections::HashMap::new()),
+            dl_cache: crate::cache::CacheStore::default(),
         }));
         Ok(st)
     }

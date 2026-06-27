@@ -141,6 +141,20 @@ impl Downloader for QbitClient {
         Ok(arr.iter().map(map_torrent).collect())
     }
 
+    async fn list_downloading(&self) -> anyhow::Result<Vec<DlTorrent>> {
+        // qBit 支持 filter=downloading，只返回下载中的种子（轻量，T1 用）。
+        let url = self.url("/torrents/info?filter=downloading");
+        let arr: Vec<Value> = self
+            .client
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(arr.iter().map(map_torrent).collect())
+    }
+
     async fn add(&self, src: Source, opts: &AddOpts) -> anyhow::Result<Option<String>> {
         let url = self.url("/torrents/add");
         let mut form = reqwest::multipart::Form::new();

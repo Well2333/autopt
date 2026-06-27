@@ -8,6 +8,14 @@
   ConfigStore 加 `count_kind`；`/api/dashboard` 暴露 `added_total`/`deleted_total`；
   前端「在管种子」卡片下显示「累计 +X 加 · −Y 删」。
 
+## 选种/回收增强（spec 2026-06-27-downloader-refresh-tiers）— 分阶段
+### Phase 1：分级刷新缓存 + EMA 平滑
+- 新增 `cache.rs`：`DlCache`(speed/up_ema/free_space/downloading/full_list + 各级时间戳) + `CacheStore`；
+  上行 EMA 平滑（`α=dt/(window+dt)`）。后台轮询 `cache::spawn` 按 T1/T2/T3 频率更新。
+- `GlobalConfig.refresh`（T1=10s/T2=60s/T3=300s/site=600s/ema窗=60s/上行饱和=90%，各带范围 clamp）。
+- `Downloader::list_downloading`（qBit `filter=downloading` 轻量子集，T1 用）。
+- 扫描上行饱和门控改读缓存平滑 EMA + 可配阈值（缓存冷则当次 speed_info 兜底）。
+
 ## 成人区下载开关（默认关）
 - SiteTypeConfig.include_adult(默认关) + AccountConfig.include_adult(Option,继承)；
   scan_account 开启时额外拉 m-team `mode=adult` 区并合并；前端账号编辑器加「下载成人区」开关。

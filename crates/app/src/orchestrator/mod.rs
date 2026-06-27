@@ -177,21 +177,32 @@ impl Orchestrator {
         }
 
         // 读取各下载器全局速率与限速（自动，不再手填带宽）。读不到则该下载器无带宽门控。
+        // 优先用分级缓存里的 speed（含平滑上行 EMA）；缓存冷则当次 speed_info 兜底。
+        let sat_frac = cfg.global.refresh.clamped().upload_saturation_pct as f64 / 100.0;
         let mut dl_speed: Vec<Option<SpeedInfo>> = Vec::with_capacity(dl_clients.len());
-        for (_, client) in &dl_clients {
-            dl_speed.push(client.speed_info().await.ok().flatten());
+        let mut dl_up_sat: Vec<Option<bool>> = Vec::with_capacity(dl_clients.len());
+        for (dl_id, client) in &dl_clients {
+            if let Some(c) = self.state.dl_cache.get(account_id, dl_id).await {
+                // 用平滑 EMA 判饱和；限速/下行用缓存的 speed。
+                dl_up_sat.push(c.speed.up_limit.map(|_| c.upload_saturated(sat_frac)));
+                dl_speed.push(Some(c.speed));
+            } else {
+                let s = client.speed_info().await.ok().flatten();
+                dl_up_sat.push(s.as_ref().and_then(|s| s.up_limit.map(|_| s.upload_saturated(sat_frac))));
+                dl_speed.push(s);
+            }
         }
-        // 上传饱和门控（仅 max_upload）：若所有「已设上传限速」的下载器都已达 ≥90% 限速，
+        // 上传饱和门控（仅 max_upload）：若所有「已设上传限速」的下载器都已达阈值（默认 90%），
         // 说明上传链路跑满，再加跑上传的新种也无法多吃上传——本轮停止加种。
         let upload_saturated = matches!(acct.objective, scoring::Objective::MaxUpload) && {
-            let known: Vec<&SpeedInfo> =
-                dl_speed.iter().flatten().filter(|s| s.up_limit.is_some()).collect();
-            !known.is_empty() && known.iter().all(|s| s.upload_saturated(0.9))
+            let known: Vec<bool> = dl_up_sat.iter().flatten().copied().collect();
+            !known.is_empty() && known.iter().all(|&s| s)
         };
         if upload_saturated {
             self.state.log(
                 "info",
-                format!("账号 {} 上传链路已饱和（≥90% 限速），本轮不再添加上传型种子", acct.id),
+                format!("账号 {} 上传链路已饱和（≥{}% 限速，平滑值），本轮不再添加上传型种子",
+                    acct.id, cfg.global.refresh.clamped().upload_saturation_pct),
             );
         }
 

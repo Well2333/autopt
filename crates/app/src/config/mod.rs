@@ -54,6 +54,77 @@ pub struct GlobalConfig {
     pub notifications: NotificationConfig,
     #[serde(default)]
     pub tunnel: TunnelConfig,
+    #[serde(default)]
+    pub refresh: RefreshConfig,
+}
+
+/// 下载器/站点数据分级刷新设置（全局默认；下载器可覆盖——后续阶段）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshConfig {
+    /// T1 实时（速度+正在下载的种子）刷新秒数。默认 10，范围 1–60。
+    #[serde(default = "d_t1")]
+    pub t1_secs: u64,
+    /// T2 磁盘可用空间刷新秒数。默认 60，范围 10–600。
+    #[serde(default = "d_t2")]
+    pub t2_secs: u64,
+    /// T3 全部种子列表刷新秒数。默认 300，范围 60–3600。
+    #[serde(default = "d_t3")]
+    pub t3_secs: u64,
+    /// 站点数据（魔力用）刷新秒数。默认 600，范围 60–3600。
+    #[serde(default = "d_site")]
+    pub site_secs: u64,
+    /// 上行速度平滑时间窗（秒）。默认 60。
+    #[serde(default = "d_ema")]
+    pub ema_window_secs: u64,
+    /// 上行饱和阈值百分比。默认 90，范围 50–100。
+    #[serde(default = "d_satpct")]
+    pub upload_saturation_pct: u8,
+}
+
+impl Default for RefreshConfig {
+    fn default() -> Self {
+        RefreshConfig {
+            t1_secs: d_t1(),
+            t2_secs: d_t2(),
+            t3_secs: d_t3(),
+            site_secs: d_site(),
+            ema_window_secs: d_ema(),
+            upload_saturation_pct: d_satpct(),
+        }
+    }
+}
+
+impl RefreshConfig {
+    /// 各值夹到允许范围（持久化/使用前调用）。
+    pub fn clamped(&self) -> RefreshConfig {
+        RefreshConfig {
+            t1_secs: self.t1_secs.clamp(1, 60),
+            t2_secs: self.t2_secs.clamp(10, 600),
+            t3_secs: self.t3_secs.clamp(60, 3600),
+            site_secs: self.site_secs.clamp(60, 3600),
+            ema_window_secs: self.ema_window_secs.clamp(5, 600),
+            upload_saturation_pct: self.upload_saturation_pct.clamp(50, 100),
+        }
+    }
+}
+
+fn d_t1() -> u64 {
+    10
+}
+fn d_t2() -> u64 {
+    60
+}
+fn d_t3() -> u64 {
+    300
+}
+fn d_site() -> u64 {
+    600
+}
+fn d_ema() -> u64 {
+    60
+}
+fn d_satpct() -> u8 {
+    90
 }
 
 /// cf 隧道：配了命名隧道用命名的，否则回退 trycloudflare（spec §9）。
