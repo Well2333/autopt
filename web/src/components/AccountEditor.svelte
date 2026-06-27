@@ -145,11 +145,13 @@
   let dryResult = $state<DryRunSample[] | null>(null);
   let dryLoading = $state(false);
   let dryError = $state<string | null>(null);
+  let dryOpen = $state(false); // 试运行结果以弹窗展示
 
   async function runDry(target: 'set' | Rule) {
     dryLoading = true;
     dryError = null;
     dryResult = null;
+    dryOpen = true;
     try {
       let res;
       if (target === 'set') {
@@ -579,11 +581,15 @@
           {/each}
           <button class="btn btn-ghost btn-xs w-full" onclick={addRule}>+ 添加规则</button>
         {/if}
-        <DryRunPanel result={dryResult} loading={dryLoading} error={dryError} />
       </div>
       <div class="min-w-0"><RhaiHelp {schema} /></div>
     </div>
   </div>
+</Modal>
+
+<!-- 试运行结果（弹窗）-->
+<Modal open={dryOpen} title="试运行结果" size="lg" onclose={() => { dryOpen = false; dryResult = null; dryError = null; }}>
+  <DryRunPanel result={dryResult} loading={dryLoading} error={dryError} />
 </Modal>
 
 <!-- import rules -->
