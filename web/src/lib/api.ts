@@ -10,6 +10,8 @@ import type {
   CronPreview,
   ReclaimPreviewItem,
   Recommendation,
+  Meta,
+  UpdateStatus,
 } from './types';
 
 export class ApiError extends Error {
@@ -134,6 +136,11 @@ export const api = {
     req<{ active: boolean; url?: string; expires_at?: number }>(
       '/notifications/telegram/tunnel',
     ),
+
+  // ===== meta / self-update =====
+  meta: () => req<Meta>('/meta'),
+  updateCheck: () => req<UpdateStatus>('/update/check', { method: 'POST' }),
+  updateApply: () => req<{ ok: boolean }>('/update/apply', { method: 'POST' }),
 };
 
 export const EVENTS_URL = BASE + '/events';

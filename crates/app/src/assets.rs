@@ -36,6 +36,14 @@ fn cloudflared_url() -> String {
     format!("{MIRROR_MAIN}/cloudflared/{}{}", platform_tag(), exe_suffix())
 }
 
+/// 可执行文件是否在 PATH 上。
+fn on_path(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}
+
 /// 解析/获取 cloudflared 可执行文件：
 /// 1) 环境变量 `AUTOPT_CLOUDFLARED`；2) 数据目录；3) 与本程序同目录；4) PATH(未知平台)；
 /// 5) 以上都没有 → 从 asset-mirror 按平台下载到数据目录。
@@ -58,8 +66,9 @@ pub async fn ensure_cloudflared(state: &AppState) -> anyhow::Result<String> {
             }
         }
     }
-    if platform_tag() == "unknown" {
-        return Ok(name); // 未覆盖平台：退回 PATH 查找
+    // PATH 上已有（如 Docker 镜像内置 /usr/local/bin/cloudflared）→ 用裸名交给 OS 解析。
+    if on_path(&name) || platform_tag() == "unknown" {
+        return Ok(name);
     }
     let url = cloudflared_url();
     state.log("info", format!("正在从镜像下载 cloudflared（{}）", platform_tag()));

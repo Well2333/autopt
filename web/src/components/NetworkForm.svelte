@@ -14,6 +14,7 @@
     { key: 'bark', label: 'Bark' },
     { key: 'ntfy', label: 'ntfy' },
     { key: 'smtp', label: 'SMTP' },
+    { key: 'update', label: '更新检测/下载' },
   ];
 
   function setProxy(v: string) {

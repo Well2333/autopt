@@ -168,6 +168,7 @@ export interface NetworkScopes {
   bark: boolean;
   ntfy: boolean;
   smtp: boolean;
+  update: boolean;
 }
 
 export interface NetworkConfig {
@@ -246,6 +247,31 @@ export interface RecommendTuning {
   min_portfolio: number;
 }
 
+/** 实验功能 · 本地观测：逐小时把在管种快照写入独立 data/observations.db，离线分析调参用。 */
+export interface ObservationConfig {
+  enabled: boolean;
+}
+
+/** 日志输出配置。 */
+export interface LoggingConfig {
+  /** error / warn / info / debug / trace；默认 info。 */
+  level: string;
+  /** 保留的轮转日志文件数。 */
+  keep_files: number;
+  /** xz / gzip / none。 */
+  compression: string;
+  /** xz 压缩级别 0–9（仅 compression=xz 时有意义）。 */
+  xz_level: number;
+  /** 日志时间戳时区："local" 或形如 "+09:00" 的偏移。 */
+  timezone: string;
+}
+
+/** 软件更新配置。 */
+export interface UpdateConfig {
+  /** 启动/定期自动检查新版本。 */
+  auto_check: boolean;
+}
+
 export interface GlobalConfig {
   network: NetworkConfig;
   notifications: NotifyConfig;
@@ -253,6 +279,12 @@ export interface GlobalConfig {
   refresh?: RefreshConfig;
   /** 推荐/准入调参；前端不编辑，仅原样往返（避免存配置时丢字段）。 */
   tuning?: RecommendTuning;
+  /** 实验功能 · 本地观测（默认关）。 */
+  observation?: ObservationConfig;
+  /** 日志配置。 */
+  logging?: LoggingConfig;
+  /** 更新配置。 */
+  update?: UpdateConfig;
 }
 
 // ===== Top-level config =====
@@ -405,4 +437,20 @@ export interface AuditEntry {
   ts: number;
   kind: string;
   detail: string;
+}
+
+// ===== Meta / Update =====
+export interface UpdateStatus {
+  current: string;
+  latest: string | null;
+  available: boolean;
+  /** unix secs of last check, 0 = never */
+  checked_at: number;
+  error: string | null;
+}
+
+export interface Meta {
+  version: string;
+  github_url: string;
+  update: UpdateStatus;
 }

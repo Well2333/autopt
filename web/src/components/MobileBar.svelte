@@ -5,8 +5,8 @@
   import { NAV } from '../lib/nav';
   import { router } from '../lib/router.svelte';
 
-  interface Props { ontogglelog: () => void; logCount: number; }
-  let { ontogglelog, logCount }: Props = $props();
+  interface Props { ontogglelog: () => void; logCount: number; onsetup?: () => void; }
+  let { ontogglelog, logCount, onsetup }: Props = $props();
 
   let drawerOpen = $state(false);
   const title = $derived(NAV.find((n) => n.id === router.current)?.label ?? 'autopt');
@@ -39,6 +39,12 @@
       <div class="flex-1">
         <NavList onnavigate={() => (drawerOpen = false)} />
       </div>
+      <button class="btn btn-ghost w-full justify-start" onclick={() => { drawerOpen = false; onsetup?.(); }}>
+        <span class="flex items-center gap-2">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2H15c0-.8.4-1.5 1-2A7 7 0 0 0 12 2z"/></svg>
+          设置向导
+        </span>
+      </button>
       <div class="flex items-center gap-2 px-1 pt-4 text-xs text-[var(--color-ink-faint)]">
         <span class="h-2 w-2 rounded-full" style="background:{events.connected ? 'var(--color-teal)' : 'var(--color-ink-faint)'};"></span>
         <span class="num">{events.connected ? '事件流已连接' : '事件流离线'}</span>

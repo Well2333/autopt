@@ -1,11 +1,13 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { configStore } from '../lib/config.svelte';
-  import type { NetworkConfig, NotifyConfig, NotifySchema, TunnelConfig, RefreshConfig, SiteTypeCfg } from '../lib/types';
+  import { toasts } from '../lib/events.svelte';
+  import type { NetworkConfig, NotifyConfig, NotifySchema, TunnelConfig, RefreshConfig, SiteTypeCfg, ObservationConfig, LoggingConfig, UpdateConfig } from '../lib/types';
   import PageHeader from '../components/PageHeader.svelte';
   import Badge from '../components/Badge.svelte';
   import SaveStatus from '../components/SaveStatus.svelte';
   import Field from '../components/Field.svelte';
+  import Toggle from '../components/Toggle.svelte';
   import NetworkForm from '../components/NetworkForm.svelte';
   import NotificationsSection from '../components/NotificationsSection.svelte';
   import SiteTypesSection from '../components/SiteTypesSection.svelte';
@@ -61,6 +63,57 @@
     cfg.global.refresh = { ...(cfg.global.refresh ?? REFRESH_DEFAULTS), ...p };
     configStore.touch();
   }
+  // ---- 实验功能 · 本地观测 ----
+  const OBS_DEFAULTS: ObservationConfig = { enabled: false };
+  const observation = $derived(cfg?.global.observation ?? OBS_DEFAULTS);
+  function patchObservation(p: Partial<ObservationConfig>) {
+    if (!cfg) return;
+    cfg.global.observation = { ...(cfg.global.observation ?? OBS_DEFAULTS), ...p };
+    configStore.touch();
+  }
+
+  // ---- 日志 ----
+  const LOG_DEFAULTS: LoggingConfig = {
+    level: 'info', keep_files: 7, compression: 'xz', xz_level: 6, timezone: 'local',
+  };
+  const logging = $derived(cfg?.global.logging ?? LOG_DEFAULTS);
+  function patchLogging(p: Partial<LoggingConfig>) {
+    if (!cfg) return;
+    cfg.global.logging = { ...(cfg.global.logging ?? LOG_DEFAULTS), ...p };
+    configStore.touch();
+  }
+  const LOG_LEVELS = ['error', 'warn', 'info', 'debug', 'trace'];
+  const LOG_COMPRESSIONS = ['xz', 'gzip', 'none'];
+
+  // ---- 更新 ----
+  const UPDATE_DEFAULTS: UpdateConfig = { auto_check: false };
+  const update = $derived(cfg?.global.update ?? UPDATE_DEFAULTS);
+  function patchUpdate(p: Partial<UpdateConfig>) {
+    if (!cfg) return;
+    cfg.global.update = { ...(cfg.global.update ?? UPDATE_DEFAULTS), ...p };
+    configStore.touch();
+  }
+  function setUpdateScope(v: boolean) {
+    if (!cfg) return;
+    cfg.global.network = { ...cfg.global.network, scopes: { ...cfg.global.network.scopes, update: v } };
+    configStore.touch();
+  }
+  let checkingUpdate = $state(false);
+  async function checkUpdateNow() {
+    if (checkingUpdate) return;
+    checkingUpdate = true;
+    try {
+      const u = await api.updateCheck();
+      if (u.error) toasts.err(`检测失败：${u.error}`);
+      else if (u.available) toasts.ok(`发现新版本：当前 v${u.current} → 最新 v${u.latest ?? '?'}`);
+      else toasts.info(`已是最新版本（v${u.current}）`);
+    } catch {
+      toasts.err('检测更新失败');
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
   const REFRESH_FIELDS: { k: keyof RefreshConfig; l: string; min: number; max: number; hint: string }[] = [
     { k: 't1_secs', l: 'T1 实时（速度/下载中种子）秒', min: 1, max: 60, hint: '高频：上行速度+正在下载的种子。默认 10s。' },
     { k: 't2_secs', l: 'T2 可用空间 秒', min: 10, max: 600, hint: '磁盘可用空间。默认 60s。' },
@@ -71,7 +124,7 @@
   ];
 
   // ---- 分类折叠 + 搜索 ----
-  type CatId = 'network' | 'notify' | 'tunnel' | 'refresh' | 'sitetypes';
+  type CatId = 'network' | 'notify' | 'tunnel' | 'refresh' | 'sitetypes' | 'observation' | 'logging' | 'update';
   interface Cat { id: CatId; title: string; subtitle: string; icon: string; color: string; keywords: string; }
   const CATS: Cat[] = [
     { id: 'network', title: '网络与代理', subtitle: '出站代理 URL 与生效范围', color: 'var(--color-info)',
@@ -89,6 +142,15 @@
     { id: 'sitetypes', title: '站点类型默认', subtitle: '每种站点的默认调度与 HnR（账号可覆盖）', color: 'var(--color-info)',
       icon: 'M4 4h16v6H4zM4 14h16v6H4z',
       keywords: '站点 类型 site type mteam cron 调度 扫描 回收 监控 hnr 做种 成人 adult api 基址 代理' },
+    { id: 'observation', title: '实验功能 · 本地观测', subtitle: '逐小时把在管种快照写入独立数据库（实验性、默认关）', color: 'var(--color-violet)',
+      icon: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+      keywords: '实验 观测 observation 快照 数据 调参 离线 分析 experimental' },
+    { id: 'logging', title: '日志', subtitle: '级别、轮转保留、压缩与时区', color: 'var(--color-info)',
+      icon: 'M4 6h16M4 12h16M4 18h10',
+      keywords: '日志 log level 级别 轮转 keep 保留 压缩 compression xz gzip 时区 timezone' },
+    { id: 'update', title: '更新', subtitle: '自动检测、立即检测与更新代理', color: 'var(--color-teal)',
+      icon: 'M23 4v6h-6M1 20v-6h6M3.5 9a9 9 0 0 1 14.9-3.4L23 10M1 14l4.6 4.4A9 9 0 0 0 20.5 15',
+      keywords: '更新 update 版本 version 检测 检查 升级 自动 auto check 代理 proxy' },
   ];
 
   let query = $state('');
@@ -193,6 +255,63 @@
           {:else if c.id === 'sitetypes'}
             <div class="p-5">
               <SiteTypesSection siteTypes={cfg.site_types} onpatch={patchSiteType} />
+            </div>
+          {:else if c.id === 'observation'}
+            <div class="space-y-4 p-5">
+              <div class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
+                <div>
+                  <div class="text-sm font-semibold">启用本地观测</div>
+                  <div class="text-xs text-[var(--color-ink-faint)]">逐小时把在管种快照写入独立 <code class="num text-[var(--color-amber)]">data/observations.db</code>，用于离线分析调参。</div>
+                </div>
+                <Toggle checked={observation.enabled} onchange={(v) => patchObservation({ enabled: v })} />
+              </div>
+              <div class="rounded-lg border px-3.5 py-3 text-[0.78rem] leading-relaxed" style="border-color:rgba(231,185,74,0.45);background:rgba(231,185,74,0.06);color:var(--color-warn);">
+                ⚠ 实验性功能、<b>默认关闭</b>。开启后会逐小时把在管种快照写入独立 <code class="num">data/observations.db</code> 并<b>无限保留</b>，仅供离线分析与调参，<b>不保证有效</b>。占用磁盘空间会随时间增长。
+              </div>
+            </div>
+          {:else if c.id === 'logging'}
+            <div class="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-3">
+              <Field label="日志级别 level" hint="error / warn / info / debug / trace；默认 info。">
+                <select class="field" value={logging.level} onchange={(e) => patchLogging({ level: (e.currentTarget as HTMLSelectElement).value })}>
+                  {#each LOG_LEVELS as lv (lv)}<option value={lv}>{lv}</option>{/each}
+                </select>
+              </Field>
+              <Field label="保留文件数 keep_files" hint="保留多少个轮转后的历史日志文件。">
+                <input class="field" type="number" min="0" step="1" value={logging.keep_files} oninput={(e) => patchLogging({ keep_files: Math.max(0, Math.round(+(e.currentTarget as HTMLInputElement).value)) })} />
+              </Field>
+              <Field label="压缩方式 compression" hint="轮转历史日志的压缩格式。">
+                <select class="field" value={logging.compression} onchange={(e) => patchLogging({ compression: (e.currentTarget as HTMLSelectElement).value })}>
+                  {#each LOG_COMPRESSIONS as cmp (cmp)}<option value={cmp}>{cmp}</option>{/each}
+                </select>
+              </Field>
+              <Field label="xz 级别 xz_level" hint="0–9；仅 compression=xz 时有意义。越高压缩比越好但更慢。">
+                <input class="field" type="number" min="0" max="9" step="1" value={logging.xz_level} disabled={logging.compression !== 'xz'} oninput={(e) => patchLogging({ xz_level: Math.max(0, Math.min(9, Math.round(+(e.currentTarget as HTMLInputElement).value))) })} />
+              </Field>
+              <Field label="时区 timezone" hint="日志时间戳时区：local（系统本地）或形如 +09:00 的偏移。">
+                <input class="field" value={logging.timezone} oninput={(e) => patchLogging({ timezone: (e.currentTarget as HTMLInputElement).value })} placeholder="local 或 +09:00" />
+              </Field>
+            </div>
+          {:else if c.id === 'update'}
+            <div class="space-y-4 p-5">
+              <div class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
+                <div>
+                  <div class="text-sm font-semibold">自动检测更新 auto_check</div>
+                  <div class="text-xs text-[var(--color-ink-faint)]">启动及定期自动检查是否有新版本（仅检测，不会自动安装）。</div>
+                </div>
+                <Toggle checked={update.auto_check} onchange={(v) => patchUpdate({ auto_check: v })} />
+              </div>
+              <div class="flex items-center justify-between gap-3">
+                <p class="text-xs text-[var(--color-ink-faint)]">立即向 GitHub 检测最新版本，结果以提示弹出。</p>
+                <button class="btn btn-ghost btn-sm shrink-0" onclick={checkUpdateNow} disabled={checkingUpdate}>{checkingUpdate ? '检测中…' : '立即检测'}</button>
+              </div>
+              <div class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
+                <div class="flex items-center gap-2">
+                  <span class="text-sm font-semibold">更新流量走代理</span>
+                  {#if !cfg.global.network.proxy_url}<span class="text-[0.7rem] text-[var(--color-ink-faint)]">（未配置代理，暂不生效）</span>{/if}
+                </div>
+                <Toggle checked={cfg.global.network.scopes.update === true} onchange={setUpdateScope} disabled={!cfg.global.network.proxy_url} />
+              </div>
+              <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">代理仅在「网络与代理」配置了 proxy_url 时才有意义；该开关等同于「网络与代理 · 生效范围」里的更新项。</p>
             </div>
           {/if}
         </Collapsible>
