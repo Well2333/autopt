@@ -1,3 +1,6 @@
+> **已归档（历史草案）**：本文已被一级规范取代——数据分级刷新见 `docs/guidelines/refresh-tiers.md`、
+> 选种/回收增强见 `docs/guidelines/selection-algorithm.md`。
+
 # 选种/回收增强 + 数据分级刷新 设计
 
 > 状态：**已评估通过（§10 决策已并入），准备实现**。成人区开关已单独实现、从本文移除。

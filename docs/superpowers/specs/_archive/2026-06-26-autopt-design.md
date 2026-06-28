@@ -1,3 +1,6 @@
+> **已归档（历史草案）**：本文已被一级规范取代，当前架构以 `docs/guidelines/architecture.md` 为准
+> （选种见 `docs/guidelines/selection-algorithm.md`、分级刷新见 `docs/guidelines/refresh-tiers.md`）。
+
 # autopt 设计规范（Design Spec）
 
 - **日期**：2026-06-26

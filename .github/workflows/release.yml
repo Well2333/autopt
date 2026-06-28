@@ -1,0 +1,282 @@
+name: Release
+
+# Fires on tag push (vX.Y.Z) or when a GitHub Release is published.
+# Builds frontend + all 5 single-file targets, best-effort self-signs the
+# Windows/macOS binaries, publishes them to Well2333/asset-mirror (for
+# jsDelivr distribution & self-update), and creates a GitHub Release on this
+# repo with the 5 binaries attached.
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write # needed to create the GitHub Release on this repo
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Resolve the version string (tag without leading 'v').
+  # ---------------------------------------------------------------------------
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        shell: bash
+        run: |
+          # github.ref_name is the tag (push) or the release tag name.
+          TAG="${GITHUB_REF_NAME}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Build the Svelte frontend once (embedded by rust-embed at compile time).
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Build frontend (web/dist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache bun
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Install & build frontend
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Upload web/dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Build all 5 single-file targets, then best-effort self-sign per platform.
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.name }}
+    needs: [frontend]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: autopt-linux-x64
+            use_cross: true
+          - name: linux-arm64
+            runner: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            artifact: autopt-linux-arm64
+            use_cross: true
+          - name: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: autopt-windows-x64.exe
+            use_cross: false
+          - name: windows-arm64
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            artifact: autopt-windows-arm64.exe
+            use_cross: false
+          - name: macos-arm64
+            runner: macos-14
+            target: aarch64-apple-darwin
+            artifact: autopt-macos-arm64
+            use_cross: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.use_cross
+        shell: bash
+        run: cargo install cross --locked
+
+      - name: Build (cross)
+        if: matrix.use_cross
+        shell: bash
+        run: cross build --release --target ${{ matrix.target }} -p autopt
+
+      - name: Build (cargo)
+        if: ${{ !matrix.use_cross }}
+        shell: bash
+        run: cargo build --release --target ${{ matrix.target }} -p autopt
+
+      - name: Stage binary
+        shell: bash
+        run: |
+          mkdir -p out
+          if [[ "${{ matrix.artifact }}" == *.exe ]]; then
+            cp "target/${{ matrix.target }}/release/autopt.exe" "out/${{ matrix.artifact }}"
+          else
+            cp "target/${{ matrix.target }}/release/autopt" "out/${{ matrix.artifact }}"
+          fi
+
+      # --- SELF-SIGN (best-effort, non-fatal) --------------------------------
+      # Windows: Authenticode self-sign with a freshly generated self-signed
+      # cert. NOTE: a self-signed cert does NOT remove the SmartScreen warning;
+      # it only provides an integrity/identity marker. Never fails the build.
+      - name: Self-sign (Windows Authenticode)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          try {
+            $cert = New-SelfSignedCertificate `
+              -Type CodeSigningCert `
+              -Subject "CN=autopt self-signed" `
+              -CertStoreLocation "Cert:\CurrentUser\My" `
+              -KeyUsage DigitalSignature `
+              -KeyExportPolicy Exportable
+            # Locate signtool from the installed Windows SDK.
+            $signtool = Get-ChildItem `
+              "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" `
+              -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($null -eq $signtool) {
+              Write-Host "signtool.exe not found; skipping self-sign."
+            } else {
+              & $signtool.FullName sign `
+                /sha1 $cert.Thumbprint `
+                /fd SHA256 `
+                /t http://timestamp.digicert.com `
+                "out/${{ matrix.artifact }}"
+            }
+          } catch {
+            Write-Host "Self-sign failed (non-fatal): $_"
+          }
+
+      # macOS: ad-hoc codesign so the binary runs locally. NOTE: ad-hoc signing
+      # does NOT remove the Gatekeeper / "unidentified developer" warning and is
+      # not notarized. Never fails the build.
+      - name: Self-sign (macOS ad-hoc)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        shell: bash
+        run: |
+          codesign -s - --force --timestamp=none "out/${{ matrix.artifact }}" || \
+            echo "ad-hoc codesign failed (non-fatal)"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Collect all 5 binaries, push them to asset-mirror, and cut the Release.
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish (asset-mirror + release)
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          # Each artifact is named exactly like its file (e.g. autopt-linux-x64).
+          # Merge them all into ./dist with no per-artifact subdirectories.
+          path: dist
+          pattern: autopt-*
+          merge-multiple: true
+
+      - name: List binaries
+        shell: bash
+        run: ls -la dist
+
+      # --- PUBLISH to asset-mirror -------------------------------------------
+      # The built-in GITHUB_TOKEN cannot push to another repo, so we use the
+      # ASSET_MIRROR_TOKEN PAT (write access to Well2333/asset-mirror).
+      # jsDelivr then serves:
+      #   https://cdn.jsdelivr.net/gh/Well2333/asset-mirror@<tag>/autopt/v<version>/<file>
+      - name: Publish to asset-mirror
+        env:
+          ASSET_MIRROR_TOKEN: ${{ secrets.ASSET_MIRROR_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global user.name "autopt-ci"
+          git config --global user.email "autopt-ci@users.noreply.github.com"
+
+          git clone --depth 1 \
+            "https://x-access-token:${ASSET_MIRROR_TOKEN}@github.com/Well2333/asset-mirror.git" \
+            mirror
+
+          DEST="mirror/autopt/v${VERSION}"
+          mkdir -p "$DEST"
+          cp dist/autopt-linux-x64 \
+             dist/autopt-linux-arm64 \
+             dist/autopt-windows-x64.exe \
+             dist/autopt-windows-arm64.exe \
+             dist/autopt-macos-arm64 \
+             "$DEST/"
+
+          cd mirror
+          git add "autopt/v${VERSION}"
+          if git diff --cached --quiet; then
+            echo "No changes to publish (already present)."
+          else
+            git commit -m "autopt v${VERSION}"
+            git push origin HEAD
+          fi
+
+      # --- GitHub Release on this repo ---------------------------------------
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # Uses the tag that triggered the run; on release:published this is
+          # already the published release, which the action updates in place.
+          tag_name: ${{ needs.version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/autopt-linux-x64
+            dist/autopt-linux-arm64
+            dist/autopt-windows-x64.exe
+            dist/autopt-windows-arm64.exe
+            dist/autopt-macos-arm64
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

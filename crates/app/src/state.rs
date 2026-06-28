@@ -11,8 +11,12 @@ use autopt_site::{mteam::MTeamAdapter, SiteAdapter};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::config::crypto::Crypto;
-use crate::config::{ChannelConfig, Config, ConfigStore};
+use crate::config::{AuditEvent, ChannelConfig, Config};
 use crate::events::Event;
+use crate::obs::ObsStore;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone)]
 pub struct AppState(pub Arc<Inner>);
@@ -31,7 +35,12 @@ pub struct DlRuntime {
 }
 
 pub struct Inner {
-    pub store: ConfigStore,
+    /// 数据目录（config.yaml / master.key / logs / observations.db 所在）。
+    pub data_dir: PathBuf,
+    /// 本地观测库（实验性，可运行期开/关）。
+    pub obs: RwLock<ObsStore>,
+    /// 审计（加/删种）内存计数 + 最近事件环（单次运行有效、不持久化）。
+    pub audit: AuditState,
     pub crypto: Crypto,
     pub config: RwLock<Config>,
     /// 每个账号的运行态（站点 + 其下载器客户端）。
@@ -63,6 +72,14 @@ pub struct AccountSchedule {
     pub next: i64,
 }
 
+/// 审计：进程内计数（add/delete 累计）+ 最近事件环。单次运行有效，不持久化。
+#[derive(Default)]
+pub struct AuditState {
+    pub added: AtomicU64,
+    pub deleted: AtomicU64,
+    pub recent: RwLock<VecDeque<AuditEvent>>,
+}
+
 impl std::ops::Deref for AppState {
     type Target = Inner;
     fn deref(&self) -> &Inner {
@@ -71,12 +88,18 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
-    pub async fn new(store: ConfigStore, crypto: Crypto) -> anyhow::Result<Self> {
-        let config = store.load().await?;
+    pub async fn new(
+        config: Config,
+        obs: ObsStore,
+        crypto: Crypto,
+        data_dir: PathBuf,
+    ) -> anyhow::Result<Self> {
         let (tx, _rx) = broadcast::channel(256);
         let (ntx, _nrx) = broadcast::channel(256);
         let st = AppState(Arc::new(Inner {
-            store,
+            data_dir,
+            obs: RwLock::new(obs),
+            audit: AuditState::default(),
             crypto,
             config: RwLock::new(config),
             accounts: RwLock::new(vec![]),
@@ -95,7 +118,63 @@ impl AppState {
     }
 
     pub fn log(&self, level: &str, msg: impl Into<String>) {
+        let msg = msg.into();
+        // 同时进文件日志(tracing→logroller)与 WebUI 实时流(broadcast)。
+        match level {
+            "error" => tracing::error!(target: "autopt::app", "{msg}"),
+            "warn" => tracing::warn!(target: "autopt::app", "{msg}"),
+            "debug" => tracing::debug!(target: "autopt::app", "{msg}"),
+            _ => tracing::info!(target: "autopt::app", "{msg}"),
+        }
         let _ = self.events.send(Event::now(level, msg));
+    }
+
+    /// 记一条审计事件：内存计数 + 最近事件环(cap 200) + 落日志/WebUI 流。
+    pub async fn audit(&self, kind: &str, detail: impl Into<String>) {
+        let detail = detail.into();
+        match kind {
+            "add" => {
+                self.audit.added.fetch_add(1, Ordering::Relaxed);
+            }
+            "delete" => {
+                self.audit.deleted.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        {
+            let mut r = self.audit.recent.write().await;
+            r.push_front(AuditEvent {
+                ts: crate::util::now_secs(),
+                kind: kind.to_string(),
+                detail: detail.clone(),
+            });
+            r.truncate(200);
+        }
+        self.log("info", format!("{kind}: {detail}"));
+    }
+
+    /// 本次运行累计「加种」数。
+    pub fn audit_added(&self) -> i64 {
+        self.audit.added.load(Ordering::Relaxed) as i64
+    }
+    /// 本次运行累计「删除/回收」数。
+    pub fn audit_deleted(&self) -> i64 {
+        self.audit.deleted.load(Ordering::Relaxed) as i64
+    }
+    /// 最近 n 条审计事件（最新在前）。
+    pub async fn recent_audit(&self, n: usize) -> Vec<AuditEvent> {
+        self.audit.recent.read().await.iter().take(n).cloned().collect()
+    }
+
+    /// 让观测库状态与配置一致（运行期开/关 obs，无需重启）。
+    pub async fn sync_obs(&self) -> anyhow::Result<()> {
+        let enabled = self.config.read().await.global.observation.enabled;
+        let cur = self.obs.read().await.enabled();
+        if enabled != cur {
+            let ns = ObsStore::open_if_enabled(&self.data_dir, enabled).await?;
+            *self.obs.write().await = ns;
+        }
+        Ok(())
     }
 
     /// 发布一个结构化通知到出站通知系统。
@@ -323,6 +402,6 @@ impl AppState {
 
     pub async fn save_config(&self) -> anyhow::Result<()> {
         let cfg = self.config.read().await.clone();
-        self.store.save(&cfg).await
+        crate::config::save_config(&self.data_dir, &cfg)
     }
 }

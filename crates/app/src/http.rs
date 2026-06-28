@@ -117,10 +117,10 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
             "reclaim": {"last": reclaim.last, "next": reclaim.next},
         }));
     }
-    // 累计增删计数（来自 audit_log，全账号、全历史）。
-    let added_total = st.store.count_kind("add").await;
-    let deleted_total = st.store.count_kind("delete").await;
-    let obs_total = st.store.count_obs().await;
+    // 增删计数（内存计数器，本次运行有效）+ 观测样本累计（仅开启观测时 >0）。
+    let added_total = st.audit_added();
+    let deleted_total = st.audit_deleted();
+    let obs_total = st.obs.read().await.count_obs().await;
     Ok(Json(json!({
         "server_now": now,
         "accounts": out_accounts,
@@ -289,6 +289,10 @@ async fn put_config(State(st): State<AppState>, Json(mut incoming): Json<Value>)
             if let Err(e) = st2.save_config().await {
                 st2.log("error", format!("配置持久化失败: {e}"));
                 return;
+            }
+            // 观测开关变化时同步开/关独立观测库（无需重启）。
+            if let Err(e) = st2.sync_obs().await {
+                st2.log("warn", format!("观测库同步失败: {e}"));
             }
             let _ = st2.rebuild_clients().await;
             st2.rebuild_notifiers().await;
@@ -574,7 +578,7 @@ async fn adopt(State(st): State<AppState>, Path((aid, did)): Path<(String, Strin
 }
 
 async fn audit(State(st): State<AppState>) -> R<Json<Value>> {
-    Ok(Json(json!(st.store.recent_audit(100).await?)))
+    Ok(Json(json!(st.recent_audit(100).await)))
 }
 
 // ---------------- notifications actions（复用） ----------------

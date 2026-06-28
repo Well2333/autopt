@@ -8,7 +8,7 @@ use autopt_core::rules::RuleSet;
 use autopt_core::scope::ManagementScope;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 // ===================== 顶层 =====================
@@ -58,6 +58,85 @@ pub struct GlobalConfig {
     /// 选种/推荐「预算」调参（运行期可改、无需重编译）。默认值 = 历史硬编码值。
     #[serde(default)]
     pub tuning: autopt_core::tuning::RecommendTuning,
+    /// 本地观测（实验性）：是否开启逐种/账号采样写入独立库。默认关。
+    #[serde(default)]
+    pub observation: ObservationConfig,
+    /// 文件日志设置（logroller：本地时区日切 + xz 压缩 + 留存）。
+    #[serde(default)]
+    pub logging: LoggingConfig,
+    /// 自动更新设置。
+    #[serde(default)]
+    pub update: UpdateConfig,
+}
+
+/// 本地观测（实验性功能）。开启后逐小时把在管种/账号快照写入 `data/observations.db`，无限保留，
+/// 供日后离线分析/调 `tuning`。**不保证有效**。默认关闭、关时不建库。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ObservationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// 文件日志设置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoggingConfig {
+    /// 日志等级：error|warn|info|debug|trace。默认 info。
+    #[serde(default = "d_log_level")]
+    pub level: String,
+    /// 保留近多少个（压缩后）轮转日志文件，更旧的删除。默认 30。
+    #[serde(default = "d_log_keep")]
+    pub keep_files: u64,
+    /// 压缩格式：xz|gzip|none。默认 xz。
+    #[serde(default = "d_log_compression")]
+    pub compression: String,
+    /// xz 压缩等级 0–9（仅 compression=xz 时生效）。默认 6。
+    #[serde(default = "d_log_xz_level")]
+    pub xz_level: u32,
+    /// 轮转/时间戳时区：`local`（系统时区，默认）或固定偏移如 `+09:00`/`-05:00`。
+    #[serde(default = "d_log_tz")]
+    pub timezone: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        LoggingConfig {
+            level: d_log_level(),
+            keep_files: d_log_keep(),
+            compression: d_log_compression(),
+            xz_level: d_log_xz_level(),
+            timezone: d_log_tz(),
+        }
+    }
+}
+
+fn d_log_level() -> String {
+    "info".into()
+}
+fn d_log_keep() -> u64 {
+    30
+}
+fn d_log_compression() -> String {
+    "xz".into()
+}
+fn d_log_xz_level() -> u32 {
+    6
+}
+fn d_log_tz() -> String {
+    "local".into()
+}
+
+/// 自动更新设置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateConfig {
+    /// 是否定期检测新版本（仅检测/提示，不会自动安装）。默认开。
+    #[serde(default = "yes")]
+    pub auto_check: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        UpdateConfig { auto_check: true }
+    }
 }
 
 /// 下载器/站点数据分级刷新设置（全局默认；下载器可覆盖——后续阶段）。
@@ -360,6 +439,9 @@ pub struct ProxyScopes {
     pub ntfy: bool,
     #[serde(default)]
     pub smtp: bool,
+    /// 更新检测 + 自更新下载 + asset-mirror 资源（含 cloudflared）是否走代理。
+    #[serde(default)]
+    pub update: bool,
 }
 
 impl NetworkConfig {
@@ -373,6 +455,7 @@ impl NetworkConfig {
             "bark" => self.scopes.bark,
             "ntfy" => self.scopes.ntfy,
             "smtp" => self.scopes.smtp,
+            "update" => self.scopes.update,
             _ => false,
         };
         on.then_some(url)
@@ -467,154 +550,64 @@ pub struct AuditEvent {
 }
 
 
-#[derive(Clone)]
-pub struct ConfigStore {
-    pool: SqlitePool,
+// ===== 配置文件持久化（config.yaml）=====
+
+/// 配置文件路径：`<data_dir>/config.yaml`。
+pub fn config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.yaml")
 }
 
-impl ConfigStore {
-    pub async fn open(db_path: &str) -> anyhow::Result<Self> {
-        let opts = SqliteConnectOptions::from_str(db_path)
-            .context("解析数据库路径")?
-            .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(opts)
-            .await
-            .context("连接 SQLite")?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            .execute(&pool)
-            .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS audit_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL)",
-        )
-        .execute(&pool)
+/// 从 `config.yaml` 读取配置；文件不存在则返回默认配置。
+pub fn load_config(data_dir: &Path) -> anyhow::Result<Config> {
+    let path = config_path(data_dir);
+    if !path.exists() {
+        return Ok(Config::default());
+    }
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("读取 {}", path.display()))?;
+    serde_yml::from_str(&text).context("解析 config.yaml")
+}
+
+/// 保存配置到 `config.yaml`：先把旧文件备份为 `config.yaml.bak`（只留一份），再原子写（temp+rename）。
+pub fn save_config(data_dir: &Path, cfg: &Config) -> anyhow::Result<()> {
+    let path = config_path(data_dir);
+    let yaml = serde_yml::to_string(cfg).context("序列化配置为 YAML")?;
+    if path.exists() {
+        let bak = path.with_extension("yaml.bak");
+        let _ = std::fs::copy(&path, &bak);
+    }
+    let tmp = path.with_extension("yaml.tmp");
+    std::fs::write(&tmp, yaml.as_bytes()).with_context(|| format!("写入 {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("重命名到 {}", path.display()))?;
+    Ok(())
+}
+
+/// 一次性迁移：若存在旧 `autopt.db` 且尚无 `config.yaml`，把 db 里的 config 读出写成 yaml。
+/// 仅迁移配置；旧 db 中的历史观测数据保持原样（可手动删除）。返回是否发生了迁移。
+pub async fn migrate_db_to_yaml(data_dir: &Path) -> anyhow::Result<bool> {
+    let yaml = config_path(data_dir);
+    let db = data_dir.join("autopt.db");
+    if yaml.exists() || !db.exists() {
+        return Ok(false);
+    }
+    let url = format!("sqlite://{}", db.display());
+    let opts = SqliteConnectOptions::from_str(&url)?.create_if_missing(false);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
         .await?;
-        // 长期观测样本（本地积累，供日后数据分析/云端调参）：逐个托管种的群体(做种/下载人数)
-        // 与实测产出快照。无隐私字段（不含站点用户名/IP/凭据/种子名）。
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS obs_torrent (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL, account TEXT NOT NULL, tid TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL, seeders INTEGER NOT NULL, leechers INTEGER NOT NULL,
-                discount TEXT NOT NULL, free_remaining INTEGER NOT NULL, official INTEGER NOT NULL,
-                uploaded INTEGER NOT NULL, seeding_secs INTEGER NOT NULL, upspeed INTEGER NOT NULL)",
-        )
-        .execute(&pool)
-        .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_obs_torrent_ts ON obs_torrent(ts)")
-            .execute(&pool)
-            .await?;
-        // 账号级快照：用于反推「魔力」相关变量（魔力是账号级、官方不按种归属，只能靠增量分析）。
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS obs_account (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts INTEGER NOT NULL, account TEXT NOT NULL,
-                uploaded INTEGER NOT NULL, downloaded INTEGER NOT NULL,
-                bonus REAL NOT NULL, managed INTEGER NOT NULL)",
-        )
-        .execute(&pool)
-        .await?;
-        Ok(ConfigStore { pool })
-    }
-
-    pub async fn load(&self) -> anyhow::Result<Config> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT value FROM kv WHERE key='config'")
-            .fetch_optional(&self.pool)
-            .await?;
-        match row {
-            Some((v,)) => Ok(serde_json::from_str(&v).context("解析配置 JSON")?),
-            None => Ok(Config::default()),
-        }
-    }
-
-    pub async fn save(&self, cfg: &Config) -> anyhow::Result<()> {
-        let json = serde_json::to_string(cfg)?;
-        sqlx::query(
-            "INSERT INTO kv(key,value) VALUES('config',?1)
-             ON CONFLICT(key) DO UPDATE SET value=?1",
-        )
-        .bind(json)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn append_audit(&self, ts: i64, kind: &str, detail: &str) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO audit_log(ts,kind,detail) VALUES(?,?,?)")
-            .bind(ts)
-            .bind(kind)
-            .bind(detail)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn recent_audit(&self, limit: i64) -> anyhow::Result<Vec<AuditEvent>> {
-        let rows: Vec<(i64, String, String)> =
-            sqlx::query_as("SELECT ts,kind,detail FROM audit_log ORDER BY id DESC LIMIT ?")
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(ts, kind, detail)| AuditEvent { ts, kind, detail })
-            .collect())
-    }
-
-    /// 累计某类审计事件的条数（如 "add" / "delete"），查询失败按 0 计。
-    pub async fn count_kind(&self, kind: &str) -> i64 {
-        sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM audit_log WHERE kind=?")
-            .bind(kind)
-            .fetch_one(&self.pool)
-            .await
-            .map(|(n,)| n)
-            .unwrap_or(0)
-    }
-
-    /// 写入一条逐种观测样本（长期数据积累）。
-    #[allow(clippy::too_many_arguments)]
-    pub async fn insert_obs_torrent(
-        &self, ts: i64, account: &str, tid: &str, size_bytes: u64, seeders: u64, leechers: u64,
-        discount: &str, free_remaining: i64, official: bool, uploaded: u64, seeding_secs: i64,
-        upspeed: u64,
-    ) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO obs_torrent(ts,account,tid,size_bytes,seeders,leechers,discount,\
-             free_remaining,official,uploaded,seeding_secs,upspeed) \
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        )
-        .bind(ts).bind(account).bind(tid).bind(size_bytes as i64).bind(seeders as i64)
-        .bind(leechers as i64).bind(discount).bind(free_remaining).bind(official as i64)
-        .bind(uploaded as i64).bind(seeding_secs).bind(upspeed as i64)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// 写入一条账号级观测样本（魔力/分享率增量分析用）。
-    pub async fn insert_obs_account(
-        &self, ts: i64, account: &str, uploaded: u64, downloaded: u64, bonus: f64, managed: i64,
-    ) -> anyhow::Result<()> {
-        sqlx::query(
-            "INSERT INTO obs_account(ts,account,uploaded,downloaded,bonus,managed) VALUES(?,?,?,?,?,?)",
-        )
-        .bind(ts).bind(account).bind(uploaded as i64).bind(downloaded as i64).bind(bonus).bind(managed)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    /// 观测样本累计条数（torrent + account），用于 UI/诊断展示。
-    pub async fn count_obs(&self) -> i64 {
-        let t = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM obs_torrent")
-            .fetch_one(&self.pool).await.map(|(n,)| n).unwrap_or(0);
-        let a = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM obs_account")
-            .fetch_one(&self.pool).await.map(|(n,)| n).unwrap_or(0);
-        t + a
-    }
+    let row: Option<(String,)> = sqlx::query_as("SELECT value FROM kv WHERE key='config'")
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+    pool.close().await;
+    let Some((v,)) = row else {
+        return Ok(false);
+    };
+    let cfg: Config = serde_json::from_str(&v).context("解析旧 db 配置")?;
+    save_config(data_dir, &cfg)?;
+    Ok(true)
 }
 
 // ===================== 校验（安全引擎，spec §6） =====================
@@ -662,10 +655,13 @@ fn host_of(url: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn store_roundtrip() {
-        let store = ConfigStore::open("sqlite::memory:").await.unwrap();
-        let c = store.load().await.unwrap();
+    #[test]
+    fn config_yaml_roundtrip_and_backup() {
+        let dir = std::env::temp_dir().join(format!("autopt_cfg_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 文件不存在 → 默认配置。
+        let c = load_config(&dir).unwrap();
         assert!(c.accounts.is_empty());
         assert!(c.site_type("mteam").is_some());
 
@@ -690,22 +686,25 @@ mod tests {
             include_adult: None,
             downloaders: vec![],
         });
-        store.save(&cfg).await.unwrap();
-        let back = store.load().await.unwrap();
+        save_config(&dir, &cfg).unwrap();
+        let back = load_config(&dir).unwrap();
         assert_eq!(back.accounts.len(), 1);
         assert_eq!(back.accounts[0].tag(), "autopt:acct:a1");
+        // 再存一次 → 应生成 .bak。
+        save_config(&dir, &cfg).unwrap();
+        assert!(config_path(&dir).with_extension("yaml.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn obs_insert_and_count() {
-        let store = ConfigStore::open("sqlite::memory:").await.unwrap();
-        assert_eq!(store.count_obs().await, 0);
-        store
-            .insert_obs_torrent(100, "a1", "t9", 20 * 1_073_741_824, 3, 40, "free", 9000, false, 500, 1234, 800)
-            .await
-            .unwrap();
-        store.insert_obs_account(100, "a1", 1000, 500, 12.5, 7).await.unwrap();
-        assert_eq!(store.count_obs().await, 2); // 1 torrent + 1 account
+    #[test]
+    fn partial_yaml_fills_defaults() {
+        // 旧/精简 yaml 缺新字段 → serde 默认补齐（向后兼容）。
+        let y = "accounts: []\n";
+        let c: Config = serde_yml::from_str(y).unwrap();
+        assert!(!c.global.observation.enabled);
+        assert_eq!(c.global.logging.level, "info");
+        assert_eq!(c.global.logging.keep_files, 30);
+        assert!(c.global.update.auto_check);
     }
 
     #[test]

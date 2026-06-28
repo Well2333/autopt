@@ -482,10 +482,8 @@ impl Orchestrator {
                             self.state.log("error", format!("被动回收删除失败 {}: {e}", v.name));
                         } else {
                             self.state.log("warn", format!("已被动回收(真删) {}", v.name));
-                            let _ = self
-                                .state
-                                .store
-                                .append_audit(crate::util::now_secs(), "delete", &format!("{}:{}:{}", acct.id, dl_cfg.id, v.torrent_id))
+                            self.state
+                                .audit("delete", format!("{}:{}:{}", acct.id, dl_cfg.id, v.torrent_id))
                                 .await;
                         }
                     }
@@ -583,10 +581,8 @@ impl Orchestrator {
         };
         client.add(src, &opts).await?;
         self.state.log("info", format!("账号 {} 已加种 [{}] @ {}", acct.id, torrent_id, dl.id));
-        let _ = self
-            .state
-            .store
-            .append_audit(crate::util::now_secs(), "add", &format!("{}:{}:{}", acct.id, dl.id, torrent_id))
+        self.state
+            .audit("add", format!("{}:{}:{}", acct.id, dl.id, torrent_id))
             .await;
         Ok(())
     }
@@ -675,10 +671,8 @@ impl Orchestrator {
                         self.state.log("warn", format!("已回收(真删) {}", m.name));
                         freed += m.size_bytes;
                         done += 1;
-                        let _ = self
-                            .state
-                            .store
-                            .append_audit(crate::util::now_secs(), "delete", &format!("{}:{}:{}", acct.id, dl_id, m.torrent_id))
+                        self.state
+                            .audit("delete", format!("{}:{}:{}", acct.id, dl_id, m.torrent_id))
                             .await;
                         self.state.notify(
                             Notification::new(NotifKind::TorrentDeleted, crate::util::now_secs())

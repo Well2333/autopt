@@ -1,0 +1,187 @@
+# 一级规范：autopt 当前架构（as-is）
+
+> 单一事实源（CLAUDE.md §1）。本文描述 autopt **当前**的整体架构、数据模型、crate 布局、
+> HTTP/WebUI、持久化与安全护栏。**选种/评分/准入**细节见
+> [`selection-algorithm.md`](./selection-algorithm.md)；**数据分级刷新**细节见
+> [`refresh-tiers.md`](./refresh-tiers.md)。冲突时本文与代码为准（合并并取代
+> `specs/2026-06-26-autopt-design.md` 与 `specs/2026-06-27-autopt-v2-account-centric.md`）。
+
+## 1. 目标与非目标
+
+`autopt` 是 **Rust + WebUI** 的自托管程序，自动化 PT 站点的「养种 / 滚动更新」以最大化养号收益
+（上传量 / 魔力 / 分享率，并守住站点规则）。流程：拉站点种子 → 按规则+评分筛选 → 喂下载器加种 →
+监控做种 → 滚动回收（删种 + 删源文件）以腾位换入更优种。首期站点仅 m-team，站点接入做成可扩展抽象。
+
+**非目标（YAGNI）**：不做影视刮削/媒体库；不做辅种（cross-seed）；不做多用户/权限；不安装/管理下载器
+本体，仅经其 API 协作。
+
+## 2. 核心约束
+
+### 2.1 无状态 / 单一事实源
+autopt 是**近乎无状态**的编排器，不缓存会过时的运行态：
+- **事实源唯一**：种子运行态（在管/做种状态、累计上传、分享率、做种时长、保存路径、可用空间）每轮
+  实时查下载器；站点态（free/折扣、剩余 free、做种/下载人数、体积、发布时间）实时查站点 API。
+- **元数据寄存于下载器**：用下载器自身的 tag/label 携带管理元数据，从下载器即可重建「我管了哪些种、
+  对应站点哪个种」，**无需本地台账**。
+- **仅持久化配置 + 加密凭据 + 可选审计/观测**；运行态一律不落盘，进程随时可重启/迁移。
+- **可丢弃瞬态**：限频令牌、上行 EMA、单轮工作集只在进程内存（重启重建）。分级刷新缓存（见
+  `refresh-tiers.md`）也仅内存。
+
+### 2.2 完全脱离本机环境
+autopt **不假设**与下载器/种子文件同机：
+- 空间只取下载器上报（`free_space` API）；配额由下载器级 `capacity_cap`（纯配置数值）约束。已**移除**
+  本机 `statvfs` / 本地路径存储源。
+- 文件操作只经下载器 API（`delete(delete_files=true)`）；autopt 自身不碰本地 fs。
+- Docker/受限主机零文件系统耦合，仅需数据卷存配置/密钥。
+- 例外（应用自身基础设施，保留）：数据目录里的 SQLite 配置库与加密主密钥；cloudflared 子进程（仅
+  WebUI 隧道）。
+
+## 3. 三级架构：全局 → 站点类型 → 账号（下设下载器）
+
+真正的核心资产是**站点账号**（养号单元），下载器只是工具。配置组织为三级，下载器**直接嵌套在账号内**
+（1:1 归属，非全局列表 + account_id 绑定），故「同站多账号同 IP」天然不可能（见 §7 安全引擎）。
+
+```
+GlobalConfig                       // 全局（与具体养种无关）
+   network(代理+范围)、notifications、tunnel(命名隧道+trycf 回退)、
+   refresh(数据分级刷新)、tuning(选种预算调参)
+
+site_types: [ SiteTypeConfig ]     // 全局站点类型，如 "mteam"
+   kind、api_base、默认 scan/reclaim/monitor cron、HnR 默认、use_proxy、include_adult
+
+accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
+   id、kind、api_key(加密)、cron 覆盖、
+   upload_rules / bonus_rules（添加期准入，双套）、retention_rules（保留）、
+   min_seed_secs / target_ratio / allow_break_hnr（HnR 覆盖）、
+   upload_share（上行:魔力 配额滑动条）、recommend_strictness、max_add_per_cycle、
+   include_adult、
+   downloaders: [ DownloaderConfig ]   // ← 下设下载器（嵌套，1:1）
+      id、kind(qbit/tr)、url/user/pass(加密)、capacity_cap、save_path、category、
+      management_scope（隔离护栏）、weight（账号内加权分配）、extra_buffer_bytes、
+      reclaim_strategy(Passive/Active)、paused_on_add、enabled
+```
+
+字段归属（代码事实源 `crates/app/src/config/mod.rs`）：
+
+| 设置 | 层级 |
+|------|------|
+| 代理+范围、通知、cf 隧道、刷新分级、选种调参 | 全局 `GlobalConfig` |
+| kind、api_base、默认 cron、HnR 默认、use_proxy、include_adult | 站点类型 `SiteTypeConfig` |
+| api_key、cron 覆盖、upload/bonus/retention 规则、HnR 覆盖、upload_share、strictness、max_add、include_adult 覆盖 | 账号 `AccountConfig` |
+| 连接、capacity_cap、save_path、category、隔离护栏、weight、extra_buffer、reclaim_strategy、paused_on_add | 下载器 `DownloaderConfig` |
+
+> 配额/评分/规则**绑定账号**（每账号一种养种风格）；空间/路径/容量**绑定下载器**（账号下每个 IP 各自管）。
+
+### 3.1 模拟运行与回收策略
+- **模拟运行（dry_run）**：scan/reclaim 入口的运行参数，开=只预览（既不加种也不删种）、关=实际执行。
+  WebUI 测试用，dry_run 下不发任何通知。
+- **回收策略 `reclaim_strategy`（下载器级，二选一，回收始终启用其一）**：
+  - `Passive`（默认）：**被动回收**——仅在加种空间不足时「以旧换新」，删单位空间收益更低的旧种腾位
+    （滚动更新核心，不下新种不触发）。
+  - `Active`（含被动）：额外按 `reclaim_cron` 定时触发，把托管总量压回 `capacity_cap` 以内维持预留。
+
+## 4. 数据模型（`crates/core/src/model.rs`，全项目唯一事实源）
+
+- **`TorrentView`**：喂规则引擎的扁平「站点态」视图，站点字段全量映射 + 派生字段（`size_gb`/`age_secs`/
+  `free_remaining_secs`/`seeder_leecher_ratio`…），未建模字段进 `site_extra`（冗余暴露，供 Rhai）。
+  `Discount` 枚举含 `Normal/Percent50/Percent70/Free/Free2x/Other`，提供 `is_free()` 与
+  `upload_multiplier()`。`official` 标识官方种（魔力独立加成、不受 50 做种上限）。
+- **`ManagedView`**：「运行态」在管种子视图，**每轮实时拼装、不持久化**（`orchestrator/assemble.rs`）。
+  由下载器列表 + 标签解析（site/tid/protected/free_until）+ 现算字段（`hnr_satisfied`、`upload_per_gb`）
+  组成；站点态字段（seeders/leechers/official/discount）拼装时留空，需要时由站点 API 现查或分级缓存补全。
+- **`UserStats`**：账号在站点的统计（上传/下载/分享率/魔力），仪表盘用。
+- **标签命名（`model::tags`）**：`autopt`（总隔离标签 ROOT）、`autopt:<site>`、`autopt:acct:<accountId>`
+  （账号专属归属标签）、`tid:<id>`、`autopt:protected`（保护免回收）、`free_until:<unix秒>`（有限期 free
+  到期时刻，供监控）。提供解析助手 `parse_site/parse_tid/parse_free_until`。
+
+## 5. crate 布局
+
+| crate | 职责 |
+|------|------|
+| `core` | 纯逻辑：数据模型、规则引擎(`rules/`)、空间/配额准入(`admission.rs`)、价值评分(`scoring.rs`)、组合反馈式动态准入(`relative_admission.rs`)、选种调参(`tuning.rs`)、管理隔离护栏(`scope.rs`)。无外部 I/O，最大化可单测。 |
+| `site` | `SiteAdapter` trait + `MTeamAdapter`(`mteam.rs`) + 令牌桶限频(`ratelimit.rs`)。把站点响应归一化为 `TorrentView`。详见 [`site-adapter.md`](./site-adapter.md)。 |
+| `downloader` | `Downloader` trait + `qbittorrent.rs` / `transmission.rs`。统一 add/list/status/delete/free_space/speed_info/list_downloading/set_*_limit/add_tags/remove_tags。 |
+| `notify` | `Notifier` trait + 多渠道适配器(`adapters.rs`：telegram/webhook/bark/ntfy/smtp) + 事件(`event.rs`) + 模板渲染(`template.rs`)。仅出站。 |
+| `app` | 编排(`orchestrator/`)、HTTP+WebUI(`http.rs`/`embed.rs`)、配置(`config/`)、分级刷新缓存(`cache.rs`)、推荐向导(`recommend.rs`)、观测记录(`observe.rs`)、通知管理(`notify_manager.rs`)、cron(`cronutil.rs`)、状态(`state.rs`)。 |
+
+## 6. 编排（以账号为中心，`crates/app/src/orchestrator/`）
+
+单 ticker 每 5s 检查各启用账号的 scan/reclaim/monitor cron 是否到点（`tick`），到点触发对应 job：
+
+1. **ScanJob (`scan_account`)**：搜站点（normal 区，账号开启则加 adult 区）→ 双套规则粗筛并分类（刷上行/
+   刷魔力）→ 组合反馈式动态准入（相对持仓择优）→ 评分精排 → 按 `upload_share` 配额取候选 → 加权选下载器
+   （`alloc.rs`）+ 上行饱和/50 槽门控 → 必要时被动以旧换新腾位 → genDlToken 加种（打
+   `autopt`/`autopt:<site>`/`autopt:acct:<id>`/`tid:<id>` 标签）。去重靠下载器内 `tid` 标签。算法细节见
+   [`selection-algorithm.md`](./selection-algorithm.md)。
+2. **MonitorJob (`monitor_account`)**：处理有限期 free 的在下载种子——已下完去 `free_until` 标签；free
+   临近结束（距到期 ≤ grace）仍未下完则停下载、保留上传、去标签按常规对待。纯凭种子上的 `free_until`
+   标签判断，无需观察列表。
+3. **ReclaimJob (`reclaim_account`)**：仅对 `reclaim_strategy=Active` 的下载器执行定时主动回收，按双维度
+   实时价值双排行选删（见 selection-algorithm）。被动回收在 ScanJob 内即时触发。
+
+**账号内多下载器加权分配**：各下载器有 `weight`（目标填充率）与 `capacity_cap`。加种时在「不删旧种即可
+放下」者中选 `weight − 填充率` 最大者（最欠填）；放不下再走被动回收/突发缓存（`plan_placement`）。
+
+数据分级刷新由 `cache.rs` 后台轮询维护，仅一行指针：详见 [`refresh-tiers.md`](./refresh-tiers.md)。
+
+## 7. 安全护栏 / 安全引擎（硬约束）
+
+1. **下载器 1:1 归属账号**：每个下载器只能属于一个账号（嵌套结构天然保证）。**同站多账号同 IP 因此不
+   可能**——这是最危险封号情形的根除。`config::same_ip_warnings` 对同 SiteType 不同账号指向相同 host
+   的情形软校验、WebUI 醒目告警；添加下载器表单常驻「切勿让同站多账号共用同一公网 IP」提示。
+2. **管理隔离护栏 `management_scope`（下载器级，`core/scope.rs`）**：决定 list/delete/reclaim 作用于哪些
+   种子，防误删用户手动种子。
+   - `by_tag`（默认）：只管带 `autopt` 标签的种子；注入时强制打标签，最安全。
+   - `by_path`：只管 `save_path` 前缀匹配的种子（只匹配下载器**上报的**路径，不访问本地 fs）。
+   - `off`：管全部种子（危险，仅专用下载器）。
+   可叠加取交集。**删除前再与下载器实时列表对账核验归属**，双保险。`assemble` 在 `by_tag` 下绝不把未打
+   标签的种子纳入在管视图，故它们不会被删/计空间。
+3. **非托管同站种子绝不触碰**：`nonmanaged_same_site` 统计「同 tracker 但无 autopt 标签」的用户自有种子；
+   其体积不计入 autopt 容量、绝不被删，但计入魔力与 50 做种上限（保守按非官方计名额）。
+4. **接管已有种子（仅 `by_tag`）**：默认只管自己加的种；提供手动一键接管（`manual_adopt`，给该下载器全部
+   未打标签种补 `autopt` 标签纳管，操作前显式警告）。
+5. **HnR 守卫**：未满足 `min_seed_secs`/`target_ratio` 的种子默认禁止回收；`allow_break_hnr`（账号级）仅
+   在空间危急时突破（仍优先告警）。m-team 默认无 H&R（阈值 0 ⇒ 始终满足）。
+6. **凭据加密**：下载器密码、API Key、隧道 token、SMTP 密码等以 **AES-GCM** 加密落配置库
+   （`config/crypto.rs`）；主密钥取自环境变量 `AUTOPT_SECRET`，缺省自动生成 `0600` 密钥文件。m-team API
+   Key 绝不入库明文、绝不外泄、绝不过量调用。日志默认脱敏。
+
+## 8. HTTP / WebUI（`crates/app/src/http.rs` + 嵌入式 SPA）
+
+- 前后端 **REST + SSE**（实时推送状态与日志）。前端 SPA（Svelte）构建产物经 `rust-embed` 嵌入单一二进制
+  （`embed.rs`）。
+- 信息架构：全局设置页（代理/通知/cf 隧道）、站点类型页（默认 cron/HnR/分区）、账号页（核心：凭据、cron
+  友好预设、双规则编辑器 + Rhai 逃生舱、保留规则、HnR、配额滑动条、严格度、规则导入/导出、推荐向导、下设
+  下载器内联增删改含最显眼的 dry_run 开关）、仪表盘（按账号展示上传/魔力/分享率/HnR 风险/下一轮 cron/在管
+  数/各下载器填充率 + 全局汇总 + 立即运行）。
+- 每个 HTTP 请求新建 `Orchestrator` 但共享同一 `AppState`（运行态客户端、缓存、调度表、日志/通知总线）。
+
+## 9. 持久化概览（`config/mod.rs::ConfigStore`，SQLite）
+
+唯一落盘项：
+- `kv` 表的 `config` blob：整份 `Config`（含加密凭据），经 `/api/config` 读写。**选种调参 `tuning` 与刷新
+  `refresh` 都在此 blob 内，改 JSON 即生效、无需重编译**。
+- `audit_log`：可选审计事件（add/delete 等），仅追加、供溯源与趋势。
+- `obs_torrent` / `obs_account`：本地长期观测样本（逐种群体+实测产出 / 账号级魔力快照），无隐私字段，供
+  未来本机自适应分析。**纯本地，绝不外发**（云端遥测已拆除，见 §10）。
+
+> 平台化演进（config 外置为 `config.yaml`、观测拆独立库、文件日志、自更新/分发）见
+> `specs/2026-06-29-platform-storage-logging-distribution.md`（活跃平台规范）。
+
+## 10. 已移除/废弃
+
+- **本机存储源**（statvfs / 本地路径）：已删，空间只取下载器上报（§2.2）。
+- **云端遥测 / 上云调参**：2026-06-28 已整体拆除（上报通道、征询弹窗、`TelemetryConfig` 等）。**只保留本地
+  观测记录**。未来优化方向 = 按下载器本地自适应，不上云。
+
+## 11. 技术栈
+
+`axum` + `tokio`（HTTP/异步）、`sqlx` + SQLite（仅配置/凭据/审计/观测）、`reqwest`（外部 API）、`rhai`
+（规则脚本沙箱）、`aes-gcm`（凭据加密）、`rust-embed`（嵌入前端）、cron 解析（`cronutil`）、cloudflared
+（WebUI 隧道）。前端 Svelte SPA。交付：单一原生二进制 + Docker 镜像（只需挂数据卷）。
+
+## 12. 测试策略（CLAUDE.md §8）
+
+纯逻辑单测集中在 `core`（评分/动态准入/空间准入/规则求值/隔离护栏/折扣解析）与 `app/orchestrator`
+（加权分配、回收放置规划、free 窗口可行性、ManagedView 拼装、配额拆分、cron、同 IP 校验、EMA 平滑）。
+外部耦合（站点 API、下载器、SSE）靠编译期检查 + 真实环境手测（CLAUDE.md §7）。

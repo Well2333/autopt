@@ -1,0 +1,70 @@
+# 一级规范：数据分级刷新架构（as-is）
+
+> 单一事实源（CLAUDE.md §1）。本文**只**描述「下载器/站点数据按数据量+时效分级刷新」的架构：T1/T2/T3
+> 下载器层级 + 站点数据层级、上行 EMA 平滑、上行饱和百分比、各级读什么/为什么、以及 `RefreshConfig` 旋钮。
+> 选种/评分/准入/回收如何**消费**这些数据见 [`selection-algorithm.md`](./selection-algorithm.md)；整体架构见
+> [`architecture.md`](./architecture.md)。代码事实源：`crates/app/src/cache.rs` +
+> `crates/app/src/config/mod.rs::RefreshConfig`。
+
+## 1. 目标
+
+按「数据量 / 时效」分级刷新，**少访问、高准确**：高频拿便宜的小数据（速度、正在下载的种子），低频拿昂贵
+的大数据（全量列表）或受限速的站点数据。实时决策读**新鲜且平滑**的内存缓存，写操作后失效相应项。所有
+缓存**仅内存、不落盘**（符合无状态原则）。
+
+## 2. 缓存结构（`cache.rs`，仅内存）
+
+- 每个下载器一份 `DlCache`，键 `(account_id, downloader_id)`：
+  `speed`(全局上/下行速度+限速)、`up_ema`(平滑上行)、`free_space`、`downloading[]`(仅正在下载的种)、
+  `full_list[]`(全部种子)、各级 `t1_at/t2_at/t3_at`(最后更新 unix 秒)。
+- 站点数据 `SiteInfo`，键 `(account_id, torrent_id)`：`seeders / leechers / official`（魔力计算用）。由
+  扫描的搜索结果**顺带填充**（零额外站点请求）。
+
+后台轮询 `cache::spawn` 按各级频率刷新；消费方（扫描/回收/监控/仪表盘/门控）读缓存，缓存冷则当次接口兜底。
+
+## 3. 下载器数据三级（本地，不受站点限速）
+
+| 级别 | 数据 | 量 | 接口 | 默认 | 范围 | 读它的目的 |
+|---|---|---|---|---|---|---|
+| **T1 实时** | 全局上/下行速度+限速；仅「正在下载」的种子 | 极小/小 | `speed_info()` + `list_downloading()` | **10s** | 1–60s | 上行 EMA 与饱和判断、free 窗口下载竞争估算 |
+| **T2 常规** | 磁盘可用空间 | 极小 | `free_space()` | **60s** | 10–600s | 空间/配额准入 |
+| **T3 全量** | 全部种子列表（全字段） | 大 | `list()` | **300s** | 60–3600s | 在管视图拼装、用量统计；加/删种后应失效重取 |
+
+> T1 只取「正在下载」的活跃子集（轻量），避免每 10s 拉全量；全量走低频 T3。
+
+## 4. 站点数据级（走站点 API，受令牌限速）
+
+- 内容：每个在管种子的当前 `seeders / leechers / official`（体积下载器已有）——回收时算魔力价值用。
+- 当前实现**零额外请求**：扫描的搜索结果顺带写入 `SiteInfo` 缓存（`put_site`），回收时 `get_site` 读出补全
+  `ManagedView`（下载器不提供这些字段）。
+- `RefreshConfig.site_secs` 默认 **600s（10min）**、范围 60–3600s，为「专门批量拉站点数据」的刷新周期预留
+  旋钮；受站点令牌用量护栏约束。站点数据变化慢，10min 延迟可接受。
+  > m-team 是否有「我的做种/已完成」批量端点**待确认**；若无则按 tid 分批 search，仍以最少请求拿最多数据。
+
+## 5. 上行 EMA 平滑与饱和判断
+
+- **EMA**（`DlCache::observe_upload`）：每次 T1 采样 `up_speed` →
+  `ema = α·sample + (1−α)·ema`，`α = dt/(window+dt)`（`dt`=距上次采样间隔，权重随间隔自适应，避免间隔不均
+  失真；首采直接取值）。平滑时间窗 `ema_window_secs` 默认 **60s**、范围 5–600。
+- **饱和判断**（`DlCache::upload_saturated(frac)`）：`up_ema ≥ up_limit × frac`；无已知上传限速则视为未饱和。
+  阈值 `upload_saturation_pct` 默认 **90%**、范围 50–100。
+- 上行饱和判断一律用 `ema`（不用瞬时值），避免瞬时抖动误判。它仅用于挡「刷上行」候选（极高价值破例），
+  消费逻辑见 [`selection-algorithm.md`](./selection-algorithm.md) §5.3。
+
+## 6. `RefreshConfig` 旋钮（全局默认）
+
+`crates/app/src/config/mod.rs::RefreshConfig`，存于 `config` blob，每字段 `#[serde(default)]`，`clamped()`
+把各值夹到下表范围：
+
+| 字段 | 默认 | 范围 | 含义 |
+|---|---|---|---|
+| `t1_secs` | 10 | 1–60 | T1 实时刷新周期 |
+| `t2_secs` | 60 | 10–600 | T2 可用空间刷新周期 |
+| `t3_secs` | 300 | 60–3600 | T3 全量列表刷新周期 |
+| `site_secs` | 600 | 60–3600 | 站点数据刷新周期 |
+| `ema_window_secs` | 60 | 5–600 | 上行 EMA 平滑时间窗 |
+| `upload_saturation_pct` | 90 | 50–100 | 上行饱和阈值（占限速百分比） |
+
+后台轮询节拍取 `t1_secs` 但夹在 [2,10]s，避免空转或太迟。
+
+> 设计预留「全局默认 + 下载器独立覆盖」（下载器默认沿用全局）；当前实现为全局级，下载器级覆盖为后续阶段。

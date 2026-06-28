@@ -35,6 +35,11 @@ pub fn spawn(state: AppState) {
 
 /// 采一轮：遍历账号与其下载器，写入观测样本。出错只记日志、不中断循环。
 async fn sample_once(state: &AppState) {
+    // 观测为实验性可选功能：未开启则整轮跳过（不连库、不打扰下载器）。
+    let obs = state.obs.read().await.clone();
+    if !obs.enabled() {
+        return;
+    }
     let now = crate::util::now_secs();
     // 快照运行态，避免长时间持锁（克隆出 Arc 句柄后再做 IO）。
     let accounts: Vec<SampleTarget> = {
@@ -74,8 +79,7 @@ async fn sample_once(state: &AppState) {
                 let free_until = tags::parse_free_until(&t.tags).unwrap_or(0);
                 let free_remaining = (free_until - now).max(0);
                 let discount = if free_remaining > 0 { "free" } else { "normal" };
-                if let Err(e) = state
-                    .store
+                if let Err(e) = obs
                     .insert_obs_torrent(
                         now, aid, &tid, t.size, si.seeders, si.leechers, discount, free_remaining,
                         si.official, t.uploaded, t.seeding_time, t.upspeed,
@@ -90,8 +94,7 @@ async fn sample_once(state: &AppState) {
         }
         // 账号级快照（魔力/上传/下载），用于反推魔力相关变量。
         if let Ok(Some(p)) = site.profile().await {
-            let _ = state
-                .store
+            let _ = obs
                 .insert_obs_account(now, aid, p.uploaded, p.downloaded, p.bonus, managed)
                 .await;
         }

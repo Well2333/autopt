@@ -1,12 +1,15 @@
 //! autopt 应用入口：装配配置/状态/编排/HTTP，并提供 WebUI 静态资源。
 
+mod assets;
 mod cache;
 mod config;
 mod cronutil;
 mod embed;
 mod events;
 mod http;
+mod logging;
 mod notify_manager;
+mod obs;
 mod observe;
 mod orchestrator;
 mod recommend;
@@ -18,7 +21,7 @@ mod util;
 use std::sync::Arc;
 
 use config::crypto::Crypto;
-use config::{AccountConfig, Config, ConfigStore, DownloaderConfig, ReclaimStrategy};
+use config::{AccountConfig, Config, DownloaderConfig, ReclaimStrategy};
 use orchestrator::Orchestrator;
 use state::AppState;
 use tower_http::cors::CorsLayer;
@@ -33,17 +36,26 @@ const ONE_TIB: u64 = 1_099_511_627_776;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
-
     let data_dir = std::env::var("AUTOPT_DATA_DIR").unwrap_or_else(|_| "data".into());
     std::fs::create_dir_all(&data_dir).ok();
-    let crypto = Crypto::resolve(std::path::Path::new(&data_dir).join("master.key").as_path())?;
-    let store = ConfigStore::open(&format!("sqlite://{data_dir}/autopt.db")).await?;
-    let state = AppState::new(store, crypto).await?;
+    let data_path = std::path::PathBuf::from(&data_dir);
+    let crypto = Crypto::resolve(data_path.join("master.key").as_path())?;
+
+    // 一次性迁移旧 autopt.db 配置 → config.yaml（日志此刻未初始化，结果启动后再记）。
+    let migrated = config::migrate_db_to_yaml(&data_path).await.unwrap_or(false);
+    let cfg = config::load_config(&data_path)?;
+
+    // 初始化日志（tracing → logroller 文件 + stdout）；guard 须存活到进程结束。
+    let _log_guard = logging::init(&data_path, &cfg.global.logging)?;
+
+    let obs = obs::ObsStore::open_if_enabled(&data_path, cfg.global.observation.enabled).await?;
+    let state = AppState::new(cfg, obs, crypto, data_path).await?;
+    if migrated {
+        state.log(
+            "info",
+            "已从旧 autopt.db 迁移配置到 config.yaml（旧库仅余历史观测数据，可手动删除）",
+        );
+    }
 
     bootstrap_from_env(&state).await?;
     if let Err(e) = state.rebuild_clients().await {

@@ -324,7 +324,7 @@ pub async fn create_tunnel(state: &AppState) -> anyhow::Result<(String, u64)> {
     let port = addr.rsplit(':').next().unwrap_or("18723");
     let target = format!("http://127.0.0.1:{port}");
 
-    let program = resolve_cloudflared();
+    let program = crate::assets::ensure_cloudflared(state).await?;
     let mut child = TokioCommand::new(&program)
         .args(["tunnel", "--url", &target, "--no-autoupdate"])
         .stdout(std::process::Stdio::null())
@@ -371,54 +371,6 @@ pub async fn create_tunnel(state: &AppState) -> anyhow::Result<(String, u64)> {
     });
     state.log("info", format!("已创建临时隧道（{}分钟）: {url}", ttl / 60));
     Ok((url, ttl))
-}
-
-/// 解析 cloudflared 可执行文件路径（无需用户额外下载）：
-/// 1) 环境变量 `AUTOPT_CLOUDFLARED`；2) 数据目录；3) 与本程序同目录；
-/// 4) 编译时嵌入（feature `embed-cloudflared`，运行时解包到数据目录）；5) PATH。
-pub fn resolve_cloudflared() -> String {
-    use std::path::Path;
-    if let Ok(p) = std::env::var("AUTOPT_CLOUDFLARED") {
-        if Path::new(&p).exists() {
-            return p;
-        }
-    }
-    let data = std::env::var("AUTOPT_DATA_DIR").unwrap_or_else(|_| "data".into());
-    let exe = "cloudflared";
-    let data_bin = format!("{data}/{exe}");
-    if Path::new(&data_bin).exists() {
-        return data_bin;
-    }
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sib = dir.join(exe);
-            if sib.exists() {
-                return sib.to_string_lossy().into_owned();
-            }
-        }
-    }
-    #[cfg(feature = "embed-cloudflared")]
-    {
-        if let Some(p) = extract_embedded_cloudflared(&data_bin) {
-            return p;
-        }
-    }
-    exe.to_string() // 退回 PATH
-}
-
-#[cfg(feature = "embed-cloudflared")]
-fn extract_embedded_cloudflared(dest: &str) -> Option<String> {
-    const BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cloudflared"));
-    if let Some(parent) = std::path::Path::new(dest).parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::write(dest, BYTES).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).ok();
-    }
-    Some(dest.to_string())
 }
 
 #[cfg(test)]
