@@ -216,11 +216,43 @@ export interface RefreshConfig {
   upload_saturation_pct: number;
 }
 
+/** 选种/推荐「预算」调参（运行期可改、无需重编译）。默认值=历史硬编码值。
+ *  开发者向：UI 默认不展示，仅经 GET/PUT /api/config 原样往返保留。 */
+export interface RecommendTuning {
+  add_mbs_per_unit: number;
+  add_min: number;
+  add_max: number;
+  add_strictness_cut: number;
+  up_completed_base: number;
+  up_completed_span: number;
+  up_free_hours_base: number;
+  up_free_hours_span: number;
+  up_size_frac_base: number;
+  up_size_frac_cut: number;
+  up_size_min: number;
+  up_size_max: number;
+  comp_k_base: number;
+  comp_k_cut: number;
+  bn_free_hours_base: number;
+  bn_free_hours_span: number;
+  bn_size_frac: number;
+  bn_size_min: number;
+  bn_size_max: number;
+  bonus_rank_base: number;
+  bonus_rank_cut: number;
+  up_quantile_max: number;
+  margin_base: number;
+  margin_span: number;
+  min_portfolio: number;
+}
+
 export interface GlobalConfig {
   network: NetworkConfig;
   notifications: NotifyConfig;
   tunnel: TunnelConfig;
   refresh?: RefreshConfig;
+  /** 推荐/准入调参；前端不编辑，仅原样往返（避免存配置时丢字段）。 */
+  tuning?: RecommendTuning;
 }
 
 // ===== Top-level config =====

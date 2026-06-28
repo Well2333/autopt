@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/target/release/autopt /usr/local/bin/autopt
-ENV AUTOPT_DATA_DIR=/data AUTOPT_ADDR=0.0.0.0:8080
+ENV AUTOPT_DATA_DIR=/data AUTOPT_ADDR=0.0.0.0:18723
 VOLUME ["/data"]
-EXPOSE 8080
+EXPOSE 18723
 ENTRYPOINT ["autopt"]

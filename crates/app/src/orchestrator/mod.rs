@@ -286,7 +286,10 @@ impl Orchestrator {
         // 取代固定阈值。持仓从在管视图派生（含非托管做种数占 50 槽），按严格度调名次/分位/裕度。
         let managed_flat: Vec<ManagedView> = dl_views.iter().flatten().cloned().collect();
         let portfolio = relative_admission::Portfolio::from_views(&managed_flat, nonmanaged_seeds);
-        let rel_params = relative_admission::RelParams::from_strictness(acct.recommend_strictness);
+        let rel_params = relative_admission::RelParams::derive(
+            acct.recommend_strictness,
+            &cfg.global.tuning.clamped(),
+        );
         // 分类：仅匹配上行→上行；仅匹配魔力→魔力；同时匹配→魔力；都不匹配→不准入。
         // 各类用各自权重评分。（分类仅用于添加阶段，不持久化。）
         let mut rel_rejected = 0usize;

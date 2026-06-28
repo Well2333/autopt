@@ -55,6 +55,9 @@ pub struct GlobalConfig {
     pub tunnel: TunnelConfig,
     #[serde(default)]
     pub refresh: RefreshConfig,
+    /// 选种/推荐「预算」调参（运行期可改、无需重编译）。默认值 = 历史硬编码值。
+    #[serde(default)]
+    pub tuning: autopt_core::tuning::RecommendTuning,
 }
 
 /// 下载器/站点数据分级刷新设置（全局默认；下载器可覆盖——后续阶段）。

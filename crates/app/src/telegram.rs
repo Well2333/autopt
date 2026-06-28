@@ -320,8 +320,8 @@ pub async fn create_tunnel(state: &AppState) -> anyhow::Result<(String, u64)> {
             h.kill.abort();
         }
     }
-    let addr = std::env::var("AUTOPT_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
-    let port = addr.rsplit(':').next().unwrap_or("8080");
+    let addr = std::env::var("AUTOPT_ADDR").unwrap_or_else(|_| "127.0.0.1:18723".into());
+    let port = addr.rsplit(':').next().unwrap_or("18723");
     let target = format!("http://127.0.0.1:{port}");
 
     let program = resolve_cloudflared();

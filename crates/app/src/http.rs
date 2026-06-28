@@ -160,15 +160,23 @@ async fn torrents(State(st): State<AppState>) -> R<Json<Value>> {
     Ok(Json(json!(out)))
 }
 
+/// 找到持有该 hash 的下载器客户端——**仅匹配 autopt 托管（带 ROOT 标签）的种子**。
+/// 硬性安全护栏：手动删除/保护等对外接口绝不能作用于用户自有的非托管种子，
+/// 故按 hash 命中后还必须确认其带 autopt 托管标签；非托管种子视同「未找到」。
 async fn find_dl_for(
     st: &AppState,
     hash: &str,
 ) -> Option<std::sync::Arc<dyn autopt_downloader::Downloader>> {
+    use autopt_core::model::tags;
     let accounts = st.accounts.read().await;
     for rt in accounts.iter() {
         for d in &rt.downloaders {
             if let Ok(list) = d.client.list().await {
-                if list.iter().any(|t| t.hash.eq_ignore_ascii_case(hash)) {
+                let managed_match = list.iter().any(|t| {
+                    t.hash.eq_ignore_ascii_case(hash)
+                        && t.tags.iter().any(|x| x == tags::ROOT)
+                });
+                if managed_match {
                     return Some(d.client.clone());
                 }
             }
@@ -449,7 +457,13 @@ async fn rules_recommend(State(st): State<AppState>, Query(q): Query<HashMap<Str
         .get("strictness")
         .and_then(|s| s.parse::<u8>().ok())
         .unwrap_or_else(|| acct.map(|a| a.recommend_strictness).unwrap_or(50));
-    let rec = crate::recommend::recommend(site_kind, download_mbs, capacity_gb, strictness);
+    let rec = crate::recommend::recommend(
+        site_kind,
+        download_mbs,
+        capacity_gb,
+        strictness,
+        &cfg.global.tuning.clamped(),
+    );
     let note = if bandwidth_known {
         format!("{}（下载带宽 {} MB/s，读自下载器限速）", rec.note, download_mbs)
     } else {

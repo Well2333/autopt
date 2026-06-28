@@ -70,7 +70,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let app = app.layer(CorsLayer::permissive());
 
-    let addr = std::env::var("AUTOPT_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
+    // 默认端口选 18723（注册端口段、避开 3000/5000/8000/8080/8888/9000 等常用端口及 Linux 临时端口段），
+    // 降低与其它服务冲突概率；可用 AUTOPT_ADDR 覆盖。
+    let addr = std::env::var("AUTOPT_ADDR").unwrap_or_else(|_| "0.0.0.0:18723".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("autopt listening on http://{addr}");
     axum::serve(listener, app).await?;

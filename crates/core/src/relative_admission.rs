@@ -10,6 +10,7 @@
 
 use crate::model::ManagedView;
 use crate::scoring;
+use crate::tuning::RecommendTuning;
 
 /// 持仓派生的准入上下文（每轮扫描从在管视图算一次）。
 #[derive(Debug, Clone, Default)]
@@ -47,15 +48,22 @@ pub struct RelParams {
 }
 
 impl RelParams {
-    /// 由严格度 0–100 派生。
-    pub fn from_strictness(strictness: u8) -> Self {
+    /// 由严格度 0–100 + 调参派生。调参默认值 = 历史硬编码值，故默认行为不变。
+    pub fn derive(strictness: u8, t: &RecommendTuning) -> Self {
         let s = (strictness.min(100) as f64) / 100.0;
         RelParams {
-            bonus_rank_target: (50.0 - (s * 15.0).round()) as usize, // 50..35
-            up_quantile: s * 0.30,
-            margin: 0.02 + s * 0.18,
-            min_portfolio: 5,
+            bonus_rank_target: t
+                .bonus_rank_base
+                .saturating_sub((s * t.bonus_rank_cut as f64).round() as usize), // 50..35
+            up_quantile: s * t.up_quantile_max,
+            margin: t.margin_base + s * t.margin_span,
+            min_portfolio: t.min_portfolio,
         }
+    }
+
+    /// 用默认调参派生（便于测试/向后兼容）。
+    pub fn from_strictness(strictness: u8) -> Self {
+        Self::derive(strictness, &RecommendTuning::default())
     }
 }
 

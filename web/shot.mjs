@@ -1,6 +1,6 @@
 import { chromium } from 'playwright-core';
 
-const URL = process.env.URL || 'http://localhost:8080';
+const URL = process.env.URL || 'http://localhost:18723';
 const OUT = process.env.OUT || '/tmp/shot.png';
 
 const browser = await chromium.launch({

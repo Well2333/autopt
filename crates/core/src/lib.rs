@@ -8,5 +8,6 @@ pub mod relative_admission;
 pub mod rules;
 pub mod scope;
 pub mod scoring;
+pub mod tuning;
 
 pub use model::*;

@@ -32,15 +32,15 @@ cargo build --release
 
 ```bash
 # 数据目录存放 SQLite 配置库与主密钥（master.key, 0600）
-AUTOPT_DATA_DIR=./data AUTOPT_ADDR=0.0.0.0:8080 ./target/release/autopt
-# 打开 http://localhost:8080 在 WebUI 里配置站点/下载器/规则/偏好
+AUTOPT_DATA_DIR=./data AUTOPT_ADDR=0.0.0.0:18723 ./target/release/autopt
+# 打开 http://localhost:18723 在 WebUI 里配置站点/下载器/规则/偏好
 ```
 
 ### 环境变量
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
-| `AUTOPT_ADDR` | 监听地址 | `0.0.0.0:8080` |
+| `AUTOPT_ADDR` | 监听地址 | `0.0.0.0:18723` |
 | `AUTOPT_DATA_DIR` | 数据目录（SQLite + 主密钥） | `data` |
 | `AUTOPT_SECRET` | 凭据加密主密钥（不设则自动生成 `data/master.key`） | — |
 | `AUTOPT_WEB_DIR` | 从磁盘提供前端（开发热更）；不设则用嵌入资源 | 嵌入 |
@@ -54,7 +54,7 @@ AUTOPT_DATA_DIR=./data AUTOPT_ADDR=0.0.0.0:8080 ./target/release/autopt
 
 ```bash
 docker build -t autopt .
-docker run -d --name autopt -p 8080:8080 -v $PWD/data:/data \
+docker run -d --name autopt -p 18723:18723 -v $PWD/data:/data \
   -e AUTOPT_DATA_DIR=/data autopt
 ```
 
@@ -67,7 +67,7 @@ docker run -d --name autopt -p 8080:8080 -v $PWD/data:/data \
 
 ```bash
 cargo test            # 纯逻辑单元测试
-cd web && bun run dev  # 前端开发服务器（代理 /api 到 :8080）
+cd web && bun run dev  # 前端开发服务器（代理 /api 到 :18723）
 ```
 
 模块：`crates/core`（模型/规则/评分/准入/护栏，纯逻辑）、`crates/site`（站点）、`crates/downloader`（下载器）、`crates/app`（编排 + HTTP + 嵌入前端）、`web`（Svelte SPA）。
