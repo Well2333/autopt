@@ -48,6 +48,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/reclaim/preview", get(reclaim_preview))
         .route("/api/accounts/:aid/downloaders/:did/adopt", post(adopt))
         .route("/api/audit", get(audit))
+        .route("/api/meta", get(meta))
+        .route("/api/update/check", post(update_check))
+        .route("/api/update/apply", post(update_apply))
         .route("/api/notifications/test", post(test_notification))
         .route("/api/notifications/schema", get(notifications_schema))
         .route("/api/notifications/telegram/pair/start", post(pair_start))
@@ -579,6 +582,29 @@ async fn adopt(State(st): State<AppState>, Path((aid, did)): Path<(String, Strin
 
 async fn audit(State(st): State<AppState>) -> R<Json<Value>> {
     Ok(Json(json!(st.recent_audit(100).await)))
+}
+
+/// 元信息：版本号、GitHub 链接、更新状态（供 WebUI 展示与更新提示）。
+async fn meta(State(st): State<AppState>) -> Json<Value> {
+    let status = st.update_status.read().await.clone();
+    Json(json!({
+        "version": crate::update::current_version(),
+        "github_url": format!("https://github.com/{}", crate::update::REPO),
+        "update": status,
+    }))
+}
+
+/// 立即检测更新（手动触发），刷新缓存并返回结果。
+async fn update_check(State(st): State<AppState>) -> Json<Value> {
+    let s = crate::update::check(&st).await;
+    *st.update_status.write().await = s.clone();
+    Json(json!(s))
+}
+
+/// 一键自更新：下载新版二进制、原地替换、重启。
+async fn update_apply(State(st): State<AppState>) -> R<Json<Value>> {
+    crate::update::apply(&st).await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 // ---------------- notifications actions（复用） ----------------

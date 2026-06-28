@@ -16,6 +16,7 @@ mod recommend;
 mod schema;
 mod state;
 mod telegram;
+mod update;
 mod util;
 
 use std::sync::Arc;
@@ -69,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
     observe::spawn(state.clone());
     notify_manager::spawn(state.clone());
     notify_manager::spawn_summary(state.clone());
+    update::spawn(state.clone());
     state.log("info", "autopt 启动完成");
 
     // 默认用嵌入二进制的前端；设 AUTOPT_WEB_DIR 则从磁盘提供（开发热更）。
@@ -85,10 +87,25 @@ async fn main() -> anyhow::Result<()> {
     // 默认端口选 18723（注册端口段、避开 3000/5000/8000/8080/8888/9000 等常用端口及 Linux 临时端口段），
     // 降低与其它服务冲突概率；可用 AUTOPT_ADDR 覆盖。
     let addr = std::env::var("AUTOPT_ADDR").unwrap_or_else(|_| "0.0.0.0:18723".into());
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // 端口绑定重试：自更新重启时旧进程可能尚未完全释放端口，短暂重试避免接力失败。
+    let listener = bind_with_retry(&addr).await?;
     tracing::info!("autopt listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// 绑定监听端口，遇 AddrInUse 时短暂重试（最多约 10s），便于自更新平滑接力。
+async fn bind_with_retry(addr: &str) -> anyhow::Result<tokio::net::TcpListener> {
+    for attempt in 0..20 {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => return Ok(l),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 19 => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    unreachable!()
 }
 
 /// 联调便利：若无账号且 env 提供凭据，播种「1 账号 + 1 下载器」（v2 结构）。

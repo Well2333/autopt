@@ -63,6 +63,8 @@ pub struct Inner {
     pub dl_cache: crate::cache::CacheStore,
     /// 配置保存防抖代次：每次 PUT 自增，5s 后仅最新一代真正提交（持久化+重建+日志）。
     pub config_gen: std::sync::atomic::AtomicU64,
+    /// 最近一次更新检测结果（供 /api/meta 与 WebUI 提示）。
+    pub update_status: RwLock<crate::update::UpdateStatus>,
 }
 
 /// 一个 (账号, 任务) 的调度时间（unix 秒，0=未知）。
@@ -113,6 +115,10 @@ impl AppState {
             schedule: RwLock::new(std::collections::HashMap::new()),
             dl_cache: crate::cache::CacheStore::default(),
             config_gen: std::sync::atomic::AtomicU64::new(0),
+            update_status: RwLock::new(crate::update::UpdateStatus {
+                current: crate::update::current_version().to_string(),
+                ..Default::default()
+            }),
         }));
         Ok(st)
     }
