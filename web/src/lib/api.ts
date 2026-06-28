@@ -10,7 +10,6 @@ import type {
   CronPreview,
   ReclaimPreviewItem,
   Recommendation,
-  TelemetryProbeResult,
 } from './types';
 
 export class ApiError extends Error {
@@ -97,12 +96,6 @@ export const api = {
         (strictness != null ? `&strictness=${strictness}` : ''),
     ),
 
-  // ===== telemetry reachability probe (no data sent) =====
-  telemetryProbe: () => req<TelemetryProbeResult>(`/telemetry/probe`),
-  // ===== telemetry: send one synthetic test event =====
-  telemetryTest: () => req<{ ok: boolean; endpoint?: string; error?: string }>(`/telemetry/test`, { method: 'POST' }),
-  // ===== telemetry: pull-eligibility status =====
-  telemetryStatus: () => req<{ can_pull: boolean; last_upload_ts: number }>(`/telemetry/status`),
 
   // ===== cron preview =====
   cronPreview: (expr: string) =>

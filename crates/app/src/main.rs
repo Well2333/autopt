@@ -12,7 +12,6 @@ mod orchestrator;
 mod recommend;
 mod schema;
 mod state;
-mod telemetry;
 mod telegram;
 mod util;
 

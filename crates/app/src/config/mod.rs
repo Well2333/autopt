@@ -55,33 +55,6 @@ pub struct GlobalConfig {
     pub tunnel: TunnelConfig,
     #[serde(default)]
     pub refresh: RefreshConfig,
-    #[serde(default)]
-    pub telemetry: TelemetryConfig,
-}
-
-/// 匿名遥测（opt-in，默认关）。开启后才会把**匿名化、非隐私**特征上报到 PostHog Cloud，
-/// 并可从云端拉取「调教后的参数组合」；关闭则只在本地积累、用当前固定权重。双区(EU/US)择优。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TelemetryConfig {
-    /// 总开关，默认关。未开启绝不外发任何数据。
-    #[serde(default)]
-    pub enabled: bool,
-    /// 用户是否已就「是否参与」做过选择（用于是否再弹窗征询）。
-    #[serde(default)]
-    pub decided: bool,
-    /// 区域偏好："auto"=按可达性/延迟择优，或固定 "eu"/"us"。
-    #[serde(default = "default_region")]
-    pub region: String,
-}
-
-impl Default for TelemetryConfig {
-    fn default() -> Self {
-        TelemetryConfig { enabled: false, decided: false, region: default_region() }
-    }
-}
-
-fn default_region() -> String {
-    "auto".into()
 }
 
 /// 下载器/站点数据分级刷新设置（全局默认；下载器可覆盖——后续阶段）。
@@ -384,8 +357,6 @@ pub struct ProxyScopes {
     pub ntfy: bool,
     #[serde(default)]
     pub smtp: bool,
-    #[serde(default)]
-    pub telemetry: bool,
 }
 
 impl NetworkConfig {
@@ -399,7 +370,6 @@ impl NetworkConfig {
             "bark" => self.scopes.bark,
             "ntfy" => self.scopes.ntfy,
             "smtp" => self.scopes.smtp,
-            "telemetry" => self.scopes.telemetry,
             _ => false,
         };
         on.then_some(url)
@@ -493,33 +463,6 @@ pub struct AuditEvent {
     pub detail: String,
 }
 
-/// 一条逐种观测样本（遥测上报读取用）。
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct ObsTorrentRow {
-    pub ts: i64,
-    pub account: String,
-    pub tid: String,
-    pub size_bytes: i64,
-    pub seeders: i64,
-    pub leechers: i64,
-    pub discount: String,
-    pub free_remaining: i64,
-    pub official: bool,
-    pub uploaded: i64,
-    pub seeding_secs: i64,
-    pub upspeed: i64,
-}
-
-/// 生成 128bit 随机十六进制 id（用系统熵，不引入额外依赖；仅作匿名分组用，非安全用途）。
-fn random_hex_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let mut s = String::with_capacity(32);
-    for _ in 0..2 {
-        let h = std::collections::hash_map::RandomState::new().build_hasher().finish();
-        s.push_str(&format!("{h:016x}"));
-    }
-    s
-}
 
 #[derive(Clone)]
 pub struct ConfigStore {
@@ -659,60 +602,6 @@ impl ConfigStore {
         .execute(&self.pool)
         .await?;
         Ok(())
-    }
-
-    /// 通用 kv 读（运行态小状态，如遥测水位/上次成功上报时间）。
-    pub async fn get_kv(&self, key: &str) -> Option<String> {
-        sqlx::query_as::<_, (String,)>("SELECT value FROM kv WHERE key=?")
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await
-            .ok()
-            .flatten()
-            .map(|(v,)| v)
-    }
-
-    /// 通用 kv 写。
-    pub async fn set_kv(&self, key: &str, value: &str) {
-        let _ = sqlx::query("INSERT INTO kv(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2")
-            .bind(key)
-            .bind(value)
-            .execute(&self.pool)
-            .await;
-    }
-
-    /// 取 `ts` 之后的逐种观测样本（遥测上报用，limit 防一次过多）。
-    pub async fn obs_torrent_since(&self, ts: i64, limit: i64) -> Vec<ObsTorrentRow> {
-        sqlx::query_as::<_, ObsTorrentRow>(
-            "SELECT ts,account,tid,size_bytes,seeders,leechers,discount,free_remaining,official,\
-             uploaded,seeding_secs,upspeed FROM obs_torrent WHERE ts > ? ORDER BY ts ASC LIMIT ?",
-        )
-        .bind(ts)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap_or_default()
-    }
-
-    /// 取（不存在则生成并持久化）匿名安装 id——仅用于把同一安装的遥测事件归组，绝不含身份信息。
-    pub async fn get_or_create_anon_id(&self) -> String {
-        if let Ok(Some((v,))) =
-            sqlx::query_as::<_, (String,)>("SELECT value FROM kv WHERE key='telemetry_anon_id'")
-                .fetch_optional(&self.pool)
-                .await
-        {
-            if !v.is_empty() {
-                return v;
-            }
-        }
-        let id = random_hex_id();
-        let _ = sqlx::query(
-            "INSERT INTO kv(key,value) VALUES('telemetry_anon_id',?1) ON CONFLICT(key) DO NOTHING",
-        )
-        .bind(&id)
-        .execute(&self.pool)
-        .await;
-        id
     }
 
     /// 观测样本累计条数（torrent + account），用于 UI/诊断展示。

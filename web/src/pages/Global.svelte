@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { configStore } from '../lib/config.svelte';
-  import type { NetworkConfig, NotifyConfig, NotifySchema, TunnelConfig, RefreshConfig, SiteTypeCfg, TelemetryConfig, TelemetryProbeResult } from '../lib/types';
+  import type { NetworkConfig, NotifyConfig, NotifySchema, TunnelConfig, RefreshConfig, SiteTypeCfg } from '../lib/types';
   import PageHeader from '../components/PageHeader.svelte';
   import Badge from '../components/Badge.svelte';
   import SaveStatus from '../components/SaveStatus.svelte';
@@ -51,49 +51,6 @@
     patchTunnel({ named_token: v });
   }
 
-  // ---- 匿名遥测（opt-in，默认关）----
-  const TELEMETRY_DEFAULT: TelemetryConfig = { enabled: false, region: 'auto' };
-  const telemetry = $derived(cfg?.global.telemetry ?? TELEMETRY_DEFAULT);
-  function patchTelemetry(p: Partial<TelemetryConfig>) {
-    if (!cfg) return;
-    cfg.global.telemetry = { ...(cfg.global.telemetry ?? TELEMETRY_DEFAULT), ...p };
-    configStore.touch();
-  }
-  let probing = $state(false);
-  let probeResult = $state<TelemetryProbeResult | null>(null);
-  let probeErr = $state<string | null>(null);
-  async function runProbe() {
-    if (probing) return;
-    probing = true; probeErr = null;
-    try {
-      probeResult = await api.telemetryProbe();
-    } catch (e) {
-      probeErr = e instanceof Error ? e.message : '探测失败';
-    } finally {
-      probing = false;
-    }
-  }
-  let testing = $state(false);
-  let testMsg = $state<string | null>(null);
-  let telStatus = $state<{ can_pull: boolean; last_upload_ts: number } | null>(null);
-  async function loadStatus() {
-    try { telStatus = await api.telemetryStatus(); } catch { /* ignore */ }
-  }
-  async function sendTest() {
-    if (testing) return;
-    testing = true; testMsg = null;
-    try {
-      const r = await api.telemetryTest();
-      testMsg = r.ok ? `已发送测试事件到 ${r.endpoint}（去 PostHog 项目里确认收到）` : `失败：${r.error ?? '未知'}`;
-      await loadStatus();
-    } catch (e) {
-      testMsg = '失败：' + (e instanceof Error ? e.message : '请求错误');
-    } finally {
-      testing = false;
-    }
-  }
-  $effect(() => { loadStatus(); });
-
   // ---- 数据分级刷新（高级）----
   const REFRESH_DEFAULTS: RefreshConfig = {
     t1_secs: 10, t2_secs: 60, t3_secs: 300, site_secs: 600, ema_window_secs: 60, upload_saturation_pct: 90,
@@ -114,7 +71,7 @@
   ];
 
   // ---- 分类折叠 + 搜索 ----
-  type CatId = 'network' | 'notify' | 'tunnel' | 'refresh' | 'sitetypes' | 'telemetry';
+  type CatId = 'network' | 'notify' | 'tunnel' | 'refresh' | 'sitetypes';
   interface Cat { id: CatId; title: string; subtitle: string; icon: string; color: string; keywords: string; }
   const CATS: Cat[] = [
     { id: 'network', title: '网络与代理', subtitle: '出站代理 URL 与生效范围', color: 'var(--color-info)',
@@ -132,9 +89,6 @@
     { id: 'sitetypes', title: '站点类型默认', subtitle: '每种站点的默认调度与 HnR（账号可覆盖）', color: 'var(--color-info)',
       icon: 'M4 4h16v6H4zM4 14h16v6H4z',
       keywords: '站点 类型 site type mteam cron 调度 扫描 回收 监控 hnr 做种 成人 adult api 基址 代理' },
-    { id: 'telemetry', title: '匿名遥测与云端调参（实验）', subtitle: '默认关；开启后匿名上报特征、可拉取云端调教参数', color: 'var(--color-teal)',
-      icon: 'M4 12a8 8 0 0 1 16 0M7 12a5 5 0 0 1 10 0M12 12v0M2 12h1M21 12h1',
-      keywords: 'telemetry 遥测 匿名 隐私 posthog 云端 参数 调参 数据 上报 opt-in eu us 可达性 region' },
   ];
 
   let query = $state('');
@@ -239,84 +193,6 @@
           {:else if c.id === 'sitetypes'}
             <div class="p-5">
               <SiteTypesSection siteTypes={cfg.site_types} onpatch={patchSiteType} />
-            </div>
-          {:else if c.id === 'telemetry'}
-            <div class="space-y-4 p-5">
-              <p class="text-xs leading-relaxed text-[var(--color-ink-faint)]">
-                可选的匿名遥测：开启后会把<b>匿名化、非隐私</b>的特征（体积/做种数/下载数/折扣/free 窗口/实测上行/魔力增量等）
-                上报到 PostHog Cloud，用于长期数据分析，并让你能拉取<b>云端调教后的参数组合</b>；
-                <b>不会</b>上传站点用户名/IP/凭据/种子名。<b>默认关闭，未开启绝不外发</b>；关闭时仅在本地积累、用当前固定权重。
-                双区(EU/US)按可达性择优；遥测走「网络」里配置的代理（需在代理范围勾选 telemetry）。
-              </p>
-
-              <div class="flex items-center justify-between rounded-lg border p-3.5" style="border-color:{telemetry.enabled ? 'rgba(52,211,181,0.35)' : 'var(--color-line)'};background:{telemetry.enabled ? 'rgba(52,211,181,0.05)' : 'transparent'};">
-                <div><div class="text-sm font-semibold">启用匿名遥测 (enabled)</div><div class="text-xs text-[var(--color-ink-faint)]">默认关。开启即同意上报上述匿名特征。</div></div>
-                <input type="checkbox" class="h-5 w-9 accent-[var(--color-teal)]" checked={telemetry.enabled} onchange={(e) => patchTelemetry({ enabled: (e.currentTarget as HTMLInputElement).checked })} />
-              </div>
-
-              <Field label="区域偏好 region" hint="auto=按可达性/延迟自动择优；也可固定 EU 或 US。">
-                <select class="field" value={telemetry.region} onchange={(e) => patchTelemetry({ region: (e.currentTarget as HTMLSelectElement).value })}>
-                  <option value="auto">auto（自动择优）</option>
-                  <option value="eu">EU（欧盟·法兰克福）</option>
-                  <option value="us">US（美国）</option>
-                </select>
-              </Field>
-
-              <div class="rounded-lg border border-[var(--color-line)] p-3.5">
-                <div class="flex items-center justify-between">
-                  <div class="text-sm font-semibold">可达性自检</div>
-                  <button class="btn btn-ghost btn-xs" disabled={probing} onclick={runProbe}>{probing ? '探测中…' : '测试可达性'}</button>
-                </div>
-                <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">仅对公共端点做 HTTP 探测（不发送任何遥测数据），用于确认大陆可达性并择优。</p>
-                {#if probeErr}
-                  <p class="mt-2 text-xs text-[var(--color-danger)]">{probeErr}</p>
-                {/if}
-                {#if probeResult}
-                  <div class="mt-2 space-y-1.5">
-                    {#each probeResult.probes as p (p.region)}
-                      <div class="flex items-center justify-between rounded border border-[var(--color-line-soft)] px-3 py-2 text-xs">
-                        <span class="num font-semibold">{p.region.toUpperCase()} · {p.host.replace('https://','')}</span>
-                        <span class="num">
-                          {#if p.ok}
-                            <span class="text-[var(--color-teal)]">可达</span> · code {p.code} · {p.latency_ms}ms
-                          {:else}
-                            <span class="text-[var(--color-danger)]">不可达 / 超时</span>
-                          {/if}
-                        </span>
-                      </div>
-                    {/each}
-                    <p class="text-[0.7rem] text-[var(--color-ink-faint)]">
-                      择优：{probeResult.best ? probeResult.best.toUpperCase() : '两区均不可达（可在「网络」配置代理后重试）'}
-                    </p>
-                  </div>
-                {/if}
-              </div>
-
-              <div class="rounded-lg border border-[var(--color-line)] p-3.5">
-                <div class="flex items-center justify-between">
-                  <div class="text-sm font-semibold">上报自检</div>
-                  <button class="btn btn-ghost btn-xs" disabled={testing} onclick={sendTest}>{testing ? '发送中…' : '发送测试事件'}</button>
-                </div>
-                <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">向当前应选区发送一条合成测试事件，验证 key/网络是否打通（需构建/运行时已注入 PostHog 写入 key）。</p>
-                {#if testMsg}<p class="mt-2 text-xs text-[var(--color-ink-dim)]">{testMsg}</p>{/if}
-              </div>
-
-              {#if telStatus}
-                <div class="rounded-lg border border-[var(--color-line)] p-3.5 text-xs">
-                  <div class="flex items-center justify-between">
-                    <span class="font-semibold">云端参数资格</span>
-                    {#if telStatus.can_pull}
-                      <span class="text-[var(--color-teal)]">可拉取（最近 3 天内有有效上报）</span>
-                    {:else}
-                      <span class="text-[var(--color-ink-faint)]">暂不可（需最近 3 天内有有效上报）</span>
-                    {/if}
-                  </div>
-                  <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
-                    资格取决于「是否持续贡献数据」而非开关——参与并上报者才享云端调优参数。
-                    {#if telStatus.last_upload_ts > 0}上次成功上报：{new Date(telStatus.last_upload_ts * 1000).toLocaleString()}。{/if}
-                  </p>
-                </div>
-              {/if}
             </div>
           {/if}
         </Collapsible>
