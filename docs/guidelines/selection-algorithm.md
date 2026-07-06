@@ -213,6 +213,9 @@ refresh-tiers §5）；账号内**所有**已设上行限速的盒连续饱和 *
 
 - **规则1 加种投影门控**：加付费种前算投影 `U/(D + PAID_ADD_SAFETY_FACTOR(2.0)×(本种 + 已在管未下完付费剩余))`，
   `< min_ratio` 则不加。scan 逐候选累加（每加一付费种收紧下一个预算）。`paid_add_allowed()`。
+- **min_ratio 软件强制地板 2.0**（用户 2026-07-06 定，`PAID_MIN_RATIO_FLOOR`/`effective_paid_min_ratio`）：
+  生效下限一律 `max(paid_min_ratio, 2.0)`，旧「0=不设下限」语义废除；**只在使用处钳制、绝不改写用户存档值**
+  （教训：软件下限 ≠ 替用户改配置）。scan 与 monitor 全部经 `AccountConfig::paid_min_ratio_eff()` 取值。
 - **规则1.5 上传冗余门**（`paid_surplus_ok`）：账号累计上传 − 累计下载须**严格大于** `paid_min_surplus_gb`
   （**账号级配置**，默认 100 GiB，0=不启用）才允许付费下载。这是分享率之外的**绝对量**安全垫——分享率高
   但基数小的新号（如 U=20G/D=2G，ratio=10）经不起一个大付费种的下载量冲击，规则1 的比例投影挡不住这种情形。

@@ -160,7 +160,7 @@ export interface AccountCfg {
   /** 是否允许下载非免费种（消耗下载量）。默认 false，需用户显式开启。 */
   allow_paid_download: boolean;
   /** 保护分享率下限（账号级、无站点默认）：账号分享率跌破即暂停全部非免费下载（保留上传）。0 = 不设下限。默认 0。 */
-  paid_min_ratio: number;
+  paid_min_ratio: number; // 软件强制下限 2.0：低于 2 的存档值按 2 生效
   /** 付费下载的上传冗余下限(GiB)：U-D 须严格大于此值才允许付费下载。0=不启用。默认 100。 */
   paid_min_surplus_gb: number;
 

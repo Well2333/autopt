@@ -450,6 +450,11 @@ impl AccountConfig {
     pub fn min_seed_secs(&self, st: &SiteTypeConfig) -> i64 {
         self.min_seed_secs.unwrap_or(st.hnr_min_seed_secs)
     }
+    /// **生效的**付费保护分享率下限：配置值钳到软件地板 2.0 以上（用户不能设更低；
+    /// 存盘值保持原样不改写，仅使用处生效——绝不擅动用户配置）。
+    pub fn paid_min_ratio_eff(&self) -> f64 {
+        autopt_core::paid_protection::effective_paid_min_ratio(self.paid_min_ratio)
+    }
     pub fn hnr_target_ratio(&self, st: &SiteTypeConfig) -> f64 {
         self.hnr_target_ratio.unwrap_or(st.hnr_target_ratio)
     }

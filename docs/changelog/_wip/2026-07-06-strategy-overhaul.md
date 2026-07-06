@@ -85,3 +85,10 @@
   2026-07-06 确证）；新增「RSS 订阅（已调研，不接入）」节；日请求预算更新为 528~552/天。
 - `docs/guidelines/architecture.md`：配置分层表账号级补付费保护组（`allow_paid_download`/`paid_min_ratio`/
   `paid_min_surplus_gb`）。
+
+## K. 付费保护分享率下限的软件地板（第三轮，含一次事故与回滚）
+- `paid_min_ratio` 增加**软件强制地板 2.0**（`PAID_MIN_RATIO_FLOOR`/`effective_paid_min_ratio`）：
+  生效值一律 `max(配置, 2.0)`，「0=不设下限」废除；scan/monitor 全部走 `paid_min_ratio_eff()`；
+  WebUI 输入 min=2、低于 2 的存档值提示"按 2 生效"。**钳制只在使用处做，绝不改写用户存档配置。**
+- 事故记录：实现前曾误把用户线上配置 paid_min_ratio 10→2（把"软件下限"错当"改配置"），窗口内误加
+  1 个 53.9GiB 半价付费种（已下 7.05GiB≈折 3.5GiB 下载量）——配置已回滚为 10、误下种已连数据删除。

@@ -514,11 +514,11 @@
           </div>
           {#if account.allow_paid_download}
             <div class="hairline mt-3 pt-3">
-              <Field label="保护分享率下限" hint="paid_min_ratio · 账号级设置、无站点默认。账号分享率跌破即暂停全部非免费下载（保留上传）。0 = 不设下限（不建议）。">
-                <input class="field num" type="number" min="0" step="0.1" value={account.paid_min_ratio} oninput={(e) => patch({ paid_min_ratio: +(e.currentTarget as HTMLInputElement).value })} />
+              <Field label="保护分享率下限" hint="paid_min_ratio · 账号级设置、无站点默认。账号分享率跌破即暂停全部非免费下载（保留上传）。软件强制下限 2.0：填入低于 2 的值也按 2 生效。">
+                <input class="field num" type="number" min="2" step="0.1" value={account.paid_min_ratio} oninput={(e) => patch({ paid_min_ratio: Math.max(2, +(e.currentTarget as HTMLInputElement).value) })} />
               </Field>
-              {#if account.paid_min_ratio <= 0}
-                <p class="mt-1.5 text-[0.7rem] text-[var(--color-warn)]">⚠ 强烈建议设置一个下限（如 1.0），否则非免费下载可能拖垮分享率而不受保护。</p>
+              {#if account.paid_min_ratio < 2}
+                <p class="mt-1.5 text-[0.7rem] text-[var(--color-warn)]">⚠ 当前存档值低于软件下限，实际按 2.0 生效（付费下载的安全底线，不可低于 2）。</p>
               {/if}
             </div>
             <div class="hairline mt-3 pt-3">

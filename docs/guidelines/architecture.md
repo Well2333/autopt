@@ -71,7 +71,7 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
 |------|------|
 | 代理+范围、通知、cf 隧道、刷新分级、选种调参（`tuning`，含在途预算消化视界 `inflight_horizon_hours`） | 全局 `GlobalConfig` |
 | kind、api_base、默认 cron（含深挖 `deep_scan_cron`，默认每 2h、空串=关闭拆分）、`deep_scan_pages`（默认 3）、HnR 默认、use_proxy、include_adult | 站点类型 `SiteTypeConfig` |
-| api_key、cron 覆盖（含 `deep_scan_cron`，null=继承站点类型）、upload/bonus/retention 规则、HnR 覆盖、upload_share、strictness、max_add、include_adult 覆盖、付费保护（`allow_paid_download`、`paid_min_ratio`、上传冗余门 `paid_min_surplus_gb`：U−D 须严格大于该值才许付费下载，默认 100 GiB、0=不启用——分享率是账号的事，故整组在账号级） | 账号 `AccountConfig` |
+| api_key、cron 覆盖（含 `deep_scan_cron`，null=继承站点类型）、upload/bonus/retention 规则、HnR 覆盖、upload_share、strictness、max_add、include_adult 覆盖、付费保护（`allow_paid_download`、`paid_min_ratio`——**软件强制地板 2.0**：生效值一律 `max(配置,2.0)`（`paid_protection::PAID_MIN_RATIO_FLOOR`），旧「0=不设下限」废除，钳制只在使用处做、绝不改写用户存档值；上传冗余门 `paid_min_surplus_gb`：U−D 须严格大于该值才许付费下载，默认 100 GiB、0=不启用——分享率是账号的事，故整组在账号级） | 账号 `AccountConfig` |
 | 连接、capacity_cap、save_path、category、隔离护栏、weight、extra_buffer、reclaim_strategy、paused_on_add | 下载器 `DownloaderConfig` |
 
 > 配额/评分/规则**绑定账号**（每账号一种养种风格）；空间/路径/容量**绑定下载器**（账号下每个 IP 各自管）。

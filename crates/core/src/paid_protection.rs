@@ -11,6 +11,14 @@
 
 /// 规则1 加种投影的安全余量系数（用户原话「2 倍预期下载量」）。
 pub const PAID_ADD_SAFETY_FACTOR: f64 = 2.0;
+/// 付费下载「保护分享率下限」的**软件强制地板**（用户 2026-07-06 定）：不论配置填多少
+/// （包括 0=历史"不设下限"），生效值一律 ≥ 此值。配置值仅在高于地板时才有意义。
+pub const PAID_MIN_RATIO_FLOOR: f64 = 2.0;
+
+/// 生效的付费保护分享率下限 = max(配置值, 软件地板 2.0)。**绝不改写用户配置**，只在使用处钳制。
+pub fn effective_paid_min_ratio(configured: f64) -> f64 {
+    configured.max(PAID_MIN_RATIO_FLOOR)
+}
 /// 规则2「继续下载不使分享率低于」的硬下限（与加种门 min_ratio 刻意不同）。
 pub const CONTINUE_RATIO_FLOOR: f64 = 1.0;
 /// 规则2 低进度直接删除线（进度 < 此值即删）。
@@ -140,6 +148,15 @@ mod tests {
         assert_eq!(decide_paused_paid(0.6, 100 * GB, 150 * GB, 100 * GB), PaidPausedDecision::EvaluateByScore);
         // 边界 progress=0.5(不 <0.5)、剩余 0、U=D → Resume(U≥D)。
         assert_eq!(decide_paused_paid(0.5, 0, 100 * GB, 100 * GB), PaidPausedDecision::Resume);
+    }
+
+    #[test]
+    fn paid_min_ratio_floor_enforced() {
+        // 配置低于 2（含 0=旧"不设下限"）→ 一律按 2 生效；高于 2 用配置值。
+        assert_eq!(effective_paid_min_ratio(0.0), 2.0);
+        assert_eq!(effective_paid_min_ratio(1.0), 2.0);
+        assert_eq!(effective_paid_min_ratio(2.0), 2.0);
+        assert_eq!(effective_paid_min_ratio(10.0), 10.0);
     }
 
     #[test]

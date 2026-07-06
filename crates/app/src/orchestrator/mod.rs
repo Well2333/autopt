@@ -539,9 +539,11 @@ impl Orchestrator {
             self.state.account_profile.write().await.insert(account_id.to_string(), p.clone());
         }
         let (acct_up, acct_dl) = profile.as_ref().map(|p| (p.uploaded, p.downloaded)).unwrap_or((0, 0));
-        let ratio_ok = acct.paid_min_ratio <= 0.0 || ratio.map(|r| r >= acct.paid_min_ratio).unwrap_or(false);
+        // 生效下限=软件地板 2.0 与配置取高（用户不能设更低）；地板恒 >0，旧「0=不设下限」语义废除。
+        let paid_min_ratio = acct.paid_min_ratio_eff();
+        let ratio_ok = ratio.map(|r| r >= paid_min_ratio).unwrap_or(false);
         let proj_ok = autopt_core::paid_protection::paid_add_allowed(
-            acct_up, acct_dl, 0, managed_paid_remaining, acct.paid_min_ratio,
+            acct_up, acct_dl, 0, managed_paid_remaining, paid_min_ratio,
         );
         let surplus_bytes = (acct.paid_min_surplus_gb.max(0.0) * 1_073_741_824.0) as u64;
         let surplus_ok = autopt_core::paid_protection::paid_surplus_ok(acct_up, acct_dl, surplus_bytes);
@@ -557,12 +559,12 @@ impl Orchestrator {
             } else if has_paused_paid {
                 "存在被暂停的付费种（规则3：先清理再加）".to_string()
             } else if !ratio_ok {
-                format!("当前分享率 {} < 下限 {:.2}", ratio.map(|r| format!("{r:.2}")).unwrap_or_else(|| "未知".into()), acct.paid_min_ratio)
+                format!("当前分享率 {} < 生效下限 {:.2}（软件地板 2.0）", ratio.map(|r| format!("{r:.2}")).unwrap_or_else(|| "未知".into()), paid_min_ratio)
             } else if !surplus_ok {
                 format!("上传冗余 {:.1}GiB ≤ 下限 {:.0}GiB（规则1.5：冗余不足不开付费）",
                     acct_up.saturating_sub(acct_dl) as f64 / 1_073_741_824.0, acct.paid_min_surplus_gb)
             } else {
-                format!("投影分享率 U/(D+2×已在管付费剩余) < 下限 {:.2}", acct.paid_min_ratio)
+                format!("投影分享率 U/(D+2×已在管付费剩余) < 生效下限 {:.2}", paid_min_ratio)
             };
             self.state.log("warn", format!("账号 {} 本轮禁止添加付费种：{reason}", acct.id));
         }
@@ -817,12 +819,12 @@ impl Orchestrator {
             // 规则1 逐候选投影门控：付费候选加入后，投影分享率 U/(D+2×(本种+已在管未下完付费剩余)) 须仍 ≥ min_ratio。
             if !c.is_free
                 && !autopt_core::paid_protection::paid_add_allowed(
-                    acct_up, acct_dl, c.size_bytes, running_paid_remaining, acct.paid_min_ratio,
+                    acct_up, acct_dl, c.size_bytes, running_paid_remaining, acct.paid_min_ratio_eff(),
                 )
             {
                 self.state.log(
                     "info",
-                    format!("账号 {} 跳过付费种 {}（{:.1}GiB）：加入后投影分享率将低于下限 {:.2}", acct.id, c.name, c.size_gb, acct.paid_min_ratio),
+                    format!("账号 {} 跳过付费种 {}（{:.1}GiB）：加入后投影分享率将低于生效下限 {:.2}", acct.id, c.name, c.size_gb, acct.paid_min_ratio_eff()),
                 );
                 continue;
             }
@@ -1486,7 +1488,9 @@ impl Orchestrator {
         let fw_remaining = site_cfg.as_ref().and_then(|s| s.free_window.clamped().remaining_at(now));
         // 分享率保护 + 付费下载门控：非免费种仅当 allow_paid_download 且分享率达标且上传冗余达标
         // 才允许继续下载（同 scan 口径，含规则1.5 冗余门）。
-        let min_ratio = acct_cfg.as_ref().map(|a| a.paid_min_ratio).unwrap_or(0.0);
+        // 生效下限（软件地板 2.0）：无账号配置时也按地板算（保守——没有配置就没有付费下载的理由）。
+        let min_ratio = acct_cfg.as_ref().map(|a| a.paid_min_ratio_eff())
+            .unwrap_or(autopt_core::paid_protection::PAID_MIN_RATIO_FLOOR);
         let allow_paid = acct_cfg.as_ref().map(|a| a.allow_paid_download).unwrap_or(false);
         let cur_ratio = self.state.account_ratio.read().await.get(account_id).copied();
         // 规则2 用账号累计上传/下载（读后台 5min 缓存；冷启动为 (0,0)→ U=0 恒不误判可续下，保守）。
@@ -1498,7 +1502,7 @@ impl Orchestrator {
         let surplus_ok = (acct_up == 0 && acct_dl == 0)
             || autopt_core::paid_protection::paid_surplus_ok(acct_up, acct_dl, surplus_bytes);
         let paid_ok = allow_paid
-            && (min_ratio <= 0.0 || cur_ratio.map(|r| r >= min_ratio).unwrap_or(false))
+            && cur_ratio.map(|r| r >= min_ratio).unwrap_or(false)
             && surplus_ok;
         // 被移除检测的轮转基准：非可疑做种种按此每分钟抽查 1/N，~N 分钟遍历一遍（有界，不给下载器造成风暴）。
         const REMOVED_SWEEP_BUCKETS: u64 = 15;
