@@ -48,10 +48,26 @@ class ConfigStore {
 
   private baseline = '';
   private saver = new AutoSaver<Config>((snap) => this.persist(snap));
+  private loadPromise: Promise<void> | null = null;
 
   /** snapshot signature for change detection */
   private sig(c: Config): string {
     return JSON.stringify(sanitize(c));
+  }
+
+  /**
+   * Load the config exactly once. Concurrent callers share the in-flight
+   * request; once loaded successfully it returns immediately. A previous
+   * failed attempt is retried. Use this for app bootstrap so the wizard and
+   * first-run check work no matter which page is shown first.
+   */
+  ensureLoaded(): Promise<void> {
+    if (this.cfg) return Promise.resolve();
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = this.load().finally(() => {
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
   }
 
   async load(): Promise<void> {

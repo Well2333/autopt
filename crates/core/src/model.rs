@@ -28,19 +28,20 @@ impl Discount {
             _ => 1.0,
         }
     }
-
-    /// 从 m-team 的 discount 字符串解析。
-    pub fn parse(raw: &str) -> Self {
-        match raw.to_ascii_uppercase().as_str() {
-            "NORMAL" | "" => Discount::Normal,
-            "PERCENT_50" | "PERCENT50" => Discount::Percent50,
-            "PERCENT_70" | "PERCENT70" => Discount::Percent70,
-            "FREE" => Discount::Free,
-            "_2X_FREE" | "2X_FREE" | "TWOXFREE" | "_2XFREE" => Discount::Free2x,
-            other => Discount::Other(other.to_string()),
-        }
-    }
 }
+
+/// 「无限期免费」的剩余免费秒数代理值（≈10 年）。
+///
+/// m-team 的 mallSingleFree 无到期日（`mall_end==0`）或站点级免费缺失 `discountEndTime` 时，
+/// 适配器把 `discount_end` 置 0（见 `site/mteam.rs`「0 表示无限期」）。若据此把
+/// `free_remaining_secs` 算成 0，会被准入规则的 `free_remaining_secs > 阈值` 门**反向挡死**
+/// （越是无限免费越判 0 秒——成人区大量 mallSingleFree 免费种即因此长期下不到）。
+/// 语义上「无限免费」= 免费时间充裕，应给一个**能过阈值门**的大值。
+///
+/// 用有界常量而非 `i64::MAX`：下游（orchestrator 免费到期对齐）有
+/// `(cache_now + free_remaining_secs)/300*300` 之类运算，`i64::MAX` 会溢出 panic/回绕。
+/// ~10 年足够大到过任何合理阈值，又远离溢出边界。
+pub const FREE_UNLIMITED_SECS: i64 = 3650 * 86_400;
 
 /// 喂给规则引擎的扁平「站点态」视图。所有字段冗余暴露（spec §7）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,8 +96,15 @@ impl TorrentView {
         site_extra: BTreeMap<String, serde_json::Value>,
     ) -> Self {
         let is_free = discount.is_free();
-        let free_remaining_secs = if is_free && discount_end > 0 {
-            (discount_end - now).max(0)
+        // 免费种：有明确到期(discount_end>0)→算剩余秒；无到期(discount_end<=0，即无限期
+        // mallSingleFree/缺失到期时间)→给「无限期」代理大值，避免被 `free_remaining_secs > 阈值`
+        // 门反向挡死（关键 bug 修复：过去无限期免费被算成 0 秒，成人区免费种长期下不到）。
+        let free_remaining_secs = if is_free {
+            if discount_end > 0 {
+                (discount_end - now).max(0)
+            } else {
+                FREE_UNLIMITED_SECS
+            }
         } else {
             0
         };
@@ -154,7 +162,18 @@ pub struct ManagedView {
     /// 是否官方种子（魔力加成更高且不受 50 做种上限约束）。
     #[serde(default)]
     pub official: bool,
+    /// 种子年龄(秒)=now−发布时间(站点 createdDate)。用于魔力时间因子。0=未知(视为成熟,不惩罚)。
+    #[serde(default)]
+    pub age_secs: i64,
+    /// 是否**有资格产魔力**。false=永久不完整种(打了 `autopt:partial`、关了高可用文件的刷上行种)——
+    /// 站点眼中非 100% 完整、恒产 0 魔力,回收/槽排名一律按零魔力对待(只靠上行维度计价)。默认 true。
+    #[serde(default = "default_true")]
+    pub magic_eligible: bool,
     pub site_extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 用户在站点的统计（仪表盘）。
@@ -175,8 +194,67 @@ pub enum DownloadSource {
 
 /// 统一标签命名。
 pub mod tags {
+    use super::Discount;
+
     pub const ROOT: &str = "autopt";
     pub const PROTECTED: &str = "autopt:protected";
+    /// 「魔力保活」强制做种标记：autopt 主动 force-start 的高魔力低上传种，据此跟踪/解除。
+    pub const FORCED: &str = "autopt:forced";
+    /// 分享率保护限速标记：autopt 因分享率跌破下限而限速下载的种，据此在比率恢复后解除限速。
+    pub const THROTTLED: &str = "autopt:throttled";
+    /// 下载队列绕过标记：正在下载的托管种 force-start 以绕过下载器队列（大量做种种时新下载会被排队卡住）；
+    /// 下完 / 需停载即撤销。与 FORCED（做种保活）分开，避免互相误撤。
+    pub const DLFORCE: &str = "autopt:dlforce";
+    /// 加种目的持久标记:刷上行种(CandKind::Upload)。monitor 据此仅对其做文件优化(关高可用文件),魔力种绝不碰。
+    pub const UPLOAD: &str = "autopt:up";
+    /// 加种目的持久标记:刷魔力种(CandKind::Bonus)。须下满 100% 才有做种魔力,绝不关文件。
+    pub const BONUS: &str = "autopt:bonus";
+    /// 文件优化标记:该种被主动关掉了部分(高可用)文件、故意只下子集刷上行。据此**豁免死种检测**(它长期未完成属正常)。
+    pub const PARTIAL: &str = "autopt:partial";
+
+    /// 折扣档标签前缀。**每个在管种都应恰有一个 `dlrate_*` 标签;缺失即视为异常**（见自治规范）。
+    pub const DLRATE_PREFIX: &str = "dlrate_";
+
+    /// 由折扣 + 到期时间构造 dlrate 档标签：
+    /// `dlrate_free_<ts>` / `dlrate_2xfree_<ts>`(限时免费/2x);无到期(永久/未知)→ `dlrate_free`/`dlrate_2xfree`;
+    /// `dlrate_half`(50% 下载量)、`dlrate_pct30`(70% off=付30%)、`dlrate_full`(全价/未知保守当全价)。
+    pub fn dlrate(discount: &Discount, discount_end: i64) -> String {
+        match discount {
+            Discount::Free if discount_end > 0 => format!("dlrate_free_{discount_end}"),
+            Discount::Free => "dlrate_free".to_string(),
+            Discount::Free2x if discount_end > 0 => format!("dlrate_2xfree_{discount_end}"),
+            Discount::Free2x => "dlrate_2xfree".to_string(),
+            Discount::Percent50 => "dlrate_half".to_string(),
+            Discount::Percent70 => "dlrate_pct30".to_string(),
+            Discount::Normal | Discount::Other(_) => "dlrate_full".to_string(),
+        }
+    }
+
+    /// 取种子上的 dlrate 标签（正常至多一个）。
+    pub fn parse_dlrate(tags: &[String]) -> Option<&str> {
+        tags.iter().map(|s| s.as_str()).find(|t| t.starts_with(DLRATE_PREFIX))
+    }
+
+    /// 是否带任意 dlrate 标签（缺失=异常，需补打/核验）。
+    pub fn has_dlrate(tags: &[String]) -> bool {
+        tags.iter().any(|t| t.starts_with(DLRATE_PREFIX))
+    }
+
+    /// 某 dlrate 标签是否表示「免费（免下载量）」（free / 2xfree，含永久与限时）。
+    pub fn dlrate_is_free(tag: &str) -> bool {
+        tag.starts_with("dlrate_free") || tag.starts_with("dlrate_2xfree")
+    }
+
+    /// 从 dlrate 标签解析免费到期 unix 秒：仅 `dlrate_free_<ts>`/`dlrate_2xfree_<ts>` 有；
+    /// 永久免费/非免费返回 None。
+    pub fn dlrate_expiry(tag: &str) -> Option<i64> {
+        for p in ["dlrate_free_", "dlrate_2xfree_"] {
+            if let Some(rest) = tag.strip_prefix(p) {
+                return rest.trim().parse::<i64>().ok();
+            }
+        }
+        None
+    }
     pub fn site(site_id: &str) -> String {
         format!("autopt:{site_id}")
     }
@@ -187,6 +265,16 @@ pub mod tags {
     pub fn parse_tid(tags: &[String]) -> Option<String> {
         tags.iter()
             .find_map(|t| t.strip_prefix("tid:").map(|s| s.to_string()))
+    }
+    /// 解析种子的站点 tid（**唯一真源**）：m-team 等站点把 tid 直接写进种子文件的 `comment` 字段
+    /// （qBit/Transmission 列表接口原样返回，零额外请求）。故**纯数字 `comment` 优先**当作 tid；
+    /// 否则（空 / 用户备注 / 非 m-team）回退老 `tid:` 标签（向后兼容旧种）。取代散落各处的 `parse_tid` 直用。
+    pub fn resolve_tid(comment: &str, tags: &[String]) -> Option<String> {
+        let c = comment.trim();
+        if !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(c.to_string());
+        }
+        parse_tid(tags)
     }
     /// free 到期时间标签 `free_until:<unix秒>`（不用 `autopt:` 前缀，避免与 parse_site 冲突）。
     /// 加种时若为有限期 free，打此标签；监控据此判断 free 是否到期。
@@ -199,11 +287,28 @@ pub mod tags {
             .find_map(|t| t.strip_prefix("free_until:").and_then(|s| s.trim().parse::<i64>().ok()))
     }
 
+    /// 是否为 autopt 自己生成/管理的标签（清理孤儿标签定义时只动这些，绝不碰用户自建标签）。
+    /// 含：根标签 `autopt`、站点 `autopt:<site>`、保护 `autopt:protected`、`tid:<id>`、`free_until:<ts>`。
+    pub fn is_autopt_owned(tag: &str) -> bool {
+        tag == ROOT
+            || tag.starts_with("autopt:")
+            || tag.starts_with("tid:")
+            || tag.starts_with("free_until:")
+            || tag.starts_with(DLRATE_PREFIX)
+    }
+
     /// 从标签集合里解析出 `autopt:<site>` 的 site（排除 root / protected）。
     pub fn parse_site(tags: &[String]) -> Option<String> {
+        // `autopt:<x>` 里这些是**控制标签后缀**,不是站点名——必须排除,否则会被误当 site_id
+        // (如 autopt:up/bonus/partial/forced/throttled/dlforce)。此前只排除 protected,存在潜在碰撞,此处一并硬化。
+        const RESERVED: &[&str] = &[
+            "protected", "forced", "throttled", "dlforce", "up", "bonus", "partial",
+        ];
         tags.iter().find_map(|t| {
             t.strip_prefix("autopt:").and_then(|s| {
-                if s == "protected" {
+                // 站点 id 绝不含 ':'（真站点名如 mteam）；任何 autopt 子命名空间（acct:/src:/tid 等）
+                // 都含 ':' 或在保留控制词表内 → 一律不当作 site_id，防碰撞。
+                if RESERVED.contains(&s) || s.contains(':') {
                     None
                 } else {
                     Some(s.to_string())
@@ -218,14 +323,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discount_parsing_and_free() {
-        assert_eq!(Discount::parse("FREE"), Discount::Free);
-        assert_eq!(Discount::parse("_2X_FREE"), Discount::Free2x);
-        assert_eq!(Discount::parse("NORMAL"), Discount::Normal);
+    fn dlrate_tag_roundtrip() {
+        use tags::*;
+        // 构造各档
+        assert_eq!(dlrate(&Discount::Free, 1782900000), "dlrate_free_1782900000");
+        assert_eq!(dlrate(&Discount::Free, 0), "dlrate_free");
+        assert_eq!(dlrate(&Discount::Free2x, 1782900000), "dlrate_2xfree_1782900000");
+        assert_eq!(dlrate(&Discount::Free2x, 0), "dlrate_2xfree");
+        assert_eq!(dlrate(&Discount::Percent50, 0), "dlrate_half");
+        assert_eq!(dlrate(&Discount::Percent70, 0), "dlrate_pct30");
+        assert_eq!(dlrate(&Discount::Normal, 0), "dlrate_full");
+        assert_eq!(dlrate(&Discount::Other("x".into()), 0), "dlrate_full");
+        // 免费判定
+        assert!(dlrate_is_free("dlrate_free_123"));
+        assert!(dlrate_is_free("dlrate_free"));
+        assert!(dlrate_is_free("dlrate_2xfree_123"));
+        assert!(!dlrate_is_free("dlrate_half"));
+        assert!(!dlrate_is_free("dlrate_full"));
+        // 到期解析
+        assert_eq!(dlrate_expiry("dlrate_free_1782900000"), Some(1782900000));
+        assert_eq!(dlrate_expiry("dlrate_2xfree_1782900000"), Some(1782900000));
+        assert_eq!(dlrate_expiry("dlrate_free"), None);
+        assert_eq!(dlrate_expiry("dlrate_half"), None);
+        // 在标签集合里的检测
+        let t = vec!["autopt".to_string(), "dlrate_free_1782900000".to_string()];
+        assert!(has_dlrate(&t));
+        assert_eq!(parse_dlrate(&t), Some("dlrate_free_1782900000"));
+        let t2 = vec!["autopt".to_string(), "tid:42".to_string()];
+        assert!(!has_dlrate(&t2)); // 缺 dlrate = 异常信号
+        assert_eq!(parse_dlrate(&t2), None);
+        // dlrate 标签算 autopt 自有（孤儿清理可管，但绝不碰用户标签）；tid: 仍须被认作自有以回收老标签。
+        assert!(is_autopt_owned("dlrate_full"));
+        assert!(is_autopt_owned("tid:42"));
+        assert!(is_autopt_owned("autopt:src:scan")); // 老 src 标签(已废弃常量)仍经 autopt: 前缀被认作自有→可回收
+        assert!(!is_autopt_owned("user-custom-tag"));
+    }
+
+    #[test]
+    fn resolve_tid_prefers_numeric_comment_then_tag() {
+        // 纯数字 comment（m-team 种子文件自带）优先当 tid。
+        assert_eq!(tags::resolve_tid("1202558", &[]), Some("1202558".to_string()));
+        // 非数字 comment（用户备注）→ 回退老 tid: 标签。
+        let t = vec!["autopt".to_string(), "tid:42".to_string()];
+        assert_eq!(tags::resolve_tid("我的备注", &t), Some("42".to_string()));
+        // 空 comment → 回退 tid: 标签。
+        assert_eq!(tags::resolve_tid("", &t), Some("42".to_string()));
+        assert_eq!(tags::resolve_tid("  ", &t), Some("42".to_string()));
+        // comment 与 tid: 皆无 → None。
+        assert_eq!(tags::resolve_tid("", &["autopt".to_string()]), None);
+        // 数字 comment 优先于同时存在的 tid: 标签。
+        assert_eq!(tags::resolve_tid("99", &t), Some("99".to_string()));
+    }
+
+    #[test]
+    fn discount_free_and_multiplier() {
+        // 折扣**解析**已移至站点适配器（site/mteam.rs）；core 只保留通用语义。
         assert!(Discount::Free.is_free());
         assert!(Discount::Free2x.is_free());
         assert!(!Discount::Percent50.is_free());
         assert_eq!(Discount::Free2x.upload_multiplier(), 2.0);
+        assert_eq!(Discount::Normal.upload_multiplier(), 1.0);
     }
 
     #[test]
@@ -273,6 +430,28 @@ mod tests {
     }
 
     #[test]
+    fn free_remaining_unlimited_when_no_end() {
+        // 无限期免费（mallSingleFree 无到期日 → discount_end==0）：过去被误算成 0 秒、被
+        // `free_remaining_secs > 68400` 门挡死；修复后应为 FREE_UNLIMITED_SECS 且远超阈值。
+        let now = 1_000_000;
+        let unlimited = TorrentView::build(
+            "mteam", "1", "n", "", 1, 0, 1, 0, 0, Discount::Free, 0, "", vec![], 0, now,
+            BTreeMap::new(),
+        );
+        assert!(unlimited.is_free);
+        assert_eq!(unlimited.free_remaining_secs, FREE_UNLIMITED_SECS);
+        assert!(unlimited.free_remaining_secs > 68_400);
+        // 下游对齐运算不溢出。
+        assert!((now + unlimited.free_remaining_secs).checked_div(300).is_some());
+        // 2x free 同样适用。
+        let unlimited_2x = TorrentView::build(
+            "mteam", "2", "n", "", 1, 0, 1, 0, 0, Discount::Free2x, 0, "", vec![], 0, now,
+            BTreeMap::new(),
+        );
+        assert_eq!(unlimited_2x.free_remaining_secs, FREE_UNLIMITED_SECS);
+    }
+
+    #[test]
     fn tag_helpers() {
         assert_eq!(tags::site("mteam"), "autopt:mteam");
         assert_eq!(tags::tid("99"), "tid:99");
@@ -284,6 +463,11 @@ mod tests {
         assert_eq!(tags::parse_tid(&t), Some("99".to_string()));
         assert_eq!(tags::parse_site(&t), Some("mteam".to_string()));
         assert_eq!(tags::parse_site(&["autopt:protected".to_string()]), None);
+        // 控制标签后缀绝不被当 site：即便它们排在 site 标签之前也不误判(硬化 parse_site 碰撞)。
+        for ctrl in ["forced", "throttled", "dlforce", "up", "bonus", "partial"] {
+            let mixed = vec![format!("autopt:{ctrl}"), "autopt:mteam".to_string()];
+            assert_eq!(tags::parse_site(&mixed), Some("mteam".to_string()), "ctrl={ctrl} 不应被当 site");
+        }
     }
 
     #[test]

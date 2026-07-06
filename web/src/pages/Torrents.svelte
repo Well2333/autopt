@@ -13,8 +13,55 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let query = $state('');
-  let filter = $state<'all' | 'protected' | 'hnr' | 'free'>('all');
   let accountFilter = $state<string>('all');
+  // 组合标签筛选（同组 OR、跨组 AND）。选中的 facet key 集合。
+  let tagSel = $state<Set<string>>(new Set());
+
+  const tagsOf = (t: ManagedView): string[] => (t.site_extra?.tags as string[]) ?? [];
+  interface Facet { key: string; label: string; test: (t: ManagedView) => boolean; }
+  interface FacetGroup { name: string; facets: Facet[]; }
+  const STATIC_GROUPS: FacetGroup[] = [
+    { name: '折扣', facets: [
+      { key: 'free', label: '免费', test: (t) => tagsOf(t).some((x) => x.startsWith('dlrate_free')) },
+      { key: '2xfree', label: '2x免费', test: (t) => tagsOf(t).some((x) => x.startsWith('dlrate_2xfree')) },
+      { key: 'half', label: '半价', test: (t) => tagsOf(t).includes('dlrate_half') },
+      { key: 'pct30', label: '3折', test: (t) => tagsOf(t).includes('dlrate_pct30') },
+      { key: 'full', label: '全价', test: (t) => tagsOf(t).includes('dlrate_full') },
+    ]},
+    { name: '官方', facets: [
+      { key: 'official', label: '官方', test: (t) => !!t.official },
+      { key: 'regular', label: '非官方', test: (t) => !t.official },
+    ]},
+    { name: '状态', facets: [
+      { key: 'protected', label: '保护', test: (t) => t.protected },
+      { key: 'throttled', label: '限速中', test: (t) => tagsOf(t).includes('autopt:throttled') },
+      { key: 'dlforce', label: '强制下载', test: (t) => tagsOf(t).includes('autopt:dlforce') },
+      { key: 'forced', label: '魔力保活', test: (t) => tagsOf(t).includes('autopt:forced') },
+      { key: 'hnr', label: 'HnR未满足', test: (t) => !t.hnr_satisfied },
+    ]},
+  ];
+  // 动态分组：站点类型 + 下载器（按数据而定；仅当有 >1 个取值时才显示，避免单选无意义 chip）。
+  const dynGroups = $derived.by<FacetGroup[]>(() => {
+    const sites = [...new Set(all.map((t) => t.site_id))].sort();
+    const dls = [...new Set(all.map((t) => t.downloader_id))].sort();
+    const groups: FacetGroup[] = [];
+    if (sites.length > 1)
+      groups.push({ name: '站点类型', facets: sites.map((s) => ({ key: `site:${s}`, label: s, test: (t) => t.site_id === s })) });
+    if (dls.length > 1)
+      groups.push({ name: '下载器', facets: dls.map((d) => ({ key: `dl:${d}`, label: d, test: (t) => t.downloader_id === d })) });
+    return groups;
+  });
+  const FACET_GROUPS = $derived<FacetGroup[]>([...STATIC_GROUPS, ...dynGroups]);
+  function toggleFacet(k: string) {
+    const n = new Set(tagSel);
+    if (n.has(k)) n.delete(k); else n.add(k);
+    tagSel = n;
+  }
+  const facetCounts = $derived.by(() => {
+    const m: Record<string, number> = {};
+    for (const g of FACET_GROUPS) for (const f of g.facets) m[f.key] = all.filter(f.test).length;
+    return m;
+  });
   let busy = $state(new Set<string>());
 
   const accounts = $derived([...new Set(all.map((t) => t.account_id))].sort());
@@ -43,9 +90,11 @@
     return all.filter((t) => {
       if (accountFilter !== 'all' && t.account_id !== accountFilter) return false;
       if (q && !t.name.toLowerCase().includes(q) && !t.site_id.toLowerCase().includes(q) && !t.account_id.toLowerCase().includes(q) && !t.downloader_id.toLowerCase().includes(q)) return false;
-      if (filter === 'protected' && !t.protected) return false;
-      if (filter === 'hnr' && t.hnr_satisfied) return false;
-      if (filter === 'free' && !t.is_free) return false;
+      // 组合标签筛选：每个「有选中项的组」内至少命中一个（OR），跨组须全部满足（AND）。
+      for (const g of FACET_GROUPS) {
+        const sel = g.facets.filter((f) => tagSel.has(f.key));
+        if (sel.length && !sel.some((f) => f.test(t))) return false;
+      }
       return true;
     });
   });
@@ -92,12 +141,6 @@
     }
   }
 
-  const filters: { id: typeof filter; label: string }[] = [
-    { id: 'all', label: '全部' },
-    { id: 'protected', label: '已保护' },
-    { id: 'hnr', label: 'HnR 未满足' },
-    { id: 'free', label: 'Free' },
-  ];
 </script>
 
 <PageHeader title="在管种子" subtitle={`共 ${all.length} 个 · 占用 ${fmtGiB(totalSize, 1)} · 累计上传 ${fmtBytes(totalUp)}`}>
@@ -121,11 +164,27 @@
       {#each accounts as a (a)}<option value={a}>{a}</option>{/each}
     </select>
   {/if}
-  <div class="flex gap-1.5 overflow-x-auto">
-    {#each filters as f (f.id)}
-      <button class="btn btn-xs {filter === f.id ? 'btn-primary' : 'btn-ghost'}" onclick={() => (filter = f.id)}>{f.label}</button>
-    {/each}
-  </div>
+  {#if tagSel.size}
+    <button class="btn btn-xs btn-ghost shrink-0" onclick={() => (tagSel = new Set())}>清除筛选 ({tagSel.size})</button>
+  {/if}
+</div>
+
+<!-- 组合标签筛选：点击叠加（同组任一命中即算，跨组须全满足）。只显示有匹配的标签。 -->
+<div class="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+  {#each FACET_GROUPS as g (g.name)}
+    {@const shown = g.facets.filter((f) => facetCounts[f.key] > 0)}
+    {#if shown.length}
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="text-[0.68rem] text-[var(--color-ink-faint)]">{g.name}</span>
+        {#each shown as f (f.key)}
+          <button
+            class="btn btn-xs {tagSel.has(f.key) ? 'btn-primary' : 'btn-ghost'}"
+            onclick={() => toggleFacet(f.key)}
+          >{f.label} <span class="opacity-55">{facetCounts[f.key]}</span></button>
+        {/each}
+      </div>
+    {/if}
+  {/each}
 </div>
 
 {#if loading}

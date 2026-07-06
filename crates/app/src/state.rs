@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use autopt_downloader::{qbittorrent::QbitClient, transmission::TransmissionClient, Downloader};
+use autopt_downloader::{qbittorrent::QbitClient, Downloader};
 use autopt_notify::adapters::{
     BarkNotifier, NtfyNotifier, SmtpNotifier, TelegramNotifier, WebhookNotifier,
 };
@@ -10,7 +10,6 @@ use autopt_notify::{Notification, Notifier};
 use autopt_site::{mteam::MTeamAdapter, SiteAdapter};
 use tokio::sync::{broadcast, RwLock};
 
-use crate::config::crypto::Crypto;
 use crate::config::{AuditEvent, ChannelConfig, Config};
 use crate::events::Event;
 use crate::obs::ObsStore;
@@ -35,13 +34,12 @@ pub struct DlRuntime {
 }
 
 pub struct Inner {
-    /// 数据目录（config.yaml / master.key / logs / observations.db 所在）。
+    /// 数据目录（config.yaml / logs / observations.db 所在）。
     pub data_dir: PathBuf,
     /// 本地观测库（实验性，可运行期开/关）。
     pub obs: RwLock<ObsStore>,
     /// 审计（加/删种）内存计数 + 最近事件环（单次运行有效、不持久化）。
     pub audit: AuditState,
-    pub crypto: Crypto,
     pub config: RwLock<Config>,
     /// 每个账号的运行态（站点 + 其下载器客户端）。
     pub accounts: RwLock<Vec<AccountRuntime>>,
@@ -61,6 +59,17 @@ pub struct Inner {
     pub schedule: RwLock<std::collections::HashMap<String, AccountSchedule>>,
     /// 下载器数据分级刷新缓存（运行态、仅内存）。
     pub dl_cache: crate::cache::CacheStore,
+    /// 各账号「浮动自适应」最近一轮快照（仅内存）：κ 用于 EMA 抗抖，有效配额/严格度供 WebUI
+    /// 实时回显到两个滑条（「自动换挡」可见档位）。键=account_id。
+    pub adaptive_state: RwLock<std::collections::HashMap<String, AdaptiveSnapshot>>,
+    /// 各账号最近一次取到的分享率（scan 时取 profile 写入；monitor 据此暂停非免费下载）。键=account_id。
+    pub account_ratio: RwLock<std::collections::HashMap<String, f64>>,
+    /// 各账号最近一次站点统计快照（上传/下载/魔力/分享率）。后台低频刷新；仪表盘直接读缓存，
+    /// 避免每次请求都实时调站点 profile（慢且触发限频）。键=account_id。
+    pub account_profile: RwLock<std::collections::HashMap<String, autopt_core::model::UserStats>>,
+    /// 各下载器「吞吐饥饿」告警去重（仅内存，边沿触发）：键=`account_id:downloader_id`，
+    /// 值=上次告警 unix 秒。持续下不动的盒每小时至多告警一次，避免刷屏；重启后重发一次可接受。
+    pub stuck_warn_at: RwLock<std::collections::HashMap<String, i64>>,
     /// 配置保存防抖代次：每次 PUT 自增，5s 后仅最新一代真正提交（持久化+重建+日志）。
     pub config_gen: std::sync::atomic::AtomicU64,
     /// 最近一次更新检测结果（供 /api/meta 与 WebUI 提示）。
@@ -73,6 +82,16 @@ pub struct AccountSchedule {
     pub last: i64,
     pub next: i64,
 }
+
+/// 「浮动自适应」最近一轮快照：κ + 当前生效配额/严格度 + 上行利用率（供 WebUI 实时回显档位）。
+#[derive(Default, Clone, Copy)]
+pub struct AdaptiveSnapshot {
+    pub kappa: f64,
+    pub upload_share: u8,
+    pub strictness: u8,
+    pub up_util: Option<f64>,
+}
+
 
 /// 审计：进程内计数（add/delete 累计）+ 最近事件环。单次运行有效，不持久化。
 #[derive(Default)]
@@ -90,19 +109,13 @@ impl std::ops::Deref for AppState {
 }
 
 impl AppState {
-    pub async fn new(
-        config: Config,
-        obs: ObsStore,
-        crypto: Crypto,
-        data_dir: PathBuf,
-    ) -> anyhow::Result<Self> {
+    pub async fn new(config: Config, obs: ObsStore, data_dir: PathBuf) -> anyhow::Result<Self> {
         let (tx, _rx) = broadcast::channel(256);
         let (ntx, _nrx) = broadcast::channel(256);
         let st = AppState(Arc::new(Inner {
             data_dir,
             obs: RwLock::new(obs),
             audit: AuditState::default(),
-            crypto,
             config: RwLock::new(config),
             accounts: RwLock::new(vec![]),
             events: tx,
@@ -114,6 +127,10 @@ impl AppState {
             tg_tunnel: tokio::sync::Mutex::new(None),
             schedule: RwLock::new(std::collections::HashMap::new()),
             dl_cache: crate::cache::CacheStore::default(),
+            adaptive_state: RwLock::new(std::collections::HashMap::new()),
+            account_ratio: RwLock::new(std::collections::HashMap::new()),
+            account_profile: RwLock::new(std::collections::HashMap::new()),
+            stuck_warn_at: RwLock::new(std::collections::HashMap::new()),
             config_gen: std::sync::atomic::AtomicU64::new(0),
             update_status: RwLock::new(crate::update::UpdateStatus {
                 current: crate::update::current_version().to_string(),
@@ -211,18 +228,10 @@ impl AppState {
     ) -> anyhow::Result<Option<Arc<dyn Notifier>>> {
         let s = &ch.settings;
         let get = |k: &str| s.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let dec = |k: &str| -> String {
-            let enc = get(k);
-            if enc.is_empty() {
-                String::new()
-            } else {
-                self.crypto.open(&enc).unwrap_or_default()
-            }
-        };
         let id = ch.id.clone();
         let n: Arc<dyn Notifier> = match ch.kind.as_str() {
             "telegram" => {
-                let token = dec("token_enc");
+                let token = get("token");
                 let chats: Vec<String> = s
                     .get("chat_ids")
                     .and_then(|v| v.as_array())
@@ -275,7 +284,7 @@ impl AppState {
                 if topic.is_empty() {
                     return Ok(None);
                 }
-                let token = dec("token_enc");
+                let token = get("token");
                 let token = if token.is_empty() { None } else { Some(token) };
                 Arc::new(NtfyNotifier::new(
                     id,
@@ -289,7 +298,7 @@ impl AppState {
                 let host = get("host");
                 let port = s.get("port").and_then(|v| v.as_u64()).unwrap_or(587) as u16;
                 let username = get("username");
-                let password = dec("password_enc");
+                let password = get("password");
                 let from = get("from");
                 let to: Vec<String> = s
                     .get("to")
@@ -329,7 +338,7 @@ impl AppState {
             // 站点适配器
             let site: Arc<dyn SiteAdapter> = match acct.kind.as_str() {
                 "mteam" => {
-                    let key = self.crypto.open(&acct.api_key_enc).unwrap_or_default();
+                    let key = acct.api_key.clone();
                     if key.is_empty() {
                         self.log("warn", format!("账号 {} 无 API Key，跳过", acct.id));
                         continue;
@@ -355,7 +364,7 @@ impl AppState {
             // 下设下载器
             let mut dls: Vec<DlRuntime> = vec![];
             for d in acct.downloaders.iter().filter(|d| d.enabled) {
-                let pass = self.crypto.open(&d.password_enc).unwrap_or_default();
+                let pass = d.password.clone();
                 let name = format!("{}/{}", acct.id, d.id);
                 let client: Option<Arc<dyn Downloader>> = match d.kind.as_str() {
                     "qbittorrent" => {
@@ -368,19 +377,15 @@ impl AppState {
                         }
                     }
                     "transmission" => {
-                        let user = (!d.username.is_empty()).then_some(d.username.as_str());
-                        match TransmissionClient::connect(&name, &d.url, user, Some(&pass), dl_proxy)
-                            .await
-                        {
-                            Ok(c) => Some(Arc::new(c)),
-                            Err(e) => {
-                                self.log("error", format!("连接 {name} 失败: {e}"));
-                                None
-                            }
-                        }
+                        // Transmission 支持已移除:其 RPC 无 per-file 可用性(文件优化无法做)、无 force-start/
+                        // set_share_limits/is_unregistered(队列绕过/魔力保活/自动删移除种全失效),且 set_download_limit
+                        // 为 no-op 会让付费种被误标"已停载"却仍全速下载(威胁分享率)。请迁移到 qBittorrent。
+                        self.log("error", format!(
+                            "下载器 {name}: Transmission 支持已移除(能力缺口过大),该下载器已跳过——请改用 qBittorrent"));
+                        None
                     }
                     other => {
-                        self.log("warn", format!("未知下载器类型: {other}"));
+                        self.log("warn", format!("未知下载器类型: {other}(该下载器已跳过)"));
                         None
                     }
                 };

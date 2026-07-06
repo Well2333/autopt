@@ -1,6 +1,6 @@
 //! 推荐配置：一次生成「刷上行」+「刷魔力」两套准入规则模板（每站点独立）。
 //!
-//! 依据 `docs/sites/mteam.md`（B 节·做种魔力公式与选种策略）。上行类偏向「有人下载的免费种、
+//! 依据 `docs/sites/mteam/README.md`（B 节·做种魔力公式与选种策略）。上行类偏向「有人下载的免费种、
 //! 体积按带宽控量」；魔力类偏向「大体积、非超大、free 充足」（冷门/官方的精细取舍交给评分）。
 //! 生成的是普通结构化规则，存进账号 `upload_rules`/`bonus_rules`，可在「高级」里查看/微调。
 
@@ -98,18 +98,30 @@ fn mteam(download_mbs: u32, capacity_gb: f64, strictness: u8, t: &RecommendTunin
     };
 
     // 刷魔力：体积下限/稀有度上限**改由动态准入（挤进基础池前 50）承担**——大+冷门自然 a=S·rarity 高。
-    // 模板只留 free + 窗口 + 体积上限（物理）。
+    // 两条规则（任一命中即准入）：
+    //  ① 免费种：免费 + free 窗口足够 + 非超大体积 —— 下载零成本，捡便宜魔力。
+    //  ② **官方种**：官方(MTeam/MWeb) + 非超大体积，**不要求免费** —— 官方魔力无 50 上限、体积超线性、
+    //     一次下载永久产魔力，即便非免费也值得抓（修复：此前 is_free 硬门把非免费官种/成人区官种全挡掉）。
     let bn_free_h = t.bn_free_hours_base + (s * t.bn_free_hours_span as f64).round() as i64; // 1..24h
     let bn_size = (cap * t.bn_size_frac).clamp(t.bn_size_min, t.bn_size_max);
     let bonus_rules = RuleSet {
-        rules: vec![rule(
-            "刷魔力：免费、非超大体积",
-            vec![
-                c("is_free", Op::Eq, json!("true")),
-                c("free_remaining_secs", Op::Gt, json!((bn_free_h * H).to_string())),
-                c("size_gb", Op::Le, json!(fmt(bn_size))),
-            ],
-        )],
+        rules: vec![
+            rule(
+                "刷魔力·免费种",
+                vec![
+                    c("is_free", Op::Eq, json!("true")),
+                    c("free_remaining_secs", Op::Gt, json!((bn_free_h * H).to_string())),
+                    c("size_gb", Op::Le, json!(fmt(bn_size))),
+                ],
+            ),
+            rule(
+                "刷魔力·官方种(无 50 上限·可非免费)",
+                vec![
+                    c("official", Op::Eq, json!("true")),
+                    c("size_gb", Op::Le, json!(fmt(bn_size))),
+                ],
+            ),
+        ],
     };
 
     // 下行带宽越大每轮可多下几个（每 3 MB/s 一档）；越严格越少（最多降到 1/4）。
@@ -122,9 +134,9 @@ fn mteam(download_mbs: u32, capacity_gb: f64, strictness: u8, t: &RecommendTunin
         max_add_per_cycle: max_add,
         note: format!(
             "已生成规则（严格度「{}」{:.0}%）：刷上行(免费·有人下且竞争≤{}×·或历史完成≥{}·体积≤{:.0}GB)、\
-             刷魔力(免费·体积≤{:.0}GB)；每轮最多加 {} 个（按下行带宽 {} MB/s）。\
+             刷魔力(免费种 或 <b>官方种(MTeam/MWeb，无 50 上限·可非免费)</b>·体积≤{:.0}GB)；每轮最多加 {} 个（按下行带宽 {} MB/s）。\
              「需求多少/体积多大/多冷门」由<b>组合反馈式动态准入</b>按当前持仓实时判定（不再用固定阈值）：\
-             魔力候选须能挤进做种前 50、上行候选须优于现有最弱上行种。越严格→相对持仓要求越高、每轮越少。",
+             魔力候选须能挤进做种前 50（官方种破例·独立无上限）、上行候选须优于现有最弱上行种。越严格→相对持仓要求越高、每轮越少。",
             strictness_label(s), s * 100.0, comp_k, up_completed, up_size, bn_size, max_add, download_mbs
         ),
     }
@@ -148,7 +160,8 @@ mod tests {
         let r = rec("mteam", 100, 1024.0, 50);
         // 刷上行两条：当前有人下 / 已证明热门（任一命中即准入）。
         assert_eq!(r.upload_rules.rules.len(), 2);
-        assert_eq!(r.bonus_rules.rules.len(), 1);
+        // 刷魔力两条：免费种 / 官方种(可非免费)。
+        assert_eq!(r.bonus_rules.rules.len(), 2);
         assert!(!r.upload_rules.rules[0].conditions.is_empty());
         assert!(!r.bonus_rules.rules[0].conditions.is_empty());
         // 已证明热门规则用 completed 门槛。
@@ -179,6 +192,23 @@ mod tests {
         let r = rec("mteam", 50, 1024.0, 0);
         assert!(r.upload_rules.evaluate(&cand).matched, "{}", r.upload_rules.evaluate(&cand).reason);
         assert!(r.bonus_rules.evaluate(&cand).matched, "{}", r.bonus_rules.evaluate(&cand).reason);
+    }
+
+    #[test]
+    fn official_non_free_admitted_but_plain_non_free_not() {
+        let r = rec("mteam", 50, 1024.0, 50);
+        // 官方种、非免费(PERCENT_50→is_free=false)、体积适中 → 应被「官方种」规则准入（修复官种漏选）。
+        let official_nonfree = json!({
+            "is_free": false, "official": true, "size_gb": 20.0, "seeders": 3, "leechers": 0,
+            "free_remaining_secs": 0
+        });
+        assert!(r.bonus_rules.evaluate(&official_nonfree).matched, "非免费官方种应准入魔力");
+        // 普通种、非免费 → 两条魔力规则都不该命中（不浪费下载量抢非免费非官方种）。
+        let plain_nonfree = json!({
+            "is_free": false, "official": false, "size_gb": 20.0, "seeders": 3, "leechers": 0,
+            "free_remaining_secs": 0
+        });
+        assert!(!r.bonus_rules.evaluate(&plain_nonfree).matched, "非免费普通种不应准入魔力");
     }
 
     #[test]

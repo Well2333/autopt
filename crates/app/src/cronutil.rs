@@ -18,6 +18,15 @@ pub fn next_after(expr: &str, after_unix: i64) -> Option<i64> {
     sched.after(&after).next().map(|dt| dt.timestamp())
 }
 
+/// 从 `now` 起算到 `expr` 下一次触发的等待时长；cron 非法/无未来时回退 `fallback_secs`。
+/// 供各周期后台任务把「固定 sleep」替换为「睡到下一个 cron 触发点」（G1：定时任务一律 cron 驱动）。
+pub fn sleep_dur(expr: &str, now: i64, fallback_secs: u64) -> std::time::Duration {
+    match next_after(expr, now) {
+        Some(n) if n > now => std::time::Duration::from_secs((n - now) as u64),
+        _ => std::time::Duration::from_secs(fallback_secs),
+    }
+}
+
 // ---- 友好预设 → cron（6 段：秒 分 时 日 月 周）----
 
 #[allow(dead_code)]

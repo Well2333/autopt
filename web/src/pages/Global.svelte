@@ -2,7 +2,7 @@
   import { api } from '../lib/api';
   import { configStore } from '../lib/config.svelte';
   import { toasts } from '../lib/events.svelte';
-  import type { NetworkConfig, NotifyConfig, NotifySchema, TunnelConfig, RefreshConfig, SiteTypeCfg, ObservationConfig, LoggingConfig, UpdateConfig } from '../lib/types';
+  import type { NetworkConfig, NetworkScopes, NotifyConfig, NotifySchema, TunnelConfig, RefreshConfig, SiteTypeCfg, ObservationConfig, LoggingConfig, UpdateConfig } from '../lib/types';
   import PageHeader from '../components/PageHeader.svelte';
   import Badge from '../components/Badge.svelte';
   import SaveStatus from '../components/SaveStatus.svelte';
@@ -11,7 +11,13 @@
   import NetworkForm from '../components/NetworkForm.svelte';
   import NotificationsSection from '../components/NotificationsSection.svelte';
   import SiteTypesSection from '../components/SiteTypesSection.svelte';
+  import CronPreset from '../components/CronPreset.svelte';
   import Collapsible from '../components/Collapsible.svelte';
+
+  // 新增调度 cron 默认值（与后端一致）。
+  const PROFILE_CRON_DEFAULT = '0 */5 * * * *';
+  const SAMPLE_CRON_DEFAULT = '0 0 * * * *';
+  const CHECK_CRON_DEFAULT = '0 0 */6 * * *';
 
   let schema = $state<NotifySchema | null>(null);
 
@@ -36,6 +42,12 @@
     cfg.global.notifications = n;
     configStore.touch();
   }
+  // 渠道类代理开关（就近放在各渠道卡片上）——数据仍写全局 network.scopes。
+  function setChannelScope(kind: keyof NetworkScopes, on: boolean) {
+    if (!cfg) return;
+    cfg.global.network = { ...cfg.global.network, scopes: { ...cfg.global.network.scopes, [kind]: on } };
+    configStore.touch();
+  }
   function patchTunnel(p: Partial<TunnelConfig>) {
     if (!cfg) return;
     cfg.global.tunnel = { ...cfg.global.tunnel, ...p };
@@ -56,7 +68,17 @@
   // ---- 数据分级刷新（高级）----
   const REFRESH_DEFAULTS: RefreshConfig = {
     t1_secs: 10, t2_secs: 60, t3_secs: 300, site_secs: 600, ema_window_secs: 60, upload_saturation_pct: 90,
+    dashboard_speed_windows_secs: [10, 300, 3600], profile_cron: PROFILE_CRON_DEFAULT,
   };
+  // 主页均速三档窗口标签（默认 T1 / 5分钟 / 1小时）。
+  const SPEED_WIN_LABELS = ['主页均速·档1 秒 (默认 T1)', '主页均速·档2 秒 (默认 5分钟)', '主页均速·档3 秒 (默认 1小时)'];
+  function patchSpeedWin(i: number, val: number) {
+    if (!cfg) return;
+    const cur = [...(cfg.global.refresh?.dashboard_speed_windows_secs ?? [10, 300, 3600])];
+    const t1 = cfg.global.refresh?.t1_secs ?? 10;
+    cur[i] = Math.max(t1, Math.min(3600, Math.round(val))); // 下限 = T1（后端亦强制）
+    patchRefresh({ dashboard_speed_windows_secs: cur });
+  }
   const refresh = $derived(cfg?.global.refresh ?? REFRESH_DEFAULTS);
   function patchRefresh(p: Partial<RefreshConfig>) {
     if (!cfg) return;
@@ -64,7 +86,7 @@
     configStore.touch();
   }
   // ---- 实验功能 · 本地观测 ----
-  const OBS_DEFAULTS: ObservationConfig = { enabled: false };
+  const OBS_DEFAULTS: ObservationConfig = { enabled: false, sample_cron: SAMPLE_CRON_DEFAULT };
   const observation = $derived(cfg?.global.observation ?? OBS_DEFAULTS);
   function patchObservation(p: Partial<ObservationConfig>) {
     if (!cfg) return;
@@ -86,16 +108,11 @@
   const LOG_COMPRESSIONS = ['xz', 'gzip', 'none'];
 
   // ---- 更新 ----
-  const UPDATE_DEFAULTS: UpdateConfig = { auto_check: false };
+  const UPDATE_DEFAULTS: UpdateConfig = { auto_check: false, check_cron: CHECK_CRON_DEFAULT };
   const update = $derived(cfg?.global.update ?? UPDATE_DEFAULTS);
   function patchUpdate(p: Partial<UpdateConfig>) {
     if (!cfg) return;
     cfg.global.update = { ...(cfg.global.update ?? UPDATE_DEFAULTS), ...p };
-    configStore.touch();
-  }
-  function setUpdateScope(v: boolean) {
-    if (!cfg) return;
-    cfg.global.network = { ...cfg.global.network, scopes: { ...cfg.global.network.scopes, update: v } };
     configStore.touch();
   }
   let checkingUpdate = $state(false);
@@ -119,7 +136,7 @@
     { k: 't2_secs', l: 'T2 可用空间 秒', min: 10, max: 600, hint: '磁盘可用空间。默认 60s。' },
     { k: 't3_secs', l: 'T3 全部种子列表 秒', min: 60, max: 3600, hint: '全量种子列表（量大）。默认 300s。' },
     { k: 'site_secs', l: '站点数据（魔力）秒', min: 60, max: 3600, hint: 'seeders/官方等站点数据。默认 600s。' },
-    { k: 'ema_window_secs', l: '上行平滑时间窗 秒', min: 5, max: 600, hint: '上行速度 EMA 平滑窗，避免抖动误判。默认 60s。' },
+    { k: 'ema_window_secs', l: '上行平滑时间窗 秒', min: 5, max: 600, hint: '上行速度的平滑时间窗，避免瞬时抖动误判。默认 60s。' },
     { k: 'upload_saturation_pct', l: '上行饱和阈值 %', min: 50, max: 100, hint: '上行达限速此比例即视为饱和。默认 90。' },
   ];
 
@@ -139,18 +156,18 @@
     { id: 'refresh', title: '数据刷新（高级）', subtitle: '下载器/站点数据分级刷新频率', color: 'var(--color-violet)',
       icon: 'M23 4v6h-6M1 20v-6h6M3.5 9a9 9 0 0 1 14.9-3.4L23 10M1 14l4.6 4.4A9 9 0 0 0 20.5 15',
       keywords: '刷新 refresh t1 t2 t3 缓存 上行 饱和 ema 平滑 频率 间隔 saturation' },
-    { id: 'sitetypes', title: '站点类型默认', subtitle: '每种站点的默认调度与 HnR（账号可覆盖）', color: 'var(--color-info)',
+    { id: 'sitetypes', title: '站点类型默认', subtitle: '每种站点的默认调度、HnR、全站限免窗口（账号可覆盖）', color: 'var(--color-info)',
       icon: 'M4 4h16v6H4zM4 14h16v6H4z',
-      keywords: '站点 类型 site type mteam cron 调度 扫描 回收 监控 hnr 做种 成人 adult api 基址 代理' },
-    { id: 'observation', title: '实验功能 · 本地观测', subtitle: '逐小时把在管种快照写入独立数据库（实验性、默认关）', color: 'var(--color-violet)',
+      keywords: '站点 类型 site type mteam cron 调度 扫描 回收 监控 hnr 做种 成人 adult api 基址 代理 全站 限免 免费 free 窗口 promotion 魔力 抢种' },
+    { id: 'observation', title: '记录与观测 · 本地观测', subtitle: '用途=长期数据分析：逐小时把在管种快照写入独立数据库，供离线复盘调参（实验性、默认关）', color: 'var(--color-violet)',
       icon: 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
       keywords: '实验 观测 observation 快照 数据 调参 离线 分析 experimental' },
-    { id: 'logging', title: '日志', subtitle: '级别、轮转保留、压缩与时区', color: 'var(--color-info)',
+    { id: 'logging', title: '记录与观测 · 程序日志', subtitle: '用途=程序运行诊断：级别、轮转保留、压缩与时区', color: 'var(--color-info)',
       icon: 'M4 6h16M4 12h16M4 18h10',
       keywords: '日志 log level 级别 轮转 keep 保留 压缩 compression xz gzip 时区 timezone' },
-    { id: 'update', title: '更新', subtitle: '自动检测、立即检测与更新代理', color: 'var(--color-teal)',
+    { id: 'update', title: '更新', subtitle: '自动检测与立即检测新版本', color: 'var(--color-teal)',
       icon: 'M23 4v6h-6M1 20v-6h6M3.5 9a9 9 0 0 1 14.9-3.4L23 10M1 14l4.6 4.4A9 9 0 0 0 20.5 15',
-      keywords: '更新 update 版本 version 检测 检查 升级 自动 auto check 代理 proxy' },
+      keywords: '更新 update 版本 version 检测 检查 升级 自动 auto check' },
   ];
 
   let query = $state('');
@@ -223,6 +240,9 @@
                 {schema}
                 onchange={setNotifications}
                 onsavenow={() => configStore.saveNow()}
+                scopes={cfg.global.network.scopes}
+                hasProxy={!!cfg.global.network.proxy_url}
+                onscope={setChannelScope}
               />
             </div>
           {:else if c.id === 'tunnel'}
@@ -242,6 +262,7 @@
               <p class="text-xs leading-relaxed text-[var(--color-ink-faint)]">
                 下载器/站点数据分级刷新频率（全局默认）。小而急的高频刷、大而缓的低频刷；上行饱和判断用平滑后的上行速度。
               </p>
+              <p class="text-[0.7rem] font-semibold text-[var(--color-ink-dim)]">以下为高频数据采样间隔（非任务调度）：</p>
               <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {#each REFRESH_FIELDS as f (f.k)}
                   <Field label={f.l} hint={f.hint}>
@@ -251,6 +272,21 @@
                   </Field>
                 {/each}
               </div>
+              <p class="text-xs text-[var(--color-ink-faint)]">主页下载器卡片「近一段时间下/上行均速」的三档平滑窗口。下限 = T1（后端强制），上限 3600s。</p>
+              <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                {#each SPEED_WIN_LABELS as lbl, i (i)}
+                  <Field label={lbl} hint="">
+                    <input class="field" type="number" min={refresh.t1_secs} max={3600} step="1"
+                      value={(refresh.dashboard_speed_windows_secs ?? [10, 300, 3600])[i]}
+                      oninput={(e) => patchSpeedWin(i, +(e.currentTarget as HTMLInputElement).value)} />
+                  </Field>
+                {/each}
+              </div>
+              <div class="hairline space-y-2 pt-4">
+                <span class="lbl">账号资料刷新 profile_cron</span>
+                <p class="text-[0.7rem] text-[var(--color-ink-faint)]">按计划刷新各账号的做种魔力 / 分享率等资料（任务调度，非上面的高频采样）。</p>
+                <CronPreset value={refresh.profile_cron ?? PROFILE_CRON_DEFAULT} inheritable={false} onchange={(v) => patchRefresh({ profile_cron: v ?? PROFILE_CRON_DEFAULT })} />
+              </div>
             </div>
           {:else if c.id === 'sitetypes'}
             <div class="p-5">
@@ -259,14 +295,26 @@
           {:else if c.id === 'observation'}
             <div class="space-y-4 p-5">
               <div class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
-                <div>
+                <div class="pr-3">
                   <div class="text-sm font-semibold">启用本地观测</div>
-                  <div class="text-xs text-[var(--color-ink-faint)]">逐小时把在管种快照写入独立 <code class="num text-[var(--color-amber)]">data/observations.db</code>，用于离线分析调参。</div>
+                  <div class="text-xs leading-relaxed text-[var(--color-ink-faint)]">
+                    每小时给在管种子与账号拍一张「数值快照」（人数 / 体积 / free / 实际产出 / 魔力等，<b>不含种子名、用户名、IP、凭据</b>），
+                    写入本机 <code class="num text-[var(--color-amber)]">data/observations.db</code> 并长期保留，供日后用数据（含 AI）复盘「什么样的种子真正涨得快」、回头微调选种偏好。<b>全程本地、绝不外发。</b>
+                  </div>
                 </div>
                 <Toggle checked={observation.enabled} onchange={(v) => patchObservation({ enabled: v })} />
               </div>
+              {#if observation.enabled}
+                <div class="space-y-2">
+                  <span class="lbl">采样计划 sample_cron</span>
+                  <p class="text-[0.7rem] text-[var(--color-ink-faint)]">按计划给在管种拍一次快照（默认每小时）。</p>
+                  <CronPreset value={observation.sample_cron ?? SAMPLE_CRON_DEFAULT} inheritable={false} onchange={(v) => patchObservation({ sample_cron: v ?? SAMPLE_CRON_DEFAULT })} />
+                </div>
+              {/if}
               <div class="rounded-lg border px-3.5 py-3 text-[0.78rem] leading-relaxed" style="border-color:rgba(231,185,74,0.45);background:rgba(231,185,74,0.06);color:var(--color-warn);">
-                ⚠ 实验性功能、<b>默认关闭</b>。开启后会逐小时把在管种快照写入独立 <code class="num">data/observations.db</code> 并<b>无限保留</b>，仅供离线分析与调参，<b>不保证有效</b>。占用磁盘空间会随时间增长。
+                ⚠ 实验性功能、<b>默认关闭</b>、<b>不保证有效</b>。开启后无限保留快照、占用磁盘随时间增长；关闭后旧库不会自动删除。
+                数据表结构、隐私说明与「如何用 AI 分析（含提示词模板）」详见
+                <a class="underline hover:text-[var(--color-amber)]" href="https://github.com/well2333/autopt/blob/main/docs/observation.md" target="_blank" rel="noreferrer">本地观测说明文档 ↗</a>。
               </div>
             </div>
           {:else if c.id === 'logging'}
@@ -300,18 +348,16 @@
                 </div>
                 <Toggle checked={update.auto_check} onchange={(v) => patchUpdate({ auto_check: v })} />
               </div>
+              {#if update.auto_check}
+                <div class="space-y-2">
+                  <span class="lbl">自动检查计划 check_cron</span>
+                  <CronPreset value={update.check_cron ?? CHECK_CRON_DEFAULT} inheritable={false} onchange={(v) => patchUpdate({ check_cron: v ?? CHECK_CRON_DEFAULT })} />
+                </div>
+              {/if}
               <div class="flex items-center justify-between gap-3">
                 <p class="text-xs text-[var(--color-ink-faint)]">立即向 GitHub 检测最新版本，结果以提示弹出。</p>
                 <button class="btn btn-ghost btn-sm shrink-0" onclick={checkUpdateNow} disabled={checkingUpdate}>{checkingUpdate ? '检测中…' : '立即检测'}</button>
               </div>
-              <div class="flex items-center justify-between gap-3 rounded-lg border border-[var(--color-line)] p-3.5">
-                <div class="flex items-center gap-2">
-                  <span class="text-sm font-semibold">更新流量走代理</span>
-                  {#if !cfg.global.network.proxy_url}<span class="text-[0.7rem] text-[var(--color-ink-faint)]">（未配置代理，暂不生效）</span>{/if}
-                </div>
-                <Toggle checked={cfg.global.network.scopes.update === true} onchange={setUpdateScope} disabled={!cfg.global.network.proxy_url} />
-              </div>
-              <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">代理仅在「网络与代理」配置了 proxy_url 时才有意义；该开关等同于「网络与代理 · 生效范围」里的更新项。</p>
             </div>
           {/if}
         </Collapsible>

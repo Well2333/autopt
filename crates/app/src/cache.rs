@@ -2,7 +2,7 @@
 //!
 //! 按「数据量/时效」分级：T1 实时(速度+正在下载的种子)高频、T2(可用空间)中频、
 //! T3(全部种子列表)低频。上行速度做 EMA 平滑，供「上行饱和」判断用，避免瞬时抖动。
-//! 详见 `docs/superpowers/specs/2026-06-27-downloader-refresh-tiers.md`。
+//! 详见 `docs/guidelines/refresh-tiers.md`（历史设计见 `docs/design-history/specs/_archive/2026-06-27-downloader-refresh-tiers.md`）。
 
 use std::collections::HashMap;
 
@@ -14,9 +14,13 @@ use tokio::sync::RwLock;
 pub struct DlCache {
     /// 最近一次 T1 采到的全局速率/限速。
     pub speed: SpeedInfo,
-    /// 平滑后的上行速率（字节/秒，EMA）。
+    /// 平滑后的上行速率（字节/秒，EMA）。用于「上行饱和」判断（窗口 = ema_window_secs）。
     pub up_ema: f64,
     ema_inited: bool,
+    /// 仪表盘展示用的多档平滑上/下行均速（字节/秒，EMA），与各 `dashboard_speed_windows_secs` 一一对应
+    /// (默认三档:T1/5分钟/1小时)。与 `up_ema`(饱和判断)分开、互不影响。
+    pub up_ema_disp: Vec<f64>,
+    pub dl_ema_disp: Vec<f64>,
     /// T2：磁盘可用空间。
     pub free_space: Option<u64>,
     /// T1：仅"正在下载"的种子（活跃子集，轻量）。
@@ -44,6 +48,24 @@ impl DlCache {
         self.up_ema = alpha * sample + (1.0 - alpha) * self.up_ema;
     }
 
+    /// 用一次 T1 采样更新**展示用**多档上/下行均速 EMA（各档独立窗口，与饱和 EMA 独立）。
+    /// 档数/窗口变化(配置改)时按新长度重新播种,避免错位。
+    pub fn observe_display(&mut self, up: f64, dl: f64, windows: &[u64], dt_secs: f64) {
+        // 首次或档数变化 → 用当前采样播种各档。
+        if self.up_ema_disp.len() != windows.len() {
+            self.up_ema_disp = vec![up; windows.len()];
+            self.dl_ema_disp = vec![dl; windows.len()];
+            return;
+        }
+        let dt = dt_secs.max(0.0);
+        for (i, w) in windows.iter().enumerate() {
+            let win = (*w as f64).max(1.0);
+            let alpha = (dt / (win + dt)).clamp(0.0, 1.0);
+            self.up_ema_disp[i] = alpha * up + (1.0 - alpha) * self.up_ema_disp[i];
+            self.dl_ema_disp[i] = alpha * dl + (1.0 - alpha) * self.dl_ema_disp[i];
+        }
+    }
+
     /// 上行链路是否已饱和（平滑上行达限速的 `frac`）。无已知限速则视为未饱和。
     pub fn upload_saturated(&self, frac: f64) -> bool {
         match self.speed.up_limit {
@@ -59,6 +81,12 @@ pub struct SiteInfo {
     pub seeders: u64,
     pub leechers: u64,
     pub official: bool,
+    /// 种子发布时间(unix 秒,站点 createdDate)。0=未知。用于魔力时间因子(种龄)。
+    pub created_at: i64,
+    /// 该种最近一次扫描时的折扣档标签(`dlrate_*`)。供监控核验/改档(免费到期后重新判定 half/full)。空=未知。
+    pub dlrate: String,
+    /// 该 SiteInfo 的采样时刻(unix 秒)。监控据此判断缓存是否够新以采信。
+    pub seen_at: i64,
 }
 
 /// 全部下载器的缓存表，键为 `(account_id, downloader_id)`；外加站点数据缓存（仅内存）。
@@ -95,6 +123,29 @@ impl CacheStore {
     }
 }
 
+/// 启动后台账号 profile 刷新（cron 驱动，默认每 5 分钟）：更新 `account_profile` + `account_ratio` 缓存，
+/// 供仪表盘直接读（不再每次请求实时调站点 profile）。启动后先立即取一次，保证仪表盘早有数据。
+/// （G1：定时任务一律 cron。打站点 API，勿设过频。）
+pub fn spawn_profiles(state: crate::state::AppState) {
+    use std::sync::Arc;
+    tokio::spawn(async move {
+        loop {
+            let targets: Vec<(String, Arc<dyn autopt_site::SiteAdapter>)> = {
+                let accts = state.accounts.read().await;
+                accts.iter().map(|a| (a.id.clone(), a.site.clone())).collect()
+            };
+            for (id, site) in targets {
+                if let Ok(Some(p)) = site.profile().await {
+                    state.account_ratio.write().await.insert(id.clone(), p.ratio);
+                    state.account_profile.write().await.insert(id, p);
+                }
+            }
+            let cron = state.config.read().await.global.refresh.clamped().profile_cron;
+            tokio::time::sleep(crate::cronutil::sleep_dur(&cron, crate::util::now_secs(), 300)).await;
+        }
+    });
+}
+
 /// 启动后台分级轮询：按 T1/T2/T3 频率更新每个下载器的缓存，并维护上行 EMA。
 pub fn spawn(state: crate::state::AppState) {
     use std::sync::Arc;
@@ -128,11 +179,13 @@ pub fn spawn(state: crate::state::AppState) {
                     let speed = client.speed_info().await.ok().flatten();
                     let downloading = client.list_downloading().await.ok();
                     let win = refresh.ema_window_secs as f64;
+                    let disp_wins = refresh.dashboard_speed_windows_secs.clone();
                     state
                         .dl_cache
                         .update(acct, dl, |c| {
                             if let Some(s) = speed {
                                 c.observe_upload(s.up_speed as f64, win, dt);
+                                c.observe_display(s.up_speed as f64, s.dl_speed as f64, &disp_wins, dt);
                                 c.speed = s;
                             }
                             if let Some(d) = downloading {

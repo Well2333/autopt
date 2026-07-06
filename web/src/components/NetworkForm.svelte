@@ -6,14 +6,10 @@
   interface Props { net: NetworkConfig; onchange: (n: NetworkConfig) => void; }
   let { net, onchange }: Props = $props();
 
+  // 基础设施类 scope（渠道类代理开关已移到「通知 · 各渠道卡片」就近设置）。
   const SCOPES: { key: keyof NetworkScopes; label: string }[] = [
-    { key: 'telegram', label: 'Telegram' },
     { key: 'site', label: 'PT 站点' },
     { key: 'downloader', label: '下载器' },
-    { key: 'webhook', label: 'Webhook' },
-    { key: 'bark', label: 'Bark' },
-    { key: 'ntfy', label: 'ntfy' },
-    { key: 'smtp', label: 'SMTP' },
     { key: 'update', label: '更新检测/下载' },
   ];
 
@@ -39,15 +35,14 @@
 
     <div class="hairline space-y-3 pt-5">
       <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-ink-dim)]">代理生效范围 (scopes)</h4>
-      <p class="-mt-1 text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">勾选后该类请求才走代理。SMTP 暂不支持代理（lettre 限制）。</p>
+      <p class="-mt-1 text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">勾选后该类请求才走代理。各通知渠道的代理开关已移到「通知」区各渠道卡片上就近设置。</p>
       <div class="grid gap-3 sm:grid-cols-2">
         {#each SCOPES as s (s.key)}
           <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
             <div class="flex items-center gap-2">
               <span class="text-sm font-semibold">{s.label}</span>
-              {#if s.key === 'smtp'}<span class="text-[0.7rem] text-[var(--color-ink-faint)]">（暂不生效）</span>{/if}
             </div>
-            <Toggle checked={net.scopes[s.key] === true} onchange={(v) => setScope(s.key, v)} disabled={s.key === 'smtp'} />
+            <Toggle checked={net.scopes[s.key] === true} onchange={(v) => setScope(s.key, v)} />
           </div>
         {/each}
       </div>

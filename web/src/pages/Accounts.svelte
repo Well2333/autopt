@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { configStore } from '../lib/config.svelte';
+  import { router } from '../lib/router.svelte';
   import type { AccountCfg, RulesSchema } from '../lib/types';
   import { toasts } from '../lib/events.svelte';
   import PageHeader from '../components/PageHeader.svelte';
@@ -58,12 +59,16 @@
       bonus_rules: { rules: [] },
       retention_rules: { rules: [] },
       min_seed_secs: null,
-      target_ratio: null,
+      hnr_target_ratio: null,
       allow_break_hnr: false,
+      allow_paid_download: false,
+      paid_min_ratio: 0,
       upload_share: 50,
       recommend_strictness: 50,
+      auto_tune: true,
       max_add_per_cycle: 5,
       enabled: true,
+      include_adult: false,
       downloaders: [],
     };
     adding = true;
@@ -140,6 +145,7 @@
           siteTypes={cfg.site_types}
           {schema}
           {accountIds}
+          openTarget={router.query.acct ? { acct: router.query.acct, dl: router.query.dl ?? null } : null}
           onpatch={(next) => patchAccount(i, next)}
           onsavenow={() => configStore.saveNow()}
           ondelete={() => (delTarget = account)}

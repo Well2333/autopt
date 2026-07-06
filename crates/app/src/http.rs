@@ -1,7 +1,8 @@
 //! REST + SSE 接口（v2 以账号为核心）。
 
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header::AUTHORIZATION, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -57,7 +58,53 @@ pub fn router(state: AppState) -> Router {
         .route("/api/notifications/telegram/pair/status/:sid", get(pair_status))
         .route("/api/notifications/telegram/tunnel", get(tunnel_status).post(create_tunnel_ep))
         .route("/api/events", get(events))
+        // 令牌鉴权：route_layer 仅覆盖上面这些 /api 路由（不含 main.rs 后加的静态资源 fallback，
+        // 故登录页/前端能无令牌加载）。/api/health 在中间件内放行。
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state)
+}
+
+/// 令牌鉴权中间件：比对 `Authorization: Bearer <token>`（或 `?token=`，供无法设头的 SSE/EventSource）与
+/// 配置里的 `api_token`（常量时间比较）。`/api/health` 放行；token 为空（异常）时放行以免锁死。
+async fn require_auth(State(st): State<AppState>, req: Request, next: Next) -> axum::response::Response {
+    if req.uri().path() == "/api/health" {
+        return next.run(req).await;
+    }
+    let expected = st.config.read().await.global.api_token.clone();
+    if expected.is_empty() {
+        return next.run(req).await;
+    }
+    let provided = extract_token(&req);
+    if provided.as_deref().map(|p| ct_eq(p, &expected)).unwrap_or(false) {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(json!({"error": "未授权：缺少或错误的访问令牌"}))).into_response()
+    }
+}
+
+/// 从 `Authorization` 头（`Bearer x` 或裸值）或 `?token=` 查询参数取令牌。
+fn extract_token(req: &Request) -> Option<String> {
+    if let Some(h) = req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let t = h.strip_prefix("Bearer ").unwrap_or(h).trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    req.uri().query().and_then(|q| {
+        q.split('&').find_map(|kv| {
+            let mut it = kv.splitn(2, '=');
+            (it.next() == Some("token")).then(|| it.next().unwrap_or("").to_string())
+        })
+    })
+}
+
+/// 常量时间字符串比较（避免令牌定时侧信道）。
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 // ---------------- dashboard / torrents ----------------
@@ -71,34 +118,52 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
     let mut out_accounts = vec![];
     for rt in accounts.iter() {
         let acct_cfg = cfg.account(&rt.id);
-        // profile
-        let profile = match rt.site.profile().await {
-            Ok(Some(p)) => json!({"uploaded":p.uploaded,"downloaded":p.downloaded,"ratio":p.ratio,"bonus":p.bonus}),
-            _ => Value::Null,
+        // profile：读后台低频刷新的缓存（不再每次请求实时调站点 profile → 快、且不触发限频）。
+        let profile = match st.account_profile.read().await.get(&rt.id) {
+            Some(p) => json!({"uploaded":p.uploaded,"downloaded":p.downloaded,"ratio":p.ratio,"bonus":p.bonus}),
+            None => Value::Null,
         };
-        // downloaders fill
+        // downloaders fill：读下载器分级刷新缓存（free_space + 全量列表），不再每次请求实时查下载器。
         let tracker_hosts = rt.site.tracker_hosts();
         let mut dls = vec![];
         let mut managed = 0usize;
         let mut nonmanaged_same_site = 0usize;
+        // 官方/非官方拆分（托管 + 非托管同站）——供仪表盘按站点模板显示。
+        let (mut m_off, mut m_reg, mut nm_off, mut nm_reg) = (0usize, 0usize, 0usize, 0usize);
         for d in &rt.downloaders {
+            use autopt_core::model::tags;
             let dcfg = acct_cfg.and_then(|a| a.downloader(&d.id));
-            let free = d.client.free_space(None).await.ok().flatten();
-            let (used, cnt) = match d.client.list().await {
-                Ok(list) => {
+            let dc = st.dl_cache.get(&rt.id, &d.id).await;
+            let free = dc.as_ref().and_then(|c| c.free_space);
+            let (used, cnt) = match dc.as_ref() {
+                Some(c) => {
                     let mut u = 0u64;
-                    let mut c = 0usize;
-                    for t in &list {
-                        if t.tags.iter().any(|x| x == autopt_core::model::tags::ROOT) {
+                    let mut cnt = 0usize;
+                    for t in &c.full_list {
+                        let is_managed = t.tags.iter().any(|x| x == tags::ROOT);
+                        if is_managed {
                             u += t.size;
-                            c += 1;
+                            cnt += 1;
+                            // 官方判定：有 tid（comment 优先，老种回退 tid: 标签）用站点缓存权威值(team)，否则名称后缀兜底。
+                            let official = match tags::resolve_tid(&t.comment, &t.tags) {
+                                Some(tid) => match st.dl_cache.get_site(&rt.id, &tid).await {
+                                    Some(si) => si.official,
+                                    None => rt.site.official_from_name(&t.name),
+                                },
+                                None => rt.site.official_from_name(&t.name),
+                            };
+                            if official { m_off += 1; } else { m_reg += 1; }
+                        } else if !t.tracker.is_empty()
+                            && tracker_hosts.iter().any(|h| t.tracker.contains(h))
+                        {
+                            // 非托管同站（用户自有）：只能靠名称后缀判官方。
+                            nonmanaged_same_site += 1;
+                            if rt.site.official_from_name(&t.name) { nm_off += 1; } else { nm_reg += 1; }
                         }
                     }
-                    nonmanaged_same_site +=
-                        crate::orchestrator::assemble::nonmanaged_same_site(&list, tracker_hosts).0;
-                    (u, c)
+                    (u, cnt)
                 }
-                Err(_) => (0, 0),
+                None => (0, 0),
             };
             managed += cnt;
             dls.push(json!({
@@ -106,30 +171,63 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
                 "capacity_cap": dcfg.and_then(|d| d.capacity_cap),
                 "weight": dcfg.map(|d| d.weight).unwrap_or(1.0),
                 "reclaim_strategy": dcfg.map(|d| d.reclaim_strategy).unwrap_or_default(),
+                // 多档(dashboard_speed_windows_secs)平滑均速数组（字节/秒），与窗口一一对应。无缓存=空。
+                "avg_dl": dc.as_ref().map(|c| c.dl_ema_disp.clone()).unwrap_or_default(),
+                "avg_up": dc.as_ref().map(|c| c.up_ema_disp.clone()).unwrap_or_default(),
             }));
         }
         let scan = sched.get(&format!("{}:scan", rt.id)).copied().unwrap_or_default();
         let reclaim = sched.get(&format!("{}:reclaim", rt.id)).copied().unwrap_or_default();
+        // 「浮动自适应」当前档位（开启自动调节时存在）：供 WebUI 实时回显到两个滑条。
+        let adaptive = st.adaptive_state.read().await.get(&rt.id).map(|s| {
+            json!({
+                "kappa": s.kappa,
+                "upload_share": s.upload_share,
+                "strictness": s.strictness,
+                "up_util": s.up_util,
+            })
+        });
+        // 该账号所属站点类型（做种明细模板 + 全站 free 窗口，均**按站点类型**区分）。
+        let site_cfg = cfg.site_type(&rt.kind);
+        // 「全站 free 窗口」是否生效：由用户设定的时间窗 + 当前时刻决定（**按站点类型**，零额外 API）。
+        let free_window = site_cfg
+            .map(|s| {
+                let fw = s.free_window.clamped();
+                json!({"active": fw.active_at(now), "enabled": fw.enabled})
+            })
+            .unwrap_or_else(|| json!({"active": false, "enabled": false}));
+        // 该站点类型的做种明细显示模板（用户可在全局设置里改；不同站点 pattern 不同）。
+        let seed_count_template = site_cfg.map(|s| s.seed_count_template.clone()).unwrap_or_default();
         out_accounts.push(json!({
             "id": rt.id, "kind": rt.kind, "profile": profile,
             "managed_count": managed,
             "nonmanaged_same_site": nonmanaged_same_site,
             "seed_cap": 50,
+            "seed_counts": {
+                "managed_official": m_off, "managed_regular": m_reg,
+                "nonmanaged_official": nm_off, "nonmanaged_regular": nm_reg,
+            },
+            "seed_count_template": seed_count_template,
             "downloaders": dls,
             "scan": {"last": scan.last, "next": scan.next},
             "reclaim": {"last": reclaim.last, "next": reclaim.next},
+            "adaptive": adaptive,
+            "free_window": free_window,
         }));
     }
     // 增删计数（内存计数器，本次运行有效）+ 观测样本累计（仅开启观测时 >0）。
     let added_total = st.audit_added();
     let deleted_total = st.audit_deleted();
     let obs_total = st.obs.read().await.count_obs().await;
+    // 下载器卡片各档均速的平滑窗口（秒，与 avg_dl/avg_up 一一对应），供 WebUI 显示「近 N 均速」标签。
+    let speed_windows_secs = st.config.read().await.global.refresh.clamped().dashboard_speed_windows_secs;
     Ok(Json(json!({
         "server_now": now,
         "accounts": out_accounts,
         "added_total": added_total,
         "deleted_total": deleted_total,
         "obs_total": obs_total,
+        "speed_windows_secs": speed_windows_secs,
     })))
 }
 
@@ -143,7 +241,7 @@ async fn torrents(State(st): State<AppState>) -> R<Json<Value>> {
         let Some(stp) = cfg.site_type(&acct.kind) else { continue };
         for d in &rt.downloaders {
             let Some(dcfg) = acct.downloader(&d.id) else { continue };
-            let views = orch.assemble_dl_pub(d.client.as_ref(), acct, dcfg, stp).await;
+            let views = orch.assemble_dl_pub(d.client.as_ref(), acct, dcfg, stp, rt.site.as_ref()).await;
             for v in views {
                 let detail_url = if v.torrent_id.is_empty() {
                     None
@@ -220,35 +318,37 @@ async fn delete_torrent(
 
 // ---------------- config（全量，含 secret 处理）----------------
 
-/// 把配置中的 secret(*_enc) 脱敏为 has_* 布尔。
+/// 把配置中的明文 secret 脱敏为 has_* 布尔（明文绝不出 WebUI）。
 fn redact(cfg: &Config) -> Value {
     let mut v = serde_json::to_value(cfg).unwrap_or_default();
     if let Some(root) = v.as_object_mut() {
         // 账号 api_key + 下载器 password
         if let Some(accts) = root.get_mut("accounts").and_then(|x| x.as_array_mut()) {
             for a in accts {
-                redact_field(a, "api_key_enc", "has_api_key");
+                redact_field(a, "api_key", "has_api_key");
                 if let Some(dls) = a.get_mut("downloaders").and_then(|x| x.as_array_mut()) {
                     for d in dls {
-                        redact_field(d, "password_enc", "has_password");
+                        redact_field(d, "password", "has_password");
                     }
                 }
             }
         }
-        // 全局：tunnel token + 通知渠道 secrets
+        // 全局：api_token + tunnel token + 通知渠道 secrets
         if let Some(g) = root.get_mut("global").and_then(|x| x.as_object_mut()) {
+            let has_tok = g.get("api_token").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+            g.remove("api_token");
+            g.insert("has_api_token".into(), json!(has_tok));
             if let Some(t) = g.get_mut("tunnel").and_then(|x| x.as_object_mut()) {
-                let has = t.get("named_token_enc").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
-                t.remove("named_token_enc");
+                let has = t.get("named_token").and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+                t.remove("named_token");
                 t.insert("has_named_token".into(), json!(has));
             }
             if let Some(chs) = g.get_mut("notifications").and_then(|n| n.get_mut("channels")).and_then(|x| x.as_array_mut()) {
                 for c in chs {
-                    if let Some(obj) = c.get_mut("settings").and_then(|x| x.as_object_mut()) {
-                        let enc_keys: Vec<String> = obj.keys().filter(|k| k.ends_with("_enc")).cloned().collect();
-                        for k in enc_keys {
-                            obj.remove(&k);
-                            obj.insert(format!("has_{}", k.trim_end_matches("_enc")), json!(true));
+                    let kind = c.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    if let Some(settings) = c.get_mut("settings") {
+                        for base in secret_fields(&kind) {
+                            redact_field(settings, base, &format!("has_{base}"));
                         }
                     }
                 }
@@ -258,10 +358,11 @@ fn redact(cfg: &Config) -> Value {
     v
 }
 
-fn redact_field(obj: &mut Value, enc: &str, has: &str) {
+/// 把对象里的明文 secret 字段移除，仅留下 `has_*` 标记其是否已设置。
+fn redact_field(obj: &mut Value, field: &str, has: &str) {
     if let Some(o) = obj.as_object_mut() {
-        let present = o.get(enc).and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
-        o.remove(enc);
+        let present = o.get(field).and_then(|x| x.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+        o.remove(field);
         o.insert(has.into(), json!(present));
     }
 }
@@ -305,9 +406,8 @@ async fn put_config(State(st): State<AppState>, Json(mut incoming): Json<Value>)
     Ok(Json(json!({"ok": true})))
 }
 
-/// 处理明文 secret → 加密；缺省时保留旧密文（按 id 对账）。
-fn process_secrets(incoming: &mut Value, old: &Config, st: &AppState) -> anyhow::Result<()> {
-    let seal = |s: &str| st.crypto.seal(s);
+/// 合并来自 WebUI 的明文 secret：新填了就用新值；留空则保留旧值（按 id 对账）。明文直接存盘。
+fn process_secrets(incoming: &mut Value, old: &Config, _st: &AppState) -> anyhow::Result<()> {
     let root = match incoming.as_object_mut() {
         Some(r) => r,
         None => return Ok(()),
@@ -317,35 +417,37 @@ fn process_secrets(incoming: &mut Value, old: &Config, st: &AppState) -> anyhow:
         for a in accts.iter_mut() {
             let aid = a.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let old_acct = old.account(&aid);
-            move_secret(a, "api_key", "api_key_enc", old_acct.map(|x| x.api_key_enc.clone()), &seal)?;
+            keep_secret(a, "api_key", old_acct.map(|x| x.api_key.clone()));
             if let Some(dls) = a.get_mut("downloaders").and_then(|x| x.as_array_mut()) {
                 for d in dls.iter_mut() {
                     let did = d.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    let old_pw = old_acct.and_then(|ac| ac.downloader(&did)).map(|x| x.password_enc.clone());
-                    move_secret(d, "password", "password_enc", old_pw, &seal)?;
+                    let old_pw = old_acct.and_then(|ac| ac.downloader(&did)).map(|x| x.password.clone());
+                    keep_secret(d, "password", old_pw);
                 }
             }
         }
     }
-    // 全局 tunnel + 渠道
+    // 全局 api_token + tunnel + 渠道
+    if let Some(g) = root.get_mut("global") {
+        keep_secret(g, "api_token", Some(old.global.api_token.clone()));
+    }
     if let Some(g) = root.get_mut("global").and_then(|x| x.as_object_mut()) {
-        if let Some(t) = g.get_mut("tunnel").and_then(|x| x.as_object_mut()) {
-            move_secret_obj(t, "named_token", "named_token_enc", Some(old.global.tunnel.named_token_enc.clone()), &seal)?;
+        if let Some(t) = g.get_mut("tunnel") {
+            keep_secret(t, "named_token", Some(old.global.tunnel.named_token.clone()));
         }
         if let Some(chs) = g.get_mut("notifications").and_then(|n| n.get_mut("channels")).and_then(|x| x.as_array_mut()) {
             for c in chs.iter_mut() {
                 let cid = c.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let kind = c.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let old_set = old.global.notifications.channels.iter().find(|x| x.id == cid).map(|x| x.settings.clone());
-                if let Some(set) = c.get_mut("settings").and_then(|x| x.as_object_mut()) {
+                if let Some(set) = c.get_mut("settings") {
                     for base in secret_fields(&kind) {
-                        let enc_key = format!("{base}_enc");
-                        let old_enc = old_set
+                        let old_val = old_set
                             .as_ref()
-                            .and_then(|s| s.get(&enc_key))
+                            .and_then(|s| s.get(base))
                             .and_then(|x| x.as_str())
                             .map(String::from);
-                        move_secret_obj(set, base, &enc_key, old_enc, &seal)?;
+                        keep_secret(set, base, old_val);
                     }
                 }
             }
@@ -354,41 +456,15 @@ fn process_secrets(incoming: &mut Value, old: &Config, st: &AppState) -> anyhow:
     Ok(())
 }
 
-fn move_secret(
-    obj: &mut Value,
-    plain: &str,
-    enc: &str,
-    old_enc: Option<String>,
-    seal: &impl Fn(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<()> {
-    if let Some(o) = obj.as_object_mut() {
-        move_secret_obj(o, plain, enc, old_enc, seal)?;
+/// 明文 secret 合并：字段非空=用新值；为空/缺省=回填旧值（无旧值则留空串）。
+fn keep_secret(obj: &mut Value, field: &str, old_val: Option<String>) {
+    let Some(o) = obj.as_object_mut() else { return };
+    let entered = o.get(field).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if !entered.is_empty() {
+        return; // 新值已在位，直接存盘。
     }
-    Ok(())
-}
-
-fn move_secret_obj(
-    o: &mut serde_json::Map<String, Value>,
-    plain: &str,
-    enc: &str,
-    old_enc: Option<String>,
-    seal: &impl Fn(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<()> {
-    let p = o.get(plain).and_then(|x| x.as_str()).map(String::from);
-    o.remove(plain);
-    match p {
-        Some(s) if !s.is_empty() => {
-            o.insert(enc.into(), json!(seal(&s)?));
-        }
-        _ => {
-            if !o.contains_key(enc) {
-                if let Some(e) = old_enc {
-                    o.insert(enc.into(), json!(e));
-                }
-            }
-        }
-    }
-    Ok(())
+    let restored = old_val.filter(|s| !s.is_empty()).unwrap_or_default();
+    o.insert(field.into(), json!(restored));
 }
 
 // ---------------- rules / scan / reclaim / cron ----------------
@@ -547,18 +623,25 @@ async fn cron_preview(Query(q): Query<HashMap<String, String>>) -> R<Json<Value>
 
 async fn scan_run(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> R<Json<Value>> {
     let orch = Orchestrator::new(st.clone());
-    // dry_run=1 → 模拟运行测试：只预览不实际加种/删种
+    // dry_run=1 → 模拟运行测试：只预览不实际加种/删种；并收集决策日志供弹窗展示详情。
     let dry = matches!(q.get("dry_run").map(|s| s.as_str()), Some("1") | Some("true"));
-    let mut added = 0;
-    if let Some(aid) = q.get("account") {
-        added += orch.scan_account(aid, dry).await?;
+    let ids: Vec<String> = if let Some(aid) = q.get("account") {
+        vec![aid.clone()]
     } else {
-        let ids: Vec<String> = st.accounts.read().await.iter().map(|a| a.id.clone()).collect();
-        for id in ids {
-            added += orch.scan_account(&id, dry).await?;
+        st.accounts.read().await.iter().map(|a| a.id.clone()).collect()
+    };
+    let mut added = 0;
+    let mut report: Vec<Value> = Vec::new();
+    for id in &ids {
+        if dry {
+            let (a, events) = orch.scan_account_dry(id).await?;
+            added += a;
+            report.extend(events.into_iter().map(|e| json!({"ts": e.ts, "level": e.level, "msg": e.msg})));
+        } else {
+            added += orch.scan_account(id, false).await?;
         }
     }
-    Ok(Json(json!({"ok": true, "added": added, "dry_run": dry})))
+    Ok(Json(json!({"ok": true, "added": added, "dry_run": dry, "report": report})))
 }
 
 async fn reclaim_preview(State(st): State<AppState>, Query(q): Query<HashMap<String, String>>) -> R<Json<Value>> {

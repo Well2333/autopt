@@ -26,8 +26,10 @@
     /** request immediate persistence (structural / credential changes) */
     onsavenow: () => Promise<boolean>;
     ondelete: () => void;
+    /** 跨页联动：从仪表盘点账号/下载器跳来时，自动展开该账号（并打开指定下载器的编辑卡）。 */
+    openTarget?: { acct: string; dl?: string | null } | null;
   }
-  let { account, siteTypes, schema, accountIds, onpatch, onsavenow, ondelete }: Props = $props();
+  let { account, siteTypes, schema, accountIds, onpatch, onsavenow, ondelete, openTarget = null }: Props = $props();
 
   const siteType = $derived(siteTypes.find((s) => s.kind === account.kind) ?? null);
 
@@ -47,12 +49,33 @@
     patch({ min_seed_secs: on ? null : (siteType?.hnr_min_seed_secs ?? 0) });
   }
   function inheritRatio(on: boolean) {
-    patch({ target_ratio: on ? null : (siteType?.hnr_target_ratio ?? 0) });
+    patch({ hnr_target_ratio: on ? null : (siteType?.hnr_target_ratio ?? 0) });
   }
 
-  // ---- 配额滑动条：上行类占比 %（0=纯刷魔力，100=纯刷上行）----
-  const uploadShare = $derived(account.upload_share ?? 50);
-  const strictness = $derived(account.recommend_strictness ?? 50);
+  // ---- 养号偏好「自动调节」（像自动换挡：开启后由浮动自适应实时调档，滑条只读显示当前档位）----
+  const autoTune = $derived(account.auto_tune ?? true);
+  // 运行态实时档位（每轮扫描后端算好；开启自动调节时轮询 dashboard 取回，回显到滑条）。
+  let liveAdaptive = $state<{ kappa: number; upload_share: number; strictness: number; up_util: number | null } | null>(null);
+  $effect(() => {
+    // 仅在开启自动调节时轮询（κ 每 5 分钟扫描才变，10s 轮询足够及时且轻量）。
+    if (!autoTune) { liveAdaptive = null; return; }
+    let alive = true;
+    const pull = async () => {
+      try {
+        const d = await api.dashboard();
+        if (!alive) return;
+        liveAdaptive = d.accounts.find((a) => a.id === account.id)?.adaptive ?? null;
+      } catch { /* 忽略瞬时失败 */ }
+    };
+    pull();
+    const h = setInterval(pull, 10000);
+    return () => { alive = false; clearInterval(h); };
+  });
+  // 上行占比滑条显示值：自动调节开 + 有实时档位 → 显示后端自适应当前档位（只读）；否则显示用户手动配额。
+  const uploadShare = $derived(
+    autoTune && liveAdaptive ? liveAdaptive.upload_share : (account.upload_share ?? 50),
+  );
+  const strictness = $derived(autoTune && liveAdaptive ? liveAdaptive.strictness : (account.recommend_strictness ?? 50));
   function strictnessLabel(s: number): string {
     if (s <= 20) return '宽松';
     if (s <= 40) return '较宽松';
@@ -177,18 +200,20 @@
     }
   }
 
-  // ---- 养号偏好向导：偏好 + 容量 → 推荐规则/评分（上传带宽在 apply 时由后端读自下载器限速）----
+  // ---- 养号偏好向导：偏好 + 容量 → 推荐规则/评分（上传带宽由后端读自下载器限速）----
+  // 不再有「应用推荐」按钮：严格度改动后自动防抖重生成规则；新账号(规则为空)首次打开自动生成一次。
   let recNote = $state<string | null>(null);
   let applying = $state(false);
   let advancedOpen = $state(false);
-  async function applyRecommend() {
+  // 按用户设定的「目标严格度」生成规则（自适应再在此基础上实时放宽，故规则用目标值而非实时档位）。
+  async function applyRecommend(silent = false) {
     if (applying) return;
     applying = true;
     try {
-      const rec = await api.recommendRules(account.id, strictness);
+      const target = account.recommend_strictness ?? 50;
+      const rec = await api.recommendRules(account.id, target);
       const upload = structuredClone(rec.upload_rules) as RuleSet;
       const bonus = structuredClone(rec.bonus_rules) as RuleSet;
-      // 应用即自动保存：两套规则 + 每轮加种数一并落库（配额比例由用户的滑动条决定）。
       patch({
         max_add_per_cycle: rec.max_add_per_cycle,
         upload_rules: upload,
@@ -199,13 +224,30 @@
       syncedSig = rulesSig(upload, bonus, draft.retention);
       const ok = await onsavenow();
       recNote = rec.note;
-      if (ok) toasts.ok('已应用并自动保存推荐：刷上行 + 刷魔力 两套规则');
+      if (ok && !silent) toasts.ok('已按新严格度重新生成并保存推荐规则');
     } catch (e) {
-      toasts.err(e instanceof ApiError ? e.body || e.message : '获取推荐失败');
+      if (!silent) toasts.err(e instanceof ApiError ? e.body || e.message : '获取推荐失败');
     } finally {
       applying = false;
     }
   }
+  // 严格度滑条改动 → 防抖自动重生成规则（仅手动模式可改；取代旧「应用推荐」按钮）。
+  let recTimer: ReturnType<typeof setTimeout> | undefined;
+  function scheduleRecommend() {
+    clearTimeout(recTimer);
+    recTimer = setTimeout(() => void applyRecommend(true), 900);
+  }
+  // 新账号(规则为空)首次进入编辑器时自动生成一次，避免删掉按钮后无规则可匹配。
+  let autoGenFor = $state<string | null>(null);
+  $effect(() => {
+    const id = account.id;
+    const empty =
+      (account.upload_rules?.rules?.length ?? 0) === 0 &&
+      (account.bonus_rules?.rules?.length ?? 0) === 0;
+    if (autoGenFor === id) return;
+    autoGenFor = id;
+    if (empty) void applyRecommend(true);
+  });
 
   // ---- import / export rules ----
   let importOpen = $state(false);
@@ -297,20 +339,27 @@
     await onsavenow();
   }
 
-  // 账号级「模拟运行测试」：跑一次预览，不实际加种/删种
+  // 账号级「模拟运行测试」：跑一次预览，不实际加种/删种；结果用弹窗展示详细决策日志。
   let dryTesting = $state(false);
+  let scanDryOpen = $state(false);
+  let scanDryAdded = $state(0);
+  let scanDryReport = $state<{ ts: number; level: string; msg: string }[]>([]);
   async function runDryTest() {
     if (dryTesting) return;
     dryTesting = true;
     try {
       const r = await api.scanRun(account.id, true);
-      toasts.ok(`模拟运行测试完成：本应加 ${r?.added ?? 0} 个（未实际执行，详见实时日志）`);
+      scanDryAdded = r?.added ?? 0;
+      scanDryReport = r?.report ?? [];
+      scanDryOpen = true;
     } catch (e) {
       toasts.err(e instanceof ApiError ? e.body || e.message : '模拟运行测试失败');
     } finally {
       dryTesting = false;
     }
   }
+  // 去掉日志里冗余的「账号 <id> 」前缀，弹窗里更清爽。
+  const stripAcct = (m: string) => m.replace(`账号 ${account.id} `, '').replace(`账号 ${account.id}`, '');
 
   async function confirmDeleteDownloader() {
     if (!dlDelete) return;
@@ -336,6 +385,20 @@
 
   // collapse/expand the heavy detail body
   let expanded = $state(false);
+
+  // 跨页联动：openTarget 指向本账号时自动展开（并打开指定下载器编辑卡）。仅触发一次，用户之后可自行折叠。
+  let handledTarget = '';
+  $effect(() => {
+    const key = openTarget && openTarget.acct === account.id ? `${openTarget.acct}/${openTarget.dl ?? ''}` : '';
+    if (key && key !== handledTarget) {
+      handledTarget = key;
+      expanded = true;
+      if (openTarget?.dl) {
+        const d = account.downloaders.find((x) => x.id === openTarget!.dl);
+        if (d) dlEditor = { open: true, dl: d };
+      }
+    }
+  });
 </script>
 
 <section class="panel overflow-hidden" style="border-left:3px solid {account.enabled ? 'var(--color-amber)' : 'var(--color-line)'};">
@@ -376,22 +439,21 @@
           </div>
         </div>
         <div class="flex items-end">
-          <div class="flex w-full items-center justify-between rounded-lg border border-[var(--color-line)] p-3">
-            <div><span class="lbl">下载成人区</span><div class="text-[0.7rem] text-[var(--color-ink-faint)]">开启后扫描含成人(adult)分区；默认关。</div></div>
-            <Toggle checked={account.include_adult === true} onchange={(v) => patch({ include_adult: v })} />
+          <div class="w-full rounded-lg border border-[var(--color-line)] p-3">
+            <div class="flex items-center justify-between gap-2">
+              <div><span class="lbl">下载成人区</span><div class="text-[0.7rem] text-[var(--color-ink-faint)]">开启后扫描含成人(adult)分区；账号级设置、无站点默认，默认关。</div></div>
+              <Toggle checked={account.include_adult} onchange={(v) => patch({ include_adult: v })} />
+            </div>
           </div>
         </div>
       </section>
 
-      <!-- schedule -->
+      <!-- schedule: scan + monitor only（回收计划迁至下方「回收」区）-->
       <section class="hairline space-y-4 pt-6">
-        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-amber)]">调度 (cron)</h4>
-        <div class="grid gap-5 lg:grid-cols-3">
+        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-amber)]">扫描与监控调度 (cron)</h4>
+        <div class="grid gap-5 lg:grid-cols-2">
           <div class="space-y-2"><span class="lbl">扫描 scan_cron</span>
             <CronPreset value={account.scan_cron} inheritedExpr={siteType?.scan_cron ?? null} onchange={(v) => patch({ scan_cron: v })} />
-          </div>
-          <div class="space-y-2"><span class="lbl">回收 reclaim_cron</span>
-            <CronPreset value={account.reclaim_cron} inheritedExpr={siteType?.reclaim_cron ?? null} onchange={(v) => patch({ reclaim_cron: v })} />
           </div>
           <div class="space-y-2"><span class="lbl">监控 monitor_cron</span>
             <CronPreset value={account.monitor_cron} inheritedExpr={siteType?.monitor_cron ?? null} onchange={(v) => patch({ monitor_cron: v })} />
@@ -401,9 +463,9 @@
 
       <!-- HnR -->
       <section class="hairline space-y-4 pt-6">
-        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-teal)]">HnR（最小做种 / 目标分享率）</h4>
+        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-teal)]">HnR（最小做种 / 达标分享率）</h4>
         <div class="grid gap-4 sm:grid-cols-3">
-          <Field label="最小做种时长 (小时)" hint={account.min_seed_secs == null ? `继承站点默认（${siteType?.hnr_min_seed_secs ? fmtDurationShort(siteType?.hnr_min_seed_secs) : '无 H&R'}）` : (account.min_seed_secs === 0 ? '0 = 无 H&R（可随时回收）' : `= ${(account.min_seed_secs / 3600).toFixed(1)} 小时`)}>
+          <Field label="最小做种时长" hint={account.min_seed_secs == null ? `单位小时 · 继承站点默认（${siteType?.hnr_min_seed_secs ? fmtDurationShort(siteType?.hnr_min_seed_secs) : '无 H&R'}）` : (account.min_seed_secs === 0 ? '单位小时 · 0 = 无 H&R（可随时回收）' : `单位小时 · = ${(account.min_seed_secs / 3600).toFixed(1)} 小时`)}>
             <label class="mb-1.5 flex cursor-pointer items-center gap-2 text-xs text-[var(--color-ink-dim)]">
               <input type="checkbox" class="accent-[var(--color-amber)]" checked={account.min_seed_secs == null} onchange={(e) => inheritHnRSeed((e.currentTarget as HTMLInputElement).checked)} />
               继承站点类型默认
@@ -412,13 +474,13 @@
               <input class="field" type="number" min="0" step="1" value={+(account.min_seed_secs / 3600).toFixed(2)} oninput={(e) => patch({ min_seed_secs: Math.round(+(e.currentTarget as HTMLInputElement).value * 3600) })} />
             {/if}
           </Field>
-          <Field label="目标分享率 target_ratio" hint={account.target_ratio == null ? `继承站点默认（${siteType?.hnr_target_ratio ?? 0}）` : '0=不按分享率判定。'}>
+          <Field label="达标分享率" hint={account.hnr_target_ratio == null ? `hnr_target_ratio · 继承站点默认（${siteType?.hnr_target_ratio ?? 0}）` : 'hnr_target_ratio · 做种到此分享率即视为满足 H&R、可回收。0=不按分享率判定。'}>
             <label class="mb-1.5 flex cursor-pointer items-center gap-2 text-xs text-[var(--color-ink-dim)]">
-              <input type="checkbox" class="accent-[var(--color-amber)]" checked={account.target_ratio == null} onchange={(e) => inheritRatio((e.currentTarget as HTMLInputElement).checked)} />
+              <input type="checkbox" class="accent-[var(--color-amber)]" checked={account.hnr_target_ratio == null} onchange={(e) => inheritRatio((e.currentTarget as HTMLInputElement).checked)} />
               继承站点类型默认
             </label>
-            {#if account.target_ratio != null}
-              <input class="field" type="number" min="0" step="0.1" value={account.target_ratio} oninput={(e) => patch({ target_ratio: +(e.currentTarget as HTMLInputElement).value })} />
+            {#if account.hnr_target_ratio != null}
+              <input class="field" type="number" min="0" step="0.1" value={account.hnr_target_ratio} oninput={(e) => patch({ hnr_target_ratio: +(e.currentTarget as HTMLInputElement).value })} />
             {/if}
           </Field>
           <div class="flex items-start">
@@ -433,55 +495,90 @@
         </div>
       </section>
 
+      <!-- 非免费下载（消耗下载量，默认关）-->
+      <section class="hairline space-y-3 pt-6">
+        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-teal)]">非免费下载（消耗下载量）</h4>
+        <div class="rounded-lg border p-3.5" style="border-color:{account.allow_paid_download ? 'rgba(231,185,74,0.45)' : 'var(--color-line)'};background:{account.allow_paid_download ? 'rgba(231,185,74,0.06)' : 'transparent'};">
+          <div class="flex items-center justify-between gap-3">
+            <div class="pr-3">
+              <div class="text-sm font-semibold">允许下载非免费种子</div>
+              <div class="text-xs leading-relaxed text-[var(--color-ink-faint)]">
+                默认<b>关闭</b>：只下载免费种（零下载量、不伤分享率）。开启后才会下载非免费的<b>官方种</b>等
+                （一次下载、永久产魔力），但会消耗下载量——务必设好下方「保护分享率下限」。
+              </div>
+            </div>
+            <Toggle checked={account.allow_paid_download} danger onchange={(v) => patch({ allow_paid_download: v })} />
+          </div>
+          {#if account.allow_paid_download}
+            <div class="hairline mt-3 pt-3">
+              <Field label="保护分享率下限" hint="paid_min_ratio · 账号级设置、无站点默认。账号分享率跌破即暂停全部非免费下载（保留上传）。0 = 不设下限（不建议）。">
+                <input class="field num" type="number" min="0" step="0.1" value={account.paid_min_ratio} oninput={(e) => patch({ paid_min_ratio: +(e.currentTarget as HTMLInputElement).value })} />
+              </Field>
+              {#if account.paid_min_ratio <= 0}
+                <p class="mt-1.5 text-[0.7rem] text-[var(--color-warn)]">⚠ 强烈建议设置一个下限（如 1.0），否则非免费下载可能拖垮分享率而不受保护。</p>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </section>
+
       <!-- 养号偏好向导 -->
       <section class="hairline space-y-4 pt-6">
-        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-violet)]">养号偏好</h4>
-        <p class="-mt-2 text-xs text-[var(--color-ink-faint)]">选偏好 + 填上传带宽，点「应用推荐」即依据 m-team 做种公式自动生成准入规则与评分策略。无需手写规则。</p>
+        <div class="flex items-center justify-between gap-3">
+          <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-violet)]">养号偏好</h4>
+          <Toggle checked={autoTune} onchange={(v) => { patch({ auto_tune: v }); onsavenow(); }} label="自动调节" />
+        </div>
+        <p class="-mt-1 text-xs text-[var(--color-ink-faint)]">
+          {#if autoTune}
+            <span class="text-[var(--color-amber)]">⚡ 自动调节中</span>——严格度与上行占比由系统按上行利用率/养号成熟度实时调档（只读，是「上行 vs 魔力」的真正驱动）{#if liveAdaptive}：当前成熟度 κ={liveAdaptive.kappa.toFixed(2)}{#if liveAdaptive.up_util != null}（上行利用率 {Math.round(liveAdaptive.up_util * 100)}%）{/if}{/if}。关闭后可手动设定严格度与上行配额。
+          {:else}
+            手动模式：拖动下方「筛选严格度」即依据 m-team 做种公式自动重生成准入规则与评分策略，「上行占比」为手动配额。无需手写规则。
+          {/if}
+        </p>
 
         <Field label="筛选严格度：宽松 ⟷ 严格">
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-3" class:opacity-60={autoTune}>
             <span class="num text-xs font-semibold text-[var(--color-teal)] whitespace-nowrap">宽松</span>
             <input
-              class="flex-1 accent-[var(--color-violet)]"
+              class="flex-1 accent-[var(--color-violet)] disabled:cursor-not-allowed"
               type="range" min="0" max="100" step="5"
               value={strictness}
-              oninput={(e) => patch({ recommend_strictness: +(e.currentTarget as HTMLInputElement).value })}
+              disabled={autoTune}
+              oninput={(e) => { patch({ recommend_strictness: +(e.currentTarget as HTMLInputElement).value }); scheduleRecommend(); }}
             />
             <span class="num text-xs font-semibold text-[var(--color-violet)] whitespace-nowrap">严格</span>
-            <span class="num w-24 text-right text-xs font-bold text-[var(--color-amber)]">{strictnessLabel(strictness)} {strictness}%</span>
+            <span class="num w-24 text-right text-xs font-bold text-[var(--color-amber)]">{strictnessLabel(strictness)} {strictness}%{#if applying} ⟳{/if}</span>
           </div>
           <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
-            越严格→门槛越高（需求人数更多、free 窗口更长、体积带更窄、每轮更少）：<b>质量更高但数量更少</b>。改后点「应用推荐」生效。
+            越严格→门槛越高（需求人数更多、free 窗口更长、体积带更窄、每轮更少）：<b>质量更高但数量更少</b>。
+            {#if autoTune}<span class="text-[var(--color-amber)]">自动调节中：此处为当前档位（只读）。</span>{:else}改后自动重生成规则生效（无需手动应用）。{/if}
           </p>
         </Field>
 
-        <div class="grid gap-3 sm:grid-cols-[1fr_auto]">
-          <Field label="加种配额：刷上行 ⟷ 刷魔力">
-            <div class="flex items-center gap-3">
-              <span class="num text-xs font-semibold text-[var(--color-teal)] whitespace-nowrap">上行 {uploadShare}%</span>
-              <input
-                class="flex-1 accent-[var(--color-amber)]"
-                type="range" min="0" max="100" step="5"
-                value={uploadShare}
-                oninput={(e) => patch({ upload_share: +(e.currentTarget as HTMLInputElement).value })}
-              />
-              <span class="num text-xs font-semibold text-[var(--color-violet)] whitespace-nowrap">魔力 {100 - uploadShare}%</span>
-            </div>
-            <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
-              每轮加种按此比例分给两类；各类用各自规则筛选、各自评分择优。
-              {#if uploadShare === 0}<span class="text-[var(--color-warn)]">（0% 上行 = 禁用刷上行：不加上行种、回收也不看上行价值）</span>
-              {:else if uploadShare === 100}<span class="text-[var(--color-warn)]">（0% 魔力 = 禁用刷魔力：不加魔力种、回收也不看魔力价值）</span>{/if}
-            </p>
-          </Field>
-          <div class="flex items-end">
-            <button class="btn btn-primary btn-sm w-full" onclick={applyRecommend} disabled={applying}>{applying ? '生成中…' : '✨ 应用推荐'}</button>
+        <Field label="上行占比配额：刷上行 ⟷ 刷魔力">
+          <div class="flex items-center gap-3" class:opacity-60={autoTune}>
+            <span class="num text-xs font-semibold text-[var(--color-teal)] whitespace-nowrap">上行 {uploadShare}%</span>
+            <input
+              class="flex-1 accent-[var(--color-amber)] disabled:cursor-not-allowed"
+              type="range" min="0" max="100" step="5"
+              value={uploadShare}
+              disabled={autoTune}
+              oninput={(e) => patch({ upload_share: +(e.currentTarget as HTMLInputElement).value })}
+            />
+            <span class="num text-xs font-semibold text-[var(--color-violet)] whitespace-nowrap">魔力 {100 - uploadShare}%</span>
           </div>
-        </div>
-        <p class="-mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">上传带宽在应用推荐时<b>自动读自下载器的全局上传限速</b>（无需手填）；下载器未设限速则按默认值估算。</p>
+          <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
+            每轮加种按此比例分给两类；各类用各自规则筛选、各自评分择优。
+            {#if autoTune}<span class="text-[var(--color-amber)]">自动调节中：此处为后端自适应当前档位（只读）；关闭自动调节可手动拖动。</span>
+            {:else if uploadShare === 0}<span class="text-[var(--color-warn)]">（0% 上行 = 禁用刷上行：不加上行种、回收也不看上行价值）</span>
+            {:else if uploadShare === 100}<span class="text-[var(--color-warn)]">（0% 魔力 = 禁用刷魔力：不加魔力种、回收也不看魔力价值）</span>{/if}
+          </p>
+        </Field>
+        <p class="-mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">规则改动自动保存（约 5s 合并提交）；上传带宽自动读自下载器全局上传限速，无需手填。</p>
 
-        {#if recNote}
+        {#if recNote && !autoTune}
           <div class="rounded-lg border px-3.5 py-2.5 text-[0.78rem] leading-relaxed" style="border-color:rgba(157,124,240,0.4);background:rgba(157,124,240,0.06);color:var(--color-ink-dim);">
-            <b class="text-[var(--color-violet)]">推荐已应用：</b>{recNote}
+            <b class="text-[var(--color-violet)]">已生成规则：</b>{recNote}
           </div>
         {/if}
 
@@ -490,6 +587,27 @@
         </button>
       </section>
 
+
+      <!-- 回收（计划 + 保留规则；各下载器的回收策略/容量在下方下载器卡片里编辑，不在此重复）-->
+      <section class="hairline space-y-4 pt-6">
+        <h4 class="num text-xs font-bold uppercase tracking-wider text-[var(--color-amber)]">回收</h4>
+        <div class="grid gap-5 lg:grid-cols-2">
+          <div class="space-y-2">
+            <span class="lbl">回收计划 reclaim_cron</span>
+            <CronPreset value={account.reclaim_cron} inheritedExpr={siteType?.reclaim_cron ?? null} onchange={(v) => patch({ reclaim_cron: v })} />
+          </div>
+          <div class="space-y-2">
+            <span class="lbl">保留规则 retention_rules</span>
+            <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3">
+              <div class="text-xs text-[var(--color-ink-faint)]">
+                当前 <b class="text-[var(--color-ink)]">{account.retention_rules.rules.length}</b> 条保留规则（命中=回收时保住）。
+              </div>
+              <button class="btn btn-ghost btn-xs shrink-0" onclick={() => { ruleTab = 'retention'; advancedOpen = true; }}>编辑规则</button>
+            </div>
+          </div>
+        </div>
+        <p class="text-[0.7rem] text-[var(--color-ink-faint)]">各下载器的回收策略、容量上限、清槽外僵尸等在下方「下载器」卡片中编辑。</p>
+      </section>
 
       <!-- downloaders -->
       <section class="hairline space-y-4 pt-6">
@@ -615,6 +733,37 @@
 <!-- 试运行结果（弹窗）-->
 <Modal open={dryOpen} title="试运行结果" size="lg" onclose={() => { dryOpen = false; dryResult = null; dryError = null; }}>
   <DryRunPanel result={dryResult} loading={dryLoading} error={dryError} />
+</Modal>
+
+<!-- 账号级模拟运行测试结果（详细决策日志） -->
+<Modal open={scanDryOpen} title="模拟运行结果（未实际执行）" size="xl" onclose={() => (scanDryOpen = false)}>
+  <div class="space-y-3">
+    <p class="text-sm">
+      本轮模拟<strong class="text-[var(--color-amber)]">本应加种 {scanDryAdded} 个</strong>（仅预览，未实际下载/删除）。
+      下方为本账号本次扫描的完整决策过程（搜索→准入→选种→加种/换出/跳过及原因）。
+    </p>
+    {#if scanDryReport.length === 0}
+      <div class="panel-flat px-4 py-6 text-center text-sm text-[var(--color-ink-faint)]">本次未产生决策日志（可能未到搜索条件或账号未连接）。</div>
+    {:else}
+      <div class="hairline-y num max-h-[60vh] space-y-1 overflow-y-auto rounded bg-[var(--color-void)]/40 p-3 text-xs leading-relaxed">
+        {#each scanDryReport as ev (ev.ts + ev.msg)}
+          <div class="flex gap-2">
+            <span
+              class="shrink-0 font-semibold"
+              class:text-[var(--color-danger)]={ev.level === 'error'}
+              class:text-[var(--color-warn)]={ev.level === 'warn'}
+              class:text-[var(--color-ink-faint)]={ev.level !== 'error' && ev.level !== 'warn'}
+            >{ev.level === 'error' ? '✕' : ev.level === 'warn' ? '⚠' : '·'}</span>
+            <span class="text-[var(--color-ink-dim)]">{stripAcct(ev.msg)}</span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+  {#snippet footer()}
+    <button class="btn btn-ghost" onclick={() => (scanDryOpen = false)}>关闭</button>
+    <button class="btn btn-primary" onclick={runDryTest} disabled={dryTesting}>{dryTesting ? '重跑中…' : '重新模拟'}</button>
+  {/snippet}
 </Modal>
 
 <!-- import rules -->

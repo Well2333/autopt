@@ -1,25 +1,22 @@
 <script lang="ts">
   import type { NotifyEventSchema, NotifyEventRule, NotifyChannel, Severity } from '../lib/types';
   import Toggle from './Toggle.svelte';
+  import CronPreset from './CronPreset.svelte';
+
+  const SUMMARY_CRON_DEFAULT = '0 0 */6 * * *';
 
   interface Props {
     events: NotifyEventSchema[];
     rules: Record<string, NotifyEventRule>;
     channels: NotifyChannel[];
     onchange: (eventId: string, rule: NotifyEventRule) => void;
-    /** 定期摘要间隔（秒）——仅 summary 事件行使用。 */
-    summaryIntervalSecs?: number;
-    onSummaryInterval?: (secs: number) => void;
+    /** 定期摘要推送计划（6 段 cron）——仅 summary 事件行使用。 */
+    summaryCron?: string;
+    onSummaryCron?: (cron: string) => void;
   }
-  let { events, rules, channels, onchange, summaryIntervalSecs = 0, onSummaryInterval }: Props = $props();
+  let { events, rules, channels, onchange, summaryCron = SUMMARY_CRON_DEFAULT, onSummaryCron }: Props = $props();
 
   const evMap = $derived(new Map(events.map((e) => [e.id, e])));
-  // summary 间隔的友好输入
-  const sumHours = $derived(Math.floor((summaryIntervalSecs || 0) / 3600));
-  const sumMins = $derived(Math.floor(((summaryIntervalSecs || 0) % 3600) / 60));
-  function applySummaryInterval(h: number, m: number) {
-    onSummaryInterval?.(Math.max(0, Math.round((h || 0) * 3600 + (m || 0) * 60)));
-  }
 
   const severityOpts: { v: Severity; l: string }[] = [
     { v: 'info', l: '信息' },
@@ -101,17 +98,14 @@
         </div>
       </div>
 
-      <!-- summary interval (仅定期摘要事件) -->
+      <!-- summary cron (仅定期摘要事件) -->
       {#if ev.id === 'summary' && r.enabled}
         <div class="mt-3 border-t border-[var(--color-line-soft)] pt-3">
-          <div class="lbl">推送间隔</div>
-          <div class="mt-1 flex items-center gap-2">
-            <input class="field !w-20" type="number" min="0" step="1" value={sumHours} oninput={(e) => applySummaryInterval(+(e.currentTarget as HTMLInputElement).value, sumMins)} />
-            <span class="text-xs text-[var(--color-ink-faint)]">时</span>
-            <input class="field !w-20" type="number" min="0" max="59" step="1" value={sumMins} oninput={(e) => applySummaryInterval(sumHours, +(e.currentTarget as HTMLInputElement).value)} />
-            <span class="text-xs text-[var(--color-ink-faint)]">分</span>
+          <div class="lbl">推送计划 summary_cron</div>
+          <div class="mt-1.5">
+            <CronPreset value={summaryCron} inheritable={false} onchange={(v) => onSummaryCron?.(v ?? SUMMARY_CRON_DEFAULT)} />
           </div>
-          <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">每隔多久推送一次概况；0 时 0 分则不推送。</p>
+          <p class="mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">按计划推送一次概况。</p>
         </div>
       {/if}
 

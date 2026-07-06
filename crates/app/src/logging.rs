@@ -1,5 +1,9 @@
 //! 文件日志：`tracing` → logroller（本地时区每日轮转 + xz 压缩 + 留存）+ stdout。
 //!
+//! 文件名采用 logroller 0.1.12 的 strftime 模板 `%Y-%m-%d.log`（issue #19）：活跃文件即
+//! `2026-07-01.log`，次日滚动为 `2026-07-02.log`、旧文件压成 `2026-07-01.log.xz`，
+//! 文件名按日期升序天然可排序（取代旧的 `autopt.log.2026-07-01` 后缀式命名）。
+//!
 //! 应用内所有 `state.log()` 与 `tracing::*` 统一经此落盘并广播给 WebUI 实时流。
 
 use crate::config::LoggingConfig;
@@ -16,7 +20,8 @@ pub fn init(data_dir: &Path, cfg: &LoggingConfig) -> anyhow::Result<WorkerGuard>
     let dir = data_dir.join("logs");
     std::fs::create_dir_all(&dir).ok();
 
-    let mut builder = LogRollerBuilder::new(dir.as_path(), Path::new("autopt.log"))
+    // `%Y-%m-%d.log` 模板 → 活跃文件直接为「日期.log」（logroller 0.1.12，#19）。
+    let mut builder = LogRollerBuilder::new(dir.as_path(), Path::new("%Y-%m-%d.log"))
         .rotation(Rotation::AgeBased(RotationAge::Daily))
         .time_zone(parse_tz(&cfg.timezone))
         .max_keep_files(cfg.keep_files.max(1));

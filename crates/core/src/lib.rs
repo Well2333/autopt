@@ -2,8 +2,15 @@
 //!
 //! 本 crate 不做任何 I/O，便于单元测试（CLAUDE.md §8）。
 
+pub mod adaptive;
 pub mod admission;
+pub mod bandwidth;
+pub mod deadseed;
+pub mod file_opt;
+pub mod free_window;
+pub mod magic;
 pub mod model;
+pub mod paid_protection;
 pub mod relative_admission;
 pub mod rules;
 pub mod scope;

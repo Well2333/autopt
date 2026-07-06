@@ -21,13 +21,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rhai = { version = "1.19", features = ["sync"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
-aes-gcm = "0.10"
 rand = "0.8"
 rust-embed = { version = "8", features = ["mime-guess"] }
-toml = "0.8"
 serde_yml = "0.0.12"
 mime_guess = "2"
-logroller = { version = "0.1", features = ["xz"] }
+# 0.1.12 起支持 age-based 轮转的 strftime 模板文件名(#19)，实现「YYYY-MM-DD.log」样式；
+# 本环境 crates.io 索引不可达，故 vendor 0.1.12 源码为本地 path 依赖（依赖集与 0.1.11 完全一致，离线可编）。
+# 网络恢复后可改回 `logroller = { version = "0.1.12", features = ["xz"] }` 并删除 vendor 目录。
+logroller = { path = "vendor/logroller-0.1.12", features = ["xz"] }
 tracing-appender = "0.2"
 semver = "1"
 self-replace = "1"

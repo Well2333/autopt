@@ -1,7 +1,7 @@
 # 一级规范：autopt 选种 / 评分 / 准入算法（as-is）
 
-> 单一事实源（CLAUDE.md §1）。本文描述 autopt **当前**的选种全链路：m-team 魔力公式反推、评分
-> （`scoring.rs`）、组合反馈式动态准入（`relative_admission.rs`）、推荐向导模板（`recommend.rs`）、调参
+> 单一事实源（CLAUDE.md §1）。本文描述 autopt **当前**的选种全链路：站点魔力模型的消费契约（§1，
+> 站点无关）、评分（`scoring.rs`）、组合反馈式动态准入（`relative_admission.rs`）、推荐向导模板（`recommend.rs`）、调参
 > （`tuning.rs`）、配额拆分与运行态门控（上行饱和 / 50 槽 / free 窗口）、以及回收的双维度双排行选删。
 > 整体架构见 [`architecture.md`](./architecture.md)；数据分级刷新见 [`refresh-tiers.md`](./refresh-tiers.md)。
 > 合并并取代 `specs/2026-06-27-downloader-refresh-tiers.md` 与
@@ -17,31 +17,42 @@
 二者矛盾：追上传要热种（人多→你边际份额低）；追魔力要冷门大种（没实时流量）。autopt 在二者间权衡，并把
 **添加与回收解耦**（添加按分类配额选谁加；回收只看种子**当前实时价值**，不看它当初按什么加进来）。
 
-## 1. 反推的 m-team 魔力公式（官方 wiki 确证）
+## 1. 站点魔力模型的消费契约（站点无关）
 
-每小时做种魔力：`B = 50·(2/π)·arctan(A/L)·(1+P/100)`，常数 `L=300, T0=4周, N0=7`：
-- 基础池 `A = Σ_{前50} f_time(T)·S·f_rare(N)`，其中 `f_time = 1−10^(−T/T0)`、
-  `f_rare = 1 + √2·10^(−(N−1)/(N0−1))`。**基础做种只计前 50 个种子**。
-- 官方独立池（无 50 限、体积超线性）`P = √(Σ_{官方} f_time·f_rare·S^1.5)`（%）。
+autopt **不内建任何具体站点的魔力公式**。每个站点提供一个「做种魔力模型」，autopt 只从中消费少数
+**站点无关的排序键**，供评分（§2）与准入（§4）使用；具体某站点如何标定这些键，是站点适配层与
+`docs/sites/<站点>/` 的职责，不属于本规范。
 
-**排序/准入的关键化简**：`arctan` 与外层 `√` 都是**全局共同因子，在「谁更值得」排序里约掉** →
-准入/排序只用内层键：
-- 基础魔力键 `a = S · rarity(N)`（`scoring::base_bonus_contribution`）。
-- 官方魔力键 `q = S^1.5 · rarity(N)`（`scoring::official_bonus_contribution`，非官方=0）。
-- 时间因子 `f_time` 对长期做种 ≈1，暂略（待 ManagedView 加 age 字段后精确化）。
+autopt 消费的抽象量：
 
-稀缺因子 `rarity(seeders) = 1 + √2·10^(−(N−1)/6)`（`scoring::rarity`）：独种(N=1)≈2.414 最大，7 人≈1.14，
-13+ 趋于下限 1。来源见 `docs/sites/mteam.md` §B。
+- **基础魔力键 `a`**（`scoring::base_bonus_contribution`）：单个种子的基础做种贡献，随**体积**与
+  **稀缺度**（做种人越少越高）递增。多数站点对基础做种设**名额上限**（如「只计贡献最高的前 N 个」），
+  触发 §5.4 的饱和逻辑。
+- **官方（特权池）加成**（`scoring::official_multiplier` / `estimate_bonus_rate` 的官方部分）：站点对
+  「官方/特权」种子的额外加成，通常**不占基础名额上限**、更值得长期保留。
+- **稀缺度 `rarity(seeders)`**：通用「冷门加成」概念——独种加成最大、做种人越多越趋近下限 1；具体函数
+  形式（指数、常数）由**站点标定**。
+- **时间/种龄因子**：新种贡献偏低、长期做种趋于饱和（≈1）的通用概念；具体半衰参数由站点标定，长期做种
+  可近似略去。
+
+**为何只用单种内层键**：站点的每小时总魔力通常是「各单种贡献之和」再经一个**全局单调变换**（如饱和
+函数、平方根包络）。这类外层变换对所有在管种子是**共同因子，在「谁更值得」的相对排序里约掉**，故准入/
+排序只需比较单种内层键，无需在 autopt 里复现站点的完整总量公式。
+
+> **具体某站点（如 m-team）的魔力总公式、全部常量（饱和/时间/做种人数参数、稀缺指数、官方加成量级、
+> N 个基础做种上限等）与标定，见 [`docs/sites/mteam/README.md` §B](../sites/mteam/README.md#b-做种魔力魔力值公式与选种策略)。**
+> 本规范只描述 autopt 如何**消费**任一站点的魔力模型，可用 m-team 作举例，但不把某站点的公式当作全局规范本身。
 
 ## 2. 评分（`crates/core/src/scoring.rs`，精排）
 
-### 2.1 候选评分 `candidate_score(mv, w, base_saturated)`
+### 2.1 候选评分 `candidate_score(mv, w)`
 扫描时给候选打「优秀度」分，越高越值得下。三分量按账号 `Objective` 权重 `ScoringWeights` 综合：
 - **上传预期** `predicted_upload_value`（见 §2.3）。
-- **魔力贡献**：`(base + official)/BONUS_NORM`，`base = S·rarity`、`official = OFFICIAL_K·S^1.5·rarity`
-  （`bonus_parts`）。`base_saturated=true`（账号同站做种≥50）时非官方基础项乘 `SATURATED_BASE_FACTOR=0.25`
-  折扣——此时再加非官方种几乎不增基础魔力，价值转向官方加成与上传量。`BONUS_NORM=120`、`OFFICIAL_K=0.5`
-  为归一/加权魔法常数（待数据定标后精确化）。
+- **魔力贡献**：单种魔力估值 `estimate_bonus_rate`（= 基础魔力键 `a` × 时间因子 × 官方乘子）归一到与
+  上传/免费可比的尺度（除以 `BONUS_NORM`）。官方种带**有界溢价乘子** `official_multiplier = 1+OFFICIAL_PREMIUM`
+  （体积对魔力线性，非超线性独立池）。`BONUS_NORM`/`OFFICIAL_PREMIUM` 是 autopt 自身的评分归一/加权常数
+  （在 `scoring.rs`，待数据定标）。**「基础做种仅前 N 计」不在评分里拍平**，而由准入侧 `admit_bonus`
+  强制（§4，官方 bypass）——此时再加低价值非官方种挤不进基础名额，价值自然转向官方加成与上传量。
 - **免费分** `free_credit`：`0.6 + 0.4·sat(free_remaining, 24h)`（仅 free 种），free 窗口越长越高。
 - 复用 `w_sat` 抑制「无人下载」的种（leechers=0 时按 `sat(seeders,50)` 惩罚）。
 
@@ -83,7 +94,7 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
   - 规则 B「已证明热门」：`is_free && free_remaining > up_free_h && completed ≥ C && size_gb ≤ up_size`
     （C 随严格度 30→600；不加竞争比，因此刻 leechers 可能少）。
 - **刷魔力**（一条）：`is_free && free_remaining > bn_free_h && size_gb ≤ bn_size`。体积下限/稀有度上限
-  **删掉**——大+冷门自然 `a=S·rarity` 高，由动态准入挤进前 50 体现。
+  **删掉**——大+冷门自然基础魔力键 `a` 高，由动态准入挤进前 50 体现。
 - `up_size`/`bn_size` 按容量比派生并夹范围；`max_add_per_cycle` 按**下行带宽**派生（加种=要下载，受下行
   约束；上行另有独立饱和门控），再受严格度削减。
 
@@ -93,7 +104,7 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 （基础贡献降序池 `base_pool_desc`、占 50 槽的非托管做种数 `nonmanaged_seeds`、在管预测上行价值
 `up_predicted`）。严格度 + `RecommendTuning` 派生 `RelParams`：
 
-- **刷魔力 `admit_bonus`**：候选基础贡献 `a=S·rarity` 须挤进在管基础池前 `bonus_rank_target` 名
+- **刷魔力 `admit_bonus`**：候选基础魔力键 `a`（§1）须挤进在管基础池前 `bonus_rank_target` 名
   （满槽看第 N 名门槛 ×(1+margin)；未满槽任何正贡献放行；**官方种走独立无上限池直接放行**；非托管做种数
   占据池底名额、抬高门槛；非托管占满目标名次则非官方候选无位可进）。
 - **刷上行 `admit_upload`**：候选 `predicted_upload_value` 须超过持仓预测价值的 `up_quantile` 分位
@@ -107,9 +118,24 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 把每轮 `max_add` 按「上行:魔力」比例拆两类（`AccountConfig::quota_split`，四舍五入）。各类在自己配额内按
 自己权重评分择优。**某档归 0 即禁用该类**：禁用其准入规则（不加该类），并在回收里剔除该维度（§6）。
 
-### 5.2 添加分类
-对每个候选：仅匹配 `upload_rules`→刷上行；仅匹配 `bonus_rules`→刷魔力；**同时匹配→刷魔力**；都不匹配→
-不准入。分类**仅用于添加阶段，不持久化绑定种子**。
+### 5.2 添加分类（`classify_kind`）
+对每个候选：仅匹配 `upload_rules`→刷上行；仅匹配 `bonus_rules`→刷魔力；**同时匹配→上行优先**（种子按
+上传价值轮替，下载不被 50 槽准入卡住）；都不匹配→不准入。分类**仅用于添加阶段，不持久化绑定种子**。
+**全站限免例外**：`fw_active && official && bn_ok` → 强制判**刷魔力**——限免期一切免费、付费门控无关，目标
+是把官方大种经 `weight_bias` 路由进 `bonus_only` 大盘下载器囤起来供后续刷魔力；否则官方命中上行规则会被塞进
+`prefer_upload` 下载器、大盘白留（见 [`free_window.rs`](../../crates/core/src/free_window.rs)）。
+
+### 5.2.1 全站限免窗口（`free_window`，用户设定时间）
+`site_types[].free_window` 由**用户设定 unix 时间窗**决定是否生效（零误判、零额外 API）。**按站点类型独立**：
+限免是**单个站点**的事件（m-team 开限免不代表别站也开），故该配置落在**站点类型级**（与 `scan_cron`/
+`include_adult` 同层），绝不能放 `global` 根——否则加了多个平台会被一起误判限免。scan/dashboard/monitor
+三处都按账号所属站点类型 `cfg.site_type(&acct.kind).free_window` 独立取窗口。窗口内：搜索发现更激进
+（多翻 `discover_pages` 页大体积 + 一页最冷门）；策略叠加 `apply_override`（权重向 MaxBonus 拉 `bonus_pull`、
+放宽严格度、压低上行配额 `share_cap` 把名额让给魔力、加大 `add_mult/add_cap`、放宽 free 下载门控 `relax_fit`）。
+配合 §5.2 的官方→Bonus 路由，实现「限免囤官方大种」。**向后兼容**：旧配置里的 `global.free_window` 在
+`load_config` 里由 `migrate_legacy_free_window` 抢救、复制到全部站点类型并告警（否则 serde 会静默丢弃）。
+限免期下载可行性统一走 §5.5 的全局字节预算 + 需求感知实测吞吐（`apply_override` 传剩余秒 `deadline_secs`，
+临期 taper 加大 free 放行同时不超预算）。
 
 ### 5.3 上行饱和门控（对刷上行候选）
 某下载器「接受」刷上行候选需：容量可放下 **且** 平滑上行 `up_ema < upload_saturation_pct × up_limit`
@@ -117,13 +143,31 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 `upload_potential ≥ HIGH_UPLOAD_POTENTIAL(0.5)` 的**极高价值种破例**（无视饱和）。刷魔力候选不受影响。
 
 ### 5.4 50 槽门控（对刷魔力候选）
-账号同站做种总数（托管 + 非托管，非托管保守按非官方计名额）≥ 50 即 `base_saturated`，基础做种魔力饱和。
-此时**挡净新增的非官方刷魔力候选**（`official` 破例，无 50 上限超线性）；占满后靠以旧换新（trade-up）用
-更优魔力种换掉更劣的，名额保持 ~50。
+基础做种上限（m-team 为前 50，见 sites/mteam §B）由**准入侧** `admit_bonus` 强制、而非评分里的饱和折扣：
+账号同站做种总数（托管 + 非托管，非托管保守按非官方计名额）挤满目标名次后，非官方刷魔力候选须严格更优
+才准入（`official` 破例，走独立无上限池）；名额占满后靠以旧换新（trade-up）用更优魔力种换掉更劣的，名额保持 ~50。
 
-### 5.5 free 窗口下载可行性 `free_window_fits`
-有限期 free 种须有较大把握在剩余 free 时间内下完，否则跳过（避免下到一半 free 过期、已下部分计入下载量
-浪费）。悲观假设下载带宽在 `competitors+1` 个种子间均分、留 30% 安全余量。
+### 5.5 有限期 free 下载可行性：全局字节预算 + 需求感知实测吞吐（`core/bandwidth.rs`）
+
+有限期/限免 free 种须有较大把握在剩余 free 时间内下完，否则跳过（避免下到一半 free 过期、已下部分计入
+下载量浪费，或临期堆一堆下不完的僵尸）。**判据 = 全局字节预算**（替代旧「每种独立公平份额 ÷ 竞争人头 ×
+多个 <1 因子连乘」的过悲观模型——低带宽 + 数十竞争者时会把大种全拒）：
+
+`已承诺剩余字节(在下 + 本轮已加) + 本种 ≤ 有效下行速率 × 剩余秒 × 余量(0.8)`
+
+- **有效下行速率 = 需求感知实测封顶**（`bandwidth::effective_dl_rate`）：`if committed ≥ 名义限速×60s
+  { min(名义限速, 近1h实测下行EMA) } else { 名义限速 }`。`committed`（在途未下完字节）作快/慢盒判别：
+  空闲快盒 committed≈0 → 用名义限速不误伤（「下得快所以没在下」）；有 backlog 却跑不快的盒 → 按实测封顶
+  （「下不动所以没在下」）。**病根修复**：旧逻辑直接用配置 `dl_limit` 当带宽，对「限速远高于真实吞吐」的盒
+  （网络/连接预算受限的 NAS）高估容量几十~上百倍 → 限免期猛加一堆下不完。数据源 = `DlCache.dl_ema_disp`
+  最长档（1h，见 refresh-tiers）。
+- **轻量 seeder 先验**：>20GiB 且做种 <5 且非刚发布 → 跳过（挑能快下完的）。
+- **临期收尾（monitor）**：距窗口结束按 `remaining_at` 判「明显下不完」（剩余/下速 > 窗口剩余×1.5、进度<90%）
+  → 停载（限速≈1B/s + THROTTLED）腾带宽给下得完的；**窗口内绝不删**（删了释放字节预算→同种被 scan 重新加回）；
+  窗口结束由「过期 free 转 full → 付费规则2 删低进度」自愈（见 §5.7）。
+- **吞吐饥饿告警**（`bandwidth::is_throughput_starved`，边沿触发/每小时一次/重启安全）：某盒 backlog 大但近 1h
+  实测 < 名义 1/10 → 告警。**最常见成因是该盒种子数超出其连接预算（qBit max_connec）、下载种抢不到做种者
+  连接**（并非网络故障）；建议提高 max_connec / 启用下载队列限并发 / 减少常驻种子。
 
 ### 5.6 空间放置与以旧换新（`alloc.rs` + `plan_placement`）
 1. `alloc::select`：在「不删旧种即可放下」者中选 `weight−填充率` 最大者。
@@ -132,6 +176,23 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 3. 仍放不下且**候选上传潜力 ≥ HIGH_UPLOAD_POTENTIAL** → `try_burst_evict`：删尽更劣旧种后剩余部分借用
    `extra_buffer_bytes` 突发缓存先收下（每轮仅给最优的一个新种），之后回收继续清理至 cap 内。普通种宁可
    不收，不浪费稀缺突发空间。
+
+### 5.7 付费种下载量/分享率保护（规则1-4，纯逻辑 `core/paid_protection.rs`）
+
+付费种（非免费，下载消耗下载量）会压低分享率 `ratio=U/D`（U/D=账号累计上传/下载，来自站点 profile UserStats）。
+四条规则（用户定，多智能体设计评审）：
+
+- **规则1 加种投影门控**：加付费种前算投影 `U/(D + PAID_ADD_SAFETY_FACTOR(2.0)×(本种 + 已在管未下完付费剩余))`，
+  `< min_ratio` 则不加。scan 逐候选累加（每加一付费种收紧下一个预算）。`paid_add_allowed()`。
+- **规则2 暂停付费种生命周期**（monitor，`decide_paused_paid`）：进度 `< 0.5` → 删止损（受 `MAX_AUTO_DELETE_PER_CYCLE=5` 封顶）；
+  `≥ 0.5` 且 `U ≥ D+剩余`（下完分享率仍 ≥1）→ 解限续下（即便当前 ratio<min_ratio）；否则维持停载，交回收（§6 的
+  `select_reclaim`/`select_slot_prune` 按魔力评分）删/留，上传增长后下轮可转续下。两阈值刻意不同：加种门用 `min_ratio`、
+  续下门用硬 `CONTINUE_RATIO_FLOOR=1.0`。
+- **规则3 全局闸**：存在被暂停付费种（`is_paused_paid`=非免费+THROTTLED+未下完）→ 本轮 `paid_ok=false` 禁一切付费加种；清理后自解除。
+- **规则4 免费强下**：仍在免费期的种永不停载、走 DLFORCE 强制下载（`need_download_pause` 只在 free 到期停免费种；加种门只挡非免费）。
+- **过期免费转档兜底**：monitor 改档时，无新鲜站点缓存确认的**已到期免费**（`dlrate_free_<过期ts>`/过期 `free_until`）
+  保守改判 `dlrate_full` → 进入付费生命周期（免除"过期免费·停载"永久卡死）。
+- **限免期自洽**：monitor 计 `fw_active`（本站点 free_window）；窗口内**永不判免费到期、不转 full**（全站免费=一切皆免），免费种照常强制下载；窗口结束恢复。
 
 ## 6. 回收：双维度实时价值 + 双排行取低移除（`scoring::select_reclaim`）
 
@@ -148,6 +209,60 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 **某档归 0 例外**：`use_upload`/`use_bonus` 关掉对应维度，仅按另一维度排序移除（与 §5.1 一致）。
 `reclaim_eligible` 守卫：protected 永不回收、未满足 HnR 不回收（除非 allow_break_hnr）。
 
+### 6.1 账号级 50 槽感知（软坍缩，`regular_slot_cutoff` / `slot_bonus_multiplier`）
+
+非官方魔力**仅前 50 计**（官方 bypass、独立无上限），排在 51+ 名的非官方产**零魔力**。原 `bonus_value`
+用每GB魔力率、对 50 槽无感知——槽外种每GB分照样高、被当高价值保护，导致非官方无限堆积。现把「账号级
+50 槽名次」注入回收价值：
+
+- `regular_slot_cutoff(views, 50, nonmanaged)`：对**非官方**在管种按基础魔力键 `a`（`base_bonus_contribution`，§1）
+  降序，可见槽 `visible = 50 − nonmanaged`，返回第 `visible` 名之值（槽未满→0=不坍缩；非托管占满→+∞=全坍缩）。
+  **与准入侧 `admit_bonus` 的 `base_pool_desc[visible-1]` 同源**，闭合「准入↔回收」环——能被准入进槽的回收
+  侧认它有魔力，挤不进的视其魔力为 0。cutoff 用**全账号**在管+非托管一起算（50 槽是账号级，非按下载器）。
+- `slot_bonus_multiplier(mv, cutoff)` [floor,1]：官方恒 1；`ratio = base_bonus_contribution/cutoff`，≥1→1、
+  ≤`SLOT_COLLAPSE_RATIO`(0.7)→`OUT_OF_SLOT_BONUS_FLOOR`(0)、之间线性（**软过渡**抗第 49/50 名边界抖动）。
+- 回收价值改用 `bonus_value_slotted` / `value_per_gb_slotted`（魔力项 × 乘子）：`select_reclaim` 末参
+  `bonus_cutoff`（=0 完全回归旧行为）、`plan_placement` 的 victim 过滤/排序均用槽感知价值。
+
+### 6.2 清「槽外零魔力零上传僵尸」（`select_slot_prune`，含 passive、不依赖容量压力）
+
+`passive` 下载器（如 bonus_only 大盘）空闲时 `select_reclaim`/`plan_placement` 都不触发，槽外僵尸永不清。故
+新增**独立清理 pass**：`select_slot_prune` 选「非官方 && 可回收 && 槽感知乘子已坍缩到 floor（明显槽外零魔力）
+&& `upload_value < ZOMBIE_UPLOAD_KEEP`(0.10，**在传的一律保住=保上行**) && 做种时长 ≥ `ZOMBIE_PROTECT_RECENT_SECS`
+(6h，只给新种证明能上传的短暂窗口——非官方槽外零魔力种几小时跑不出上传即轮替)」，按(上行升, 体积降)删
+（最死最大者先删，腾空间最快），每下载器每轮封顶 `PRUNE_CAP_PER_CYCLE`(15)。注：官方新囤另有 3d churn 免死
+（`HOARD_PROTECT_RECENT_SECS`，仅 `plan_placement` 中保护官方 victim，与非官方僵尸 recency 分开）。
+`reclaim_account` 重构为账号级两遍：Pass1 聚合所有下载器在管 + 算账号级 cutoff；Pass2 逐下载器 =
+空间压力(仅 active) ∪ 清僵尸(**含 passive**，受下载器开关 `prune_out_of_slot_regulars`，默认开)。
+
+### 6.3 连接集中度次级 tie-break（`concentration_value`，任务：省连接/抗排队）
+
+每GB魔力相同时，1 个大种 = 1 组 peer 连接，N 个小种 = N 组连接 + N 个队列槽。故 `plan_placement` 的 victim
+排序主键 = 槽感知每GB价值（升序），**次键 = `CONC_RECLAIM_WEIGHT`(0.05)·`concentration_value = sat(size,40GB)`**：
+仅在近似相等时决定（大种键更高→更晚被换出=同等价值优先保大种），权重远小于典型 value_per_gb、**绝不翻转真实
+价值差**（高上传小种仍胜出）。删除维度（`select_reclaim`/清僵尸）保持体积降序（腾空间最快，僵尸零价值不给大者免死）。
+
+### 6.4 冷种换热种：上传盒的广度保持轮替（`select_cold_rotation`）
+
+**上行满速靠「广度」**：上传速率 = 各活跃上传连接的 per-peer 速率之和 → **同时有 leecher 的种越多、上传连接
+越多、越可能喂满上行**。故上传盒（`preference=PreferUpload`）的策略核心是「装满高上传潜力的种、并保持广度」。
+
+- **触发（swap-driven，绝不缩广度）**：仅当 `preference=PreferUpload` **且接近装满**才执行；**有空位时绝不删
+  冷种**——冷种可能稍后回暖，删了反而缩小可服务池、损广度；有空位应靠 scan 继续**加**热种填满（fill）而非删（trim）。
+  「接近装满」两条任一：
+  1. **字节**：托管字节 ≥ capacity_cap × 0.85。
+  2. **种子数**：种子总数（含非托管）+ 2 ≥ 该下载器 **active 上限**。autopt 默认按字节管理，但 qBit 有自己的
+     队列上限（`queueing_enabled` + `max_active_torrents`/`max_active_uploads` 取更紧者），种子数一旦逼近它，
+     再加只会排队不做种。此上限**从下载器实时读**（`Downloader::active_torrent_limit`，qBit 读 `/app/preferences`；
+     非 qBit 后端 default None 降级），**不做配置字段**——它是 qBit 的权威设置，抄进 config 会漂移（架构 §2.1
+     单一事实源）。**仅上传盒读取/用它**；魔力盒靠多持种赚魔力，种子数从不作为其删种理由。
+- **选删（`select_cold_rotation`）**：删「当前无人下 `leechers==0` + 几乎不产上传 `upload_value < 0.10` +
+  做种 ≥ 24h（`COLD_ROTATE_PROTECT_RECENT_SECS`）」的冷种，**即便仍在 50 魔力槽内**（上传盒优先上行而非
+  死抱有魔力却没人下的种）。较 §6.2 清僵尸多要求 `leechers==0`（更强「无需求」证据）、去掉「槽外」要求
+  （也清槽内冷种）。官方 / 未满 H&R / 受保护 / 新种(<24h) 一律排除；按(上行升, 体积降)排序，每轮每盒封顶 5。
+- **与 §6.2 区别**：清僵尸(§6.2)治 bonus 大盘的「槽外零魔力零上传」堆积（不依赖容量、含 passive）；冷种换热种(§6.4)
+  治**上传盒**的「有魔力但当前没人下」占位（依赖容量压力、仅 active、仅 PreferUpload）。二者删除集去重。
+
 ## 7. 选种预算调参（`crates/core/src/tuning.rs`）
 
 `RecommendTuning` 集中存放过去散落的魔法数字（每轮加种数、模板硬约束、动态准入名次/分位/裕度），每字段
@@ -157,6 +272,6 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 
 ## 8. 不变量 / 安全
 
-- m-team API Key 不外泄、不过量调用；**非托管同站种子绝不动**（不删/不计空间，但计 50 槽与魔力）。
+- 站点 API 凭据（如 m-team API Key）不外泄、不过量调用；**非托管同站种子绝不动**（不删/不计空间，但计 50 槽与魔力）。
 - 回收始终受保护标签 + H&R 约束（§6）。
 - 评分/准入信号「不确定如何加权」的一律只进本地观测、不硬编（云端调参已弃）。

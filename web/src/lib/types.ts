@@ -6,7 +6,7 @@
 
 // ===== shared enums =====
 export type ScopeMode = 'by_tag' | 'by_path' | 'by_tag_and_path' | 'off';
-export type DownloaderKind = 'qbittorrent' | 'transmission';
+export type DownloaderKind = 'qbittorrent';
 
 export interface ManagementScope {
   mode: ScopeMode;
@@ -104,11 +104,31 @@ export interface DownloaderCfg {
   extra_buffer_bytes: number;
   /** 回收策略（始终启用其一）：passive=仅被动以旧换新；active=主动(含被动)。 */
   reclaim_strategy: ReclaimStrategy;
+  /** 路由偏好（纯路由，不拒收）：均衡/偏好上行/偏好魔力。仅在多下载器时影响新种优先分配到谁。 */
+  preference: DownloaderPreference;
+  /** 收种硬过滤：both=两类都收；upload_only=仅收刷上行种；bonus_only=仅收刷魔力种（硬拒收另一类）。默认 both。 */
+  accepts: Accepts;
   paused_on_add: boolean;
+  /** 魔力保活：强制做种魔力最高的 N 个低上传种(绕过队列),0=关闭。 */
+  force_seed_top_n: number;
+  /** 每个被强制做种种子的上传限速(B/s),0=不限。 */
+  force_seed_upload_limit_bps: number;
+  /** 按文件可用性优化下载(仅 qBit):off=关；reorder=rarest-first 重排(默认,对魔力种安全)；
+   *  reorder_and_deselect=额外对无魔力前途的上行种关高可用文件(仅无 H&R 站)。 */
+  file_optimize?: FileOptimize;
+  /** 回收时(含被动、不依赖容量压力)自动清理「排在非官方魔力前 50 名之外且长期零上传」的僵尸种。默认开。 */
+  prune_out_of_slot_regulars: boolean;
   enabled: boolean;
 }
 
+export type FileOptimize = 'off' | 'reorder' | 'reorder_and_deselect';
+
 export type ReclaimStrategy = 'passive' | 'active';
+
+export type DownloaderPreference = 'balanced' | 'prefer_upload' | 'prefer_bonus';
+
+/** 收种硬过滤：both=两类都收；upload_only=仅上行；bonus_only=仅魔力。 */
+export type Accepts = 'both' | 'upload_only' | 'bonus_only';
 
 // ===== Config: Account (the core 养号 unit) =====
 export interface AccountCfg {
@@ -132,17 +152,25 @@ export interface AccountCfg {
 
   // HnR — null = inherit site-type default
   min_seed_secs: number | null;
-  target_ratio: number | null;
+  /** 达标分享率（H&R 满足门槛）；null = 继承站点默认 hnr_target_ratio。 */
+  hnr_target_ratio: number | null;
   allow_break_hnr: boolean;
+  /** 是否允许下载非免费种（消耗下载量）。默认 false，需用户显式开启。 */
+  allow_paid_download: boolean;
+  /** 保护分享率下限（账号级、无站点默认）：账号分享率跌破即暂停全部非免费下载（保留上传）。0 = 不设下限。默认 0。 */
+  paid_min_ratio: number;
 
-  /** 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。 */
+  /** 加种配额：上行类占比 %（0–100，余下为魔力类）。默认 50；0=硬禁上行；100=硬禁魔力。
+   *  auto_tune 开启时由后端自适应实时驱动，此值仅作手动模式下的配额。 */
   upload_share: number;
   /** 推荐向导筛选严格度 0–100（0=宽松/量多，100=严格/质量高）。 */
   recommend_strictness: number;
+  /** 养号偏好「自动调节」：开启则由浮动自适应实时调严格度/配额（滑条只读显示档位）。默认开。 */
+  auto_tune: boolean;
   max_add_per_cycle: number;
   enabled: boolean;
-  /** 是否下载成人区；null=继承站点类型默认（默认关）。 */
-  include_adult?: boolean | null;
+  /** 是否下载成人区（账号级、无站点默认）。默认 false。 */
+  include_adult: boolean;
 
   downloaders: DownloaderCfg[];
 }
@@ -157,6 +185,10 @@ export interface SiteTypeCfg {
   hnr_min_seed_secs: number;
   hnr_target_ratio: number;
   use_proxy: boolean;
+  /** 仪表盘「同站做种」括号明细模板（占位符 {managed_official} 等）。 */
+  seed_count_template?: string;
+  /** 全站限免窗口（**按站点类型独立**：限免是单个站点的事件，多站点各有各的窗口）。 */
+  free_window?: FreeWindowCfg;
 }
 
 // ===== Config: Global =====
@@ -205,7 +237,8 @@ export interface NotifyConfig {
   enabled: boolean;
   channels: NotifyChannel[];
   events: Record<string, NotifyEventRule>;
-  summary_interval_secs: number;
+  /** 定期摘要推送计划（6 段 cron）。默认每 6 小时。 */
+  summary_cron: string;
 }
 
 export interface RefreshConfig {
@@ -215,6 +248,9 @@ export interface RefreshConfig {
   site_secs: number;
   ema_window_secs: number;
   upload_saturation_pct: number;
+  dashboard_speed_windows_secs: number[];
+  /** 账号资料（做种魔力/分享率等）刷新计划（6 段 cron）。默认每 5 分钟。 */
+  profile_cron: string;
 }
 
 /** 选种/推荐「预算」调参（运行期可改、无需重编译）。默认值=历史硬编码值。
@@ -250,6 +286,8 @@ export interface RecommendTuning {
 /** 实验功能 · 本地观测：逐小时把在管种快照写入独立 data/observations.db，离线分析调参用。 */
 export interface ObservationConfig {
   enabled: boolean;
+  /** 快照采样计划（6 段 cron）。默认每小时。 */
+  sample_cron: string;
 }
 
 /** 日志输出配置。 */
@@ -270,6 +308,8 @@ export interface LoggingConfig {
 export interface UpdateConfig {
   /** 启动/定期自动检查新版本。 */
   auto_check: boolean;
+  /** 自动检查计划（6 段 cron）。默认每 6 小时。 */
+  check_cron: string;
 }
 
 export interface GlobalConfig {
@@ -285,6 +325,25 @@ export interface GlobalConfig {
   logging?: LoggingConfig;
   /** 更新配置。 */
   update?: UpdateConfig;
+}
+
+/** 一个 free 时间窗（unix 秒，[start,end)）。 */
+export interface FreeTimeRange {
+  start: number;
+  end: number;
+}
+
+/** 全站限免配置。UI 编辑 enabled + windows（+发现页数）；其余激进常量原样往返、真实窗口期联调。 */
+export interface FreeWindowCfg {
+  enabled: boolean;
+  windows: FreeTimeRange[];
+  discover_pages?: number;
+  bonus_pull?: number;
+  strictness_mult?: number;
+  strictness_floor?: number;
+  share_cap?: number;
+  add_mult?: number;
+  add_cap?: number;
 }
 
 // ===== Top-level config =====
@@ -311,6 +370,9 @@ export interface DashboardDownloader {
   capacity_cap: number | null;
   weight: number;
   reclaim_strategy: ReclaimStrategy;
+  /** 多档平滑下/上行均速（字节/秒），与 dashboard.speed_windows_secs 一一对应。 */
+  avg_dl: number[];
+  avg_up: number[];
 }
 
 export interface DashboardTaskTiming {
@@ -329,9 +391,28 @@ export interface DashboardAccount {
   nonmanaged_same_site?: number;
   /** 站点基础做种魔力计数上限（m-team=50）。 */
   seed_cap?: number;
+  /** 官方/非官方拆分计数（托管 + 非托管同站）。 */
+  seed_counts?: {
+    managed_official: number;
+    managed_regular: number;
+    nonmanaged_official: number;
+    nonmanaged_regular: number;
+  };
+  /** 「同站做种」括号内明细的显示模板（按站点类型可配置，占位符见后端）。 */
+  seed_count_template?: string;
   downloaders: DashboardDownloader[];
   scan: DashboardTaskTiming;
   reclaim: DashboardTaskTiming;
+  /** 「浮动自适应」当前档位（开启自动调节时存在）；供滑条实时回显。 */
+  adaptive?: AdaptiveSnapshot | null;
+}
+
+/** 自动调节(浮动自适应)实时档位快照。 */
+export interface AdaptiveSnapshot {
+  kappa: number;
+  upload_share: number;
+  strictness: number;
+  up_util: number | null;
 }
 
 export interface Dashboard {
@@ -343,6 +424,8 @@ export interface Dashboard {
   deleted_total?: number;
   /** 本地长期观测样本累计条数（用于后续数据分析/调参）。 */
   obs_total?: number;
+  /** 下载器卡片各档均速的平滑窗口（秒，与 avg_dl/avg_up 一一对应）。 */
+  speed_windows_secs?: number[];
 }
 
 // ===== Torrents =====
@@ -373,6 +456,8 @@ export interface ManagedView {
   detail_url?: string | null;
   hnr_satisfied: boolean;
   protected: boolean;
+  official?: boolean;
+  /** site_extra.tags: autopt 折扣档/来源/状态标签，供筛选。 */
   site_extra: Record<string, unknown>;
 }
 

@@ -27,3 +27,6 @@ node_modules/
 
 # 用户拖入的临时截图
 *_d.png
+
+# 其他
+temp/

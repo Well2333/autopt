@@ -90,6 +90,11 @@ pub async fn apply(state: &AppState) -> anyhow::Result<()> {
     assets::download(state, &url, &tmp)
         .await
         .context("下载更新失败")?;
+    // 完整性校验：替换运行中二进制前确认下载产物确为可执行文件（防 CDN 返回错误页/截断包把自身刷成砖）。
+    if let Err(e) = validate_binary(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).context("更新文件校验未通过，已放弃替换");
+    }
     // 原地替换（Windows 由 self-replace 处理"替换运行中 exe"的改名技巧）。
     self_replace::self_replace(&tmp).context("替换可执行文件失败")?;
     let _ = std::fs::remove_file(&tmp);
@@ -105,25 +110,54 @@ pub async fn apply(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 后台周期检测（每 6 小时，且 auto_check 开启时）。
+/// 替换前校验下载产物确为可执行文件：体积合理 + 文件头魔数匹配（ELF/PE/Mach-O）。
+/// 不是加密校验(需发布侧提供 checksum)，但能挡住最常见的「CDN 返回 HTML 错误页 / 截断包」导致刷砖。
+fn validate_binary(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    let len = std::fs::metadata(path)?.len();
+    // 真实 autopt 二进制为数 MB；远小于此多半是错误响应或截断。
+    if len < 1_000_000 {
+        anyhow::bail!("更新文件过小（{len} 字节），疑似下载错误或非二进制响应");
+    }
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)?.read_exact(&mut magic)?;
+    let is_exec = magic == [0x7f, b'E', b'L', b'F']        // ELF (Linux)
+        || magic[..2] == [b'M', b'Z']                       // PE (Windows)
+        || magic == [0xcf, 0xfa, 0xed, 0xfe]                // Mach-O 64 LE (macOS)
+        || magic == [0xfe, 0xed, 0xfa, 0xcf];               // Mach-O 64 BE
+    if !is_exec {
+        anyhow::bail!("更新文件头非可执行格式（{magic:02x?}），疑似错误响应");
+    }
+    Ok(())
+}
+
+/// 后台周期检测（cron 驱动，默认每 6 小时；仅 auto_check 开启时）。（G1：定时任务一律 cron。）
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
-            if state.config.read().await.global.update.auto_check {
-                let s = check(&state).await;
-                if s.available {
-                    state.log(
-                        "info",
-                        format!(
-                            "发现新版本 v{}（当前 v{}）",
-                            s.latest.clone().unwrap_or_default(),
-                            s.current
-                        ),
-                    );
+            let cron = {
+                let g = &state.config.read().await.global.update;
+                g.auto_check.then(|| g.check_cron.clone())
+            };
+            match cron {
+                Some(expr) if crate::cronutil::is_valid(&expr) => {
+                    let s = check(&state).await;
+                    if s.available {
+                        state.log(
+                            "info",
+                            format!(
+                                "发现新版本 v{}（当前 v{}）",
+                                s.latest.clone().unwrap_or_default(),
+                                s.current
+                            ),
+                        );
+                    }
+                    *state.update_status.write().await = s;
+                    tokio::time::sleep(crate::cronutil::sleep_dur(&expr, crate::util::now_secs(), 6 * 3600)).await;
                 }
-                *state.update_status.write().await = s;
+                // 关闭 / cron 非法：低频轮询等待开启。
+                _ => tokio::time::sleep(std::time::Duration::from_secs(600)).await,
             }
-            tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
         }
     });
 }

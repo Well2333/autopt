@@ -100,10 +100,10 @@ pub async fn current_telegram_conn(state: &AppState) -> Option<TgConn> {
         if ch.enabled && ch.kind == "telegram" {
             let token = ch
                 .settings
-                .get("token_enc")
+                .get("token")
                 .and_then(|v| v.as_str())
-                .map(|e| state.crypto.open(e).unwrap_or_default())
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .to_string();
             if token.is_empty() {
                 continue;
             }

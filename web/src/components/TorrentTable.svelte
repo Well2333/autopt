@@ -26,7 +26,7 @@
         </tr>
       </thead>
       <tbody>
-        {#each items as t (t.info_hash)}
+        {#each items as t (t.account_id + ":" + t.downloader_id + ":" + t.info_hash)}
           {@const sm = stateMeta(t.state)}
           {@const b = busy.has(t.info_hash)}
           <tr class="group border-b border-[var(--color-line-soft)] transition-colors last:border-0 hover:bg-[var(--color-panel-2)]/50" class:opacity-50={b}>
@@ -71,7 +71,7 @@
 
 <!-- ===== mobile cards ===== -->
 <div class="flex flex-col gap-3 md:hidden">
-  {#each items as t (t.info_hash)}
+  {#each items as t (t.account_id + ":" + t.downloader_id + ":" + t.info_hash)}
     {@const sm = stateMeta(t.state)}
     {@const b = busy.has(t.info_hash)}
     <div class="panel-flat p-4" class:opacity-50={b}>
