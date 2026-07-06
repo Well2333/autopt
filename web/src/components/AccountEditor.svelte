@@ -521,6 +521,11 @@
                 <p class="mt-1.5 text-[0.7rem] text-[var(--color-warn)]">⚠ 强烈建议设置一个下限（如 1.0），否则非免费下载可能拖垮分享率而不受保护。</p>
               {/if}
             </div>
+            <div class="hairline mt-3 pt-3">
+              <Field label="上传冗余下限 (GiB)" hint="paid_min_surplus_gb · 账号累计上传须超出累计下载此值以上才允许付费下载——分享率之外的绝对量安全垫（高分享率但基数小的账号经不起大付费种冲击）。0 = 不启用。">
+                <input class="field num" type="number" min="0" step="10" value={account.paid_min_surplus_gb ?? 100} oninput={(e) => patch({ paid_min_surplus_gb: +(e.currentTarget as HTMLInputElement).value })} />
+              </Field>
+            </div>
           {/if}
         </div>
       </section>

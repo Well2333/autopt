@@ -161,6 +161,8 @@ export interface AccountCfg {
   allow_paid_download: boolean;
   /** 保护分享率下限（账号级、无站点默认）：账号分享率跌破即暂停全部非免费下载（保留上传）。0 = 不设下限。默认 0。 */
   paid_min_ratio: number;
+  /** 付费下载的上传冗余下限(GiB)：U-D 须严格大于此值才允许付费下载。0=不启用。默认 100。 */
+  paid_min_surplus_gb: number;
 
   /** 加种配额：上行类占比 %（0–100，余下为魔力类）。默认 50；0=硬禁上行；100=硬禁魔力。
    *  auto_tune 开启时由后端自适应实时驱动，此值仅作手动模式下的配额。 */

@@ -102,6 +102,11 @@ impl SiteAdapter for MTeamAdapter {
         if let Some(d) = q.discount.as_ref().filter(|s| !s.is_empty()) {
             body["discount"] = serde_json::Value::String(d.clone());
         }
+        // 官方组过滤：m-team 搜索原生支持 teams 过滤（2026-07-06 前端源码+实测确证，字符串数组）。
+        // 官方组 = MTeam(9)/MWeb(44)，与 official 判定(status.team)同源。
+        if q.official_only {
+            body["teams"] = serde_json::json!(["9", "44"]);
+        }
         let url = format!("{}/api/torrent/search", self.base);
         // 限频重试：m-team 对突发请求返回「請求過於頻繁」(code 1)。每轮多区多 pass 共十余次搜索，
         // 仅靠令牌桶间隔仍可能撞上站点滚动窗口——撞上时退避重试（而非让该 pass 直接失败、令整区零候选，

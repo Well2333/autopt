@@ -44,6 +44,31 @@
   限免窗口内浅扫跑激进全集、深挖跳过。两档共用同一函数体（全套门每轮完整跑）。
 - 请求量：576 → 480 搜索/天（−17%），大免费种覆盖 100→300 名。tick jobs 增加 deep_scan。
 
+## G. 深挖 pass 集重设计（core/free_window.rs `search_plans_for`，第二轮）
+- 依据新确证的 API 能力（见 H），废弃初版「FREE·SIZE p1..N + 全站 SEEDERS ASC」，改为每区 6~7 pass：
+  ①官方·最大 official_only+SIZE DESC p1（魔力核心：体积超线性、无 50 槽上限，非免费部分由付费门裁决）；
+  ②官方·最冷门 official_only+SEEDERS ASC p1（rarity 最准挖法，官方几乎不断源）；③需求最热 LEECHERS
+  DESC p1（上传量最佳代理，挖发布已久仍被抢的老热种）；④FREE·SIZE DESC p1..deep_scan_pages(3)；
+  ⑤不限折扣·SIZE DESC p1（**仅 paid_ok 时追加**，关付费不发）。
+- **全站 SEEDERS ASC 废弃原因**：第 1 页几乎全是 0 源死种、被死种预筛全扔，白烧请求。
+- paid_ok 求值移到搜索之前（深挖轮据它决定是否发付费 pass）。
+- 请求量/天（非限免）：浅 384 + 深 6~7×2×12 = 144~168 → 合计 528~552，仍低于拆分前 576。
+
+## H. m-team 搜索 API 新确证能力（2026-07-06 前端源码+最小实测）
+- sortField 全集 CREATED_DATE/SIZE/SEEDERS/**LEECHERS**/NAME/**TIMES_COMPLETED**（无效值明确报错不静默回落）；
+  **teams 过滤** `teams:["9","44"]`（字符串数组）=只返回官方组；discount 支持单档精确匹配。
+- `SearchQuery`/`SearchPlan` 新增 `official_only` 字段，mteam 适配器翻译成 teams，不支持的站点忽略。
+
+## I. 付费下载规则 1.5：上传冗余门（core/paid_protection.rs `paid_surplus_ok`）
+- 账号累计上传−累计下载须**严格大于** `paid_min_surplus_gb`（新**账号级**配置，默认 100 GiB，0=不启用）
+  才允许付费下载。分享率之外的绝对量安全垫——高分享率但基数小的新号经不起大付费种冲击。
+- 加种与监控续下同口径；监控侧 profile 缓存冷（U=D=0）时不据此收紧（防冷启动误停在下付费种）。
+
+## J. RSS 调研结论（不接入，记入站点知识防重复调研）
+- rss.m-team.cc 每 item 仅 guid(=tid)/title/link/description/pubDate/category，无 seeders/leechers/折扣/
+  enclosure；sign 是对全部查询参数的签名（改参数即失效，须回站点重新生成）；teams 过滤搜索 API 也有。
+- 结论：拿到 tid 仍须回 API 补全字段，减负为负；官方组日产仅 ~49 种，15 分钟浅扫已够——**不接入**。
+
 ## 文档同步（本次提交）
 - `docs/guidelines/selection-algorithm.md`：§2.3/2.4 评分公式、§5.3 长期饱和、§5.5 预算/先验/告警、
   新增 §5.8 扫描两档 / §5.9 死种预筛 / §5.10 冷却台账、§6 reclaim_eligible 守卫、§7 tuning 第四组。
@@ -52,3 +77,11 @@
 - `docs/guidelines/refresh-tiers.md`：DlCache 结构与 §5 补 saturated_since 维护、吞吐饥饿三重判据。
 - `docs/sites/mteam/README.md`：限频节补两档扫描日请求预算核算（480/天）。
 - `README.md`：核查无 scan_cron/配置字段样例，无需改。
+
+## 文档同步（第二轮：G–J）
+- `docs/guidelines/selection-algorithm.md`：§5.8 深挖 pass 集按 G 重写（含全站 SEEDERS ASC 废弃说明、
+  paid_ok 前置）、请求预算 480→528~552；§5.7 补规则 1.5 上传冗余门。
+- `docs/sites/mteam/README.md`：新增「搜索排序与过滤能力全集」节（sortField 全集/teams/discount，
+  2026-07-06 确证）；新增「RSS 订阅（已调研，不接入）」节；日请求预算更新为 528~552/天。
+- `docs/guidelines/architecture.md`：配置分层表账号级补付费保护组（`allow_paid_download`/`paid_min_ratio`/
+  `paid_min_surplus_gb`）。

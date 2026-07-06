@@ -169,6 +169,7 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         allow_break_hnr: false,
         allow_paid_download: false,
         paid_min_ratio: 0.0,
+        paid_min_surplus_gb: 100.0,
         upload_share: 50,
         recommend_strictness: 50,
         auto_tune: true,

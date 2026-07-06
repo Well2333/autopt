@@ -313,6 +313,10 @@ pub struct SiteTypeConfig {
     pub free_window: autopt_core::free_window::FreeWindowConsts,
 }
 
+fn default_paid_min_surplus_gb() -> f64 {
+    100.0
+}
+
 fn default_deep_scan_cron() -> String {
     "0 37 */2 * * *".into()
 }
@@ -387,6 +391,10 @@ pub struct AccountConfig {
     /// 非免费种下载（仅 >0 时生效）。默认 0（不设下限）。（原 `min_ratio`。）
     #[serde(default, alias = "min_ratio")]
     pub paid_min_ratio: f64,
+    /// 付费下载的**上传冗余下限**（GiB，规则1.5）：账号累计上传超出累计下载此值以上才允许付费下载。
+    /// 分享率之外的绝对量安全垫（高分享率但基数小的新号经不起一个大付费种冲击）。默认 100。0=不启用。
+    #[serde(default = "default_paid_min_surplus_gb")]
+    pub paid_min_surplus_gb: f64,
     /// 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。
     /// `auto_tune` 开时由浮动自适应 κ 实时驱动（滑条只读显示当前档）；关时为手动值。
     /// 容错反序列化：缺失或显式 `null`（历史遗留值）→ 默认 50。
@@ -902,6 +910,7 @@ mod tests {
             allow_break_hnr: false,
             allow_paid_download: false,
             paid_min_ratio: 0.0,
+            paid_min_surplus_gb: 100.0,
             upload_share: 50,
             recommend_strictness: 50,
             auto_tune: true,
@@ -987,6 +996,7 @@ accounts:
             allow_break_hnr: false,
             allow_paid_download: false,
             paid_min_ratio: 0.0,
+            paid_min_surplus_gb: 100.0,
             upload_share: 50,
             recommend_strictness: 50,
             auto_tune: true,
@@ -1018,6 +1028,7 @@ accounts:
             allow_break_hnr: false,
             allow_paid_download: false,
             paid_min_ratio: 0.0,
+            paid_min_surplus_gb: 100.0,
             upload_share: 50,
             recommend_strictness: 50,
             auto_tune: true,

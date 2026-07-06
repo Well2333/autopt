@@ -99,6 +99,7 @@
             allow_break_hnr: false,
             allow_paid_download: false,
             paid_min_ratio: 0,
+            paid_min_surplus_gb: 100,
             upload_share: uploadShare,
             recommend_strictness: strictness,
             auto_tune: true,

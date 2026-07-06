@@ -17,11 +17,24 @@
 
 | 方法 | 路径 | 用途 | 关键字段 |
 |------|------|------|---------|
-| POST | `/api/torrent/search` | 搜索/列表 | body: `mode`、`categories[]`、`keyword`、`pageNumber`、`pageSize`、`sortField`(`CREATED_DATE`/`SIZE`)、`sortDirection`(`DESC`/`ASC`)。返回 `data.data[]` + `data.total` |
+| POST | `/api/torrent/search` | 搜索/列表 | body: `mode`、`categories[]`、`keyword`、`pageNumber`、`pageSize`、`sortField`、`sortDirection`、`discount`、`teams[]`。返回 `data.data[]` + `data.total`。排序/过滤能力全集见下节 |
 | POST | `/api/torrent/genDlToken` | 取 `.torrent` 下载直链 | form `id=<种子ID>`，返回 `data` 为带签名 URL |
 | POST | `/api/member/profile` | 用户统计 | `data.memberCount.{uploaded,downloaded,bonus}` |
 
 成功 `code` 为 `"0"`/`0`；否则 `message` 含错误原因。
+
+### 搜索排序与过滤能力全集（2026-07-06 官方前端源码 + 最小实测确证）
+
+此前项目只用过 `CREATED_DATE`/`SIZE`/`SEEDERS`；以下为确证的完整能力，是深挖 pass 集重设计
+（guidelines/selection-algorithm §5.8）的依据：
+
+- **`sortField` 全集**：`CREATED_DATE` / `SIZE` / `SEEDERS` / `LEECHERS` / `NAME` / `TIMES_COMPLETED`
+  （配 `sortDirection`：`ASC` / `DESC`）。无效值**明确报错、不静默回落**——排序传错能立刻在响应里发现，
+  可放心引用新枚举。
+- **`teams` 过滤**：`teams: ["9","44"]`（**字符串**数组）= 只返回官方组种子（MTeam=9 / MWeb=44）。
+  `SearchQuery.official_only`（`crates/site/src/lib.rs`）→ 适配器翻译为该字段（`mteam.rs`）；不支持
+  teams 的站点忽略该标志。这是深挖「官方·最大 / 官方·最冷门」pass 的基础。
+- **`discount` 过滤**：支持单档精确匹配 `NORMAL` / `PERCENT_70` / `PERCENT_50` / `FREE`。
 
 ## 字段映射（→ `TorrentView`）
 
@@ -42,15 +55,29 @@
 
 - **限频**：内置令牌桶（搜索 ~20/min、genDlToken ~30/min）+ 失败退避，避免封 Key。**适量使用**。
 - **日请求预算（两档扫描核算，见 guidelines/selection-algorithm §5.8）**：浅扫每 15 分钟 2 pass × 2 区
-  （normal+adult）= 96 轮 × 4 = 384 搜索/天；深挖每 2h 4 pass × 2 区 = 12 轮 × 8 = 96/天——合计
-  **480 搜索/天**（≈0.33/min，远低于 20/min 桶），较拆分前单档 3 pass 的 576/天**省 17%**，且大免费种
-  覆盖 100→300 名、冷门稀缺 pass 从限免专属变常态。限免窗口内浅扫改跑激进全集、深挖跳过，请求量不变。
+  （normal+adult）= 96 轮 × 4 = 384 搜索/天；深挖每 2h 6 pass（付费门全过时 7）× 2 区 × 12 轮 =
+  144~168/天——合计 **528~552 搜索/天**（≈0.38/min，远低于 20/min 桶），仍低于拆分前单档 3 pass 的
+  576/天，且大免费种覆盖 100→300 名、新增官方组（teams）与需求热度（LEECHERS）两个挖掘维度。
+  限免窗口内浅扫改跑激进全集、深挖跳过，请求量不变。
   genDlToken 只在真加种时消耗；加种被拒也记入 48h「已加台账」，避免同种反复白耗令牌。
 - 列表不直接给 `.torrent`，每个要下的种子需先 `genDlToken`。
 - 列表无 info_hash、也无可靠的「对我是否 H&R」标志：autopt 用下载器实时的做种时长/分享率自行判定 HnR（spec §5）。
 - 时间为东八区，解析时已按 `+08:00` 转 unix。
 - 解析容错：未建模字段塞进 `site_extra`，站点改版不致整体崩溃。
 - tracker 主机 `tracker.m-team.cc` / `m-team.cc`；详情页 `https://kp.m-team.cc/detail/<id>`。
+
+## RSS 订阅（已调研，**不接入**，2026-07-06 结论）
+
+> 留档防止后人重复调研「用 RSS 替代/补充搜索轮询」的想法。
+
+- 端点：`https://rss.m-team.cc/api/rss/fetch?...`，订阅链接在站点「RSS 订阅」页生成。
+- **每个 item 仅含**：`guid`（=tid）、`title`、`link`（detail 页）、`description`、`pubDate`、`category`。
+  **没有** seeders / leechers / 折扣 / enclosure——选种决策需要的字段全缺。
+- **sign 机制**：`sign` 参数是对**全部查询参数**的签名——改任何参数（页大小、分区、teams…）签名即失效，
+  须回站点页面重新生成，无法程序化调整订阅面。
+- 支持 teams（官方组）过滤，但搜索 API 已确证同样支持（见上「搜索排序与过滤能力全集」），RSS 无独占能力。
+- **结论 = 不接入**：RSS 拿到 tid 后仍须回搜索/详情 API 补全选种字段，请求量减负为负；且官方组日产
+  仅 ~49 个种，15 分钟一轮的浅扫已足够接住新种，RSS 的「推送时效」优势没有用武之地。
 
 ---
 

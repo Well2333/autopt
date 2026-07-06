@@ -126,6 +126,19 @@ pub struct SearchPlan {
     pub page: u32,
     /// true=可靠基础 pass（综合区失败应中止本轮）；false=发现 pass（best-effort，失败仅跳过）。
     pub base: bool,
+    /// 只搜官方组（站点适配器翻译，m-team → teams=[9,44]；不支持的站点忽略）。官方种=魔力核心，深挖专属。
+    pub official_only: bool,
+}
+
+/// 便捷构造：默认非官方过滤的发现 pass。
+const fn plan(
+    discount: Option<&'static str>,
+    sort_field: Option<&'static str>,
+    sort_dir: Option<&'static str>,
+    page: u32,
+    base: bool,
+) -> SearchPlan {
+    SearchPlan { discount, sort_field, sort_dir, page, base, official_only: false }
 }
 
 /// 扫描深度档（2026-07 扫描拆分：**上行浅扫高频 · 魔力深挖低频**）。
@@ -145,7 +158,23 @@ pub enum ScanDepth {
 
 /// 按扫描深度规划本轮**每个分区**要发的搜索 pass（纯逻辑）。
 /// `fw_active` 时一律返回限免激进全集（浅扫轮直接跑全集；**深挖轮由调用方跳过**，避免双倍烧限频）。
-pub fn search_plans_for(depth: ScanDepth, fw_active: bool, fw_discover_pages: u32, deep_pages: u32) -> Vec<SearchPlan> {
+/// `allow_paid`：账号允许付费下载且各保护门当前全过——深挖才追加「不限折扣·最大」挖大付费种
+/// （关付费时该 pass 的非免费结果注定全被挡，纯浪费限频预算）。
+///
+/// 深挖 pass 集设计依据（2026-07-06 前端源码+实测确证的 API 能力）：
+/// - 站点魔力公式结论「收益主要来自**大、冷门、官方**的种」→ 官方组专属 pass（teams 过滤）
+///   直击核心：官方大种(体积超线性) + 官方冷门(rarity 高、官方极少断源——比全站 SEEDERS ASC
+///   第 1 页全是 0 源死种被预筛扔掉要准得多)；
+/// - `LEECHERS DESC` 是需求热度的直接排序（上传量最佳代理），挖「发布已久但仍被抢」的老热种
+///   （不在浅扫「最新」里）；
+/// - 全站 `SEEDERS ASC` 第 1 页几乎全是 0 源死种（预筛全扔），已废弃。
+pub fn search_plans_for(
+    depth: ScanDepth,
+    fw_active: bool,
+    fw_discover_pages: u32,
+    deep_pages: u32,
+    allow_paid: bool,
+) -> Vec<SearchPlan> {
     if fw_active {
         return search_plans(true, fw_discover_pages);
     }
@@ -153,17 +182,28 @@ pub fn search_plans_for(depth: ScanDepth, fw_active: bool, fw_discover_pages: u3
         ScanDepth::Full => search_plans(false, fw_discover_pages),
         ScanDepth::Shallow => vec![
             // ①最新(base)——新种 leecher 最多(刷上行)，新免费种/新官方种都在其中，时效敏感。
-            SearchPlan { discount: None, sort_field: Some("CREATED_DATE"), sort_dir: Some("DESC"), page: 1, base: true },
+            plan(None, Some("CREATED_DATE"), Some("DESC"), 1, true),
             // ②默认排序——魔力商城单种免费(mallSingleFree)靠置顶发现，限时短，必须留在高频轮。
-            SearchPlan { discount: None, sort_field: None, sort_dir: None, page: 1, base: false },
+            plan(None, None, None, 1, false),
         ],
         ScanDepth::Deep => {
-            // ③免费·最大 p1..N——大体积免费种(高魔力)覆盖前 N×100 名（原来只看 p1 且每 15 分钟重扫）。
-            let mut plans: Vec<SearchPlan> = (1..=deep_pages.clamp(1, 10))
-                .map(|p| SearchPlan { discount: Some("FREE"), sort_field: Some("SIZE"), sort_dir: Some("DESC"), page: p, base: false })
-                .collect();
-            // ④最冷门——挖稀缺高 rarity 魔力种（原来只有限免窗口才扫，平时也该低频跑）。
-            plans.push(SearchPlan { discount: None, sort_field: Some("SEEDERS"), sort_dir: Some("ASC"), page: 1, base: false });
+            let mut plans: Vec<SearchPlan> = vec![
+                // ③官方·最大——魔力核心（官方体积超线性、无 50 槽上限）。免费的直接收；
+                //   非免费的由付费门裁决（关付费时被挡，不白占 pass 数所以放最前不亏——官方免费也在其中）。
+                SearchPlan { discount: None, sort_field: Some("SIZE"), sort_dir: Some("DESC"), page: 1, base: false, official_only: true },
+                // ④官方·最冷门——稀有价值(rarity)最准的挖法：官方组几乎不断源，避开全站 0 源垃圾页。
+                SearchPlan { discount: None, sort_field: Some("SEEDERS"), sort_dir: Some("ASC"), page: 1, base: false, official_only: true },
+                // ⑤需求最热——LEECHERS DESC 挖「发布已久仍被抢」的老热种（上传价值，浅扫最新覆盖不到）。
+                plan(None, Some("LEECHERS"), Some("DESC"), 1, false),
+            ];
+            // ⑥免费·最大 p1..N——大体积免费种(高魔力)覆盖前 N×100 名。
+            for p in 1..=deep_pages.clamp(1, 10) {
+                plans.push(plan(Some("FREE"), Some("SIZE"), Some("DESC"), p, false));
+            }
+            // ⑦不限折扣·最大——挖全站大付费种（仅付费门全过时值得发这次请求）。
+            if allow_paid {
+                plans.push(plan(None, Some("SIZE"), Some("DESC"), 1, false));
+            }
             plans
         }
     }
@@ -186,15 +226,15 @@ pub fn search_plans(free_active: bool, discover_pages: u32) -> Vec<SearchPlan> {
     // ③免费·最大——大体积站点级免费种(高魔力)，不在「最新」里。
     // (移除原「免费·最新」=与 base 最新重叠；移除「最大·不限折扣」=仅付费下载时有意义、默认关，省限频预算。)
     let mut plans = vec![
-        SearchPlan { discount: None, sort_field: Some("CREATED_DATE"), sort_dir: Some("DESC"), page: 1, base: true },
-        SearchPlan { discount: None, sort_field: None, sort_dir: None, page: 1, base: false },
-        SearchPlan { discount: Some("FREE"), sort_field: Some("SIZE"), sort_dir: Some("DESC"), page: 1, base: false },
+        plan(None, Some("CREATED_DATE"), Some("DESC"), 1, true),
+        plan(None, None, None, 1, false),
+        plan(Some("FREE"), Some("SIZE"), Some("DESC"), 1, false),
     ];
     if free_active {
         for p in 2..=discover_pages.max(1) {
-            plans.push(SearchPlan { discount: None, sort_field: Some("SIZE"), sort_dir: Some("DESC"), page: p, base: false });
+            plans.push(plan(None, Some("SIZE"), Some("DESC"), p, false));
         }
-        plans.push(SearchPlan { discount: None, sort_field: Some("SEEDERS"), sort_dir: Some("ASC"), page: 1, base: false });
+        plans.push(plan(None, Some("SEEDERS"), Some("ASC"), 1, false));
     }
     plans
 }
@@ -328,24 +368,32 @@ mod tests {
     #[test]
     fn scan_depth_plan_sets() {
         // 浅扫：最新(base) + 默认排序，2 pass；不含 FREE·SIZE。
-        let sh = search_plans_for(ScanDepth::Shallow, false, 6, 3);
+        let sh = search_plans_for(ScanDepth::Shallow, false, 6, 3, false);
         assert_eq!(sh.len(), 2);
         assert!(sh[0].base && sh[0].sort_field == Some("CREATED_DATE"));
         assert!(sh.iter().any(|p| p.sort_field.is_none()), "商城限免发现必须留在浅扫");
         assert!(!sh.iter().any(|p| p.discount == Some("FREE")));
-        // 深挖：FREE·SIZE p1..3 + 冷门 = 4 pass，全部 best-effort（无 base）。
-        let dp = search_plans_for(ScanDepth::Deep, false, 6, 3);
-        assert_eq!(dp.len(), 4);
+        // 深挖（关付费）：官方·最大 + 官方·冷门 + LEECHERS 热度 + FREE·SIZE p1..3 = 6 pass，全 best-effort。
+        let dp = search_plans_for(ScanDepth::Deep, false, 6, 3, false);
+        assert_eq!(dp.len(), 6);
+        assert_eq!(dp.iter().filter(|p| p.official_only).count(), 2, "官方专属 2 pass");
+        assert!(dp.iter().any(|p| p.official_only && p.sort_field == Some("SIZE")));
+        assert!(dp.iter().any(|p| p.official_only && p.sort_field == Some("SEEDERS") && p.sort_dir == Some("ASC")));
+        assert!(dp.iter().any(|p| p.sort_field == Some("LEECHERS") && p.sort_dir == Some("DESC")));
         assert_eq!(dp.iter().filter(|p| p.discount == Some("FREE") && p.sort_field == Some("SIZE")).count(), 3);
-        assert!(dp.iter().any(|p| p.sort_field == Some("SEEDERS") && p.sort_dir == Some("ASC")));
+        assert!(!dp.iter().any(|p| !p.official_only && p.sort_field == Some("SEEDERS")), "全站 SEEDERS ASC(0源垃圾页)已废弃");
         assert!(dp.iter().all(|p| !p.base));
+        // 深挖（开付费）：追加「不限折扣·最大」= 7 pass。
+        let dpp = search_plans_for(ScanDepth::Deep, false, 6, 3, true);
+        assert_eq!(dpp.len(), 7);
+        assert!(dpp.iter().any(|p| p.discount.is_none() && !p.official_only && p.sort_field == Some("SIZE")));
         // 深挖页数夹紧 [1,10]。
-        assert_eq!(search_plans_for(ScanDepth::Deep, false, 6, 0).len(), 2, "0 页→夹到 1 页+冷门");
+        assert_eq!(search_plans_for(ScanDepth::Deep, false, 6, 0, false).len(), 4, "0 页→夹到 1 页 FREE");
         // Full = 历史 3 pass 集。
-        assert_eq!(search_plans_for(ScanDepth::Full, false, 6, 3), search_plans(false, 6));
+        assert_eq!(search_plans_for(ScanDepth::Full, false, 6, 3, false), search_plans(false, 6));
         // 限免窗口：任何深度都返回激进全集（深挖轮由调用方跳过）。
-        assert_eq!(search_plans_for(ScanDepth::Shallow, true, 6, 3), search_plans(true, 6));
-        assert_eq!(search_plans_for(ScanDepth::Deep, true, 6, 3), search_plans(true, 6));
+        assert_eq!(search_plans_for(ScanDepth::Shallow, true, 6, 3, false), search_plans(true, 6));
+        assert_eq!(search_plans_for(ScanDepth::Deep, true, 6, 3, false), search_plans(true, 6));
     }
 
     #[test]

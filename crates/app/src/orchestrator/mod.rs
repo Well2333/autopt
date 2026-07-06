@@ -525,8 +525,50 @@ impl Orchestrator {
             return Ok(0);
         }
         let eff_depth = if depth == ScanDepth::Shallow && !deep_split_on { ScanDepth::Full } else { depth };
+
+        // —— 非免费(付费)下载门控（安全：任何增加下载量的行为都需用户显式开启 + 分享率保护）——
+        // 在**搜索之前**求 paid_ok：深挖轮只有付费门全过才追加「不限折扣·最大」pass（否则纯浪费限频）。
+        // 取账号 profile（含累计上传/下载/分享率）；整份存入缓存供 monitor 读（规则2 用 U/D）。
+        // 付费加种门控 = 总闸 allow_paid_download && 无被暂停付费种(规则3) && 当前分享率≥下限
+        //   && 规则1 投影门(加已在管未下完付费种后，U/(D+2×预期) 仍≥min_ratio)
+        //   && 规则1.5 上传冗余门(U-D > paid_min_surplus_gb，绝对量安全垫)。profile 失败→保守禁付费。
+        let profile = site.profile().await.ok().flatten();
+        let ratio = profile.as_ref().map(|p| p.ratio);
+        if let Some(p) = &profile {
+            self.state.account_ratio.write().await.insert(account_id.to_string(), p.ratio);
+            self.state.account_profile.write().await.insert(account_id.to_string(), p.clone());
+        }
+        let (acct_up, acct_dl) = profile.as_ref().map(|p| (p.uploaded, p.downloaded)).unwrap_or((0, 0));
+        let ratio_ok = acct.paid_min_ratio <= 0.0 || ratio.map(|r| r >= acct.paid_min_ratio).unwrap_or(false);
+        let proj_ok = autopt_core::paid_protection::paid_add_allowed(
+            acct_up, acct_dl, 0, managed_paid_remaining, acct.paid_min_ratio,
+        );
+        let surplus_bytes = (acct.paid_min_surplus_gb.max(0.0) * 1_073_741_824.0) as u64;
+        let surplus_ok = autopt_core::paid_protection::paid_surplus_ok(acct_up, acct_dl, surplus_bytes);
+        let paid_ok = acct.allow_paid_download
+            && profile.is_some()
+            && !has_paused_paid
+            && ratio_ok
+            && surplus_ok
+            && proj_ok;
+        if acct.allow_paid_download && !paid_ok {
+            let reason = if profile.is_none() {
+                "账号资料获取失败".to_string()
+            } else if has_paused_paid {
+                "存在被暂停的付费种（规则3：先清理再加）".to_string()
+            } else if !ratio_ok {
+                format!("当前分享率 {} < 下限 {:.2}", ratio.map(|r| format!("{r:.2}")).unwrap_or_else(|| "未知".into()), acct.paid_min_ratio)
+            } else if !surplus_ok {
+                format!("上传冗余 {:.1}GiB ≤ 下限 {:.0}GiB（规则1.5：冗余不足不开付费）",
+                    acct_up.saturating_sub(acct_dl) as f64 / 1_073_741_824.0, acct.paid_min_surplus_gb)
+            } else {
+                format!("投影分享率 U/(D+2×已在管付费剩余) < 下限 {:.2}", acct.paid_min_ratio)
+            };
+            self.state.log("warn", format!("账号 {} 本轮禁止添加付费种：{reason}", acct.id));
+        }
+
         let plans = autopt_core::free_window::search_plans_for(
-            eff_depth, fw_active, fw_consts.discover_pages, st.deep_scan_pages);
+            eff_depth, fw_active, fw_consts.discover_pages, st.deep_scan_pages, paid_ok);
         let depth_label = match eff_depth {
             _ if fw_active => "限免激进",
             ScanDepth::Shallow => "浅扫",
@@ -548,6 +590,7 @@ impl Orchestrator {
                     sort_field: plan.sort_field.map(|s| s.to_string()),
                     sort_dir: plan.sort_dir.map(|s| s.to_string()),
                     discount: plan.discount.map(|d| d.to_string()),
+                    official_only: plan.official_only,
                     ..Default::default()
                 };
                 match site.search(&q).await {
@@ -650,39 +693,6 @@ impl Orchestrator {
             scoring::regular_slot_cutoff(&managed_flat, magic.regular_slot_cap, nonmanaged_seeds, &magic);
         let tuning = cfg.global.tuning.clamped();
         let rel_params = relative_admission::RelParams::derive(eff_strictness, &tuning);
-
-        // —— 非免费(付费)下载门控（安全：任何增加下载量的行为都需用户显式开启 + 分享率保护）——
-        // 取账号 profile（含累计上传/下载/分享率）；整份存入缓存供 monitor 读（规则2 用 U/D）。
-        // 付费加种门控 = 总闸 allow_paid_download && 无被暂停付费种(规则3) && 当前分享率≥下限
-        //   && 规则1 投影门(加已在管未下完付费种后，U/(D+2×预期) 仍≥min_ratio)。profile 失败→保守禁付费。
-        let profile = site.profile().await.ok().flatten();
-        let ratio = profile.as_ref().map(|p| p.ratio);
-        if let Some(p) = &profile {
-            self.state.account_ratio.write().await.insert(account_id.to_string(), p.ratio);
-            self.state.account_profile.write().await.insert(account_id.to_string(), p.clone());
-        }
-        let (acct_up, acct_dl) = profile.as_ref().map(|p| (p.uploaded, p.downloaded)).unwrap_or((0, 0));
-        let ratio_ok = acct.paid_min_ratio <= 0.0 || ratio.map(|r| r >= acct.paid_min_ratio).unwrap_or(false);
-        let proj_ok = autopt_core::paid_protection::paid_add_allowed(
-            acct_up, acct_dl, 0, managed_paid_remaining, acct.paid_min_ratio,
-        );
-        let paid_ok = acct.allow_paid_download
-            && profile.is_some()
-            && !has_paused_paid
-            && ratio_ok
-            && proj_ok;
-        if acct.allow_paid_download && !paid_ok {
-            let reason = if profile.is_none() {
-                "账号资料获取失败".to_string()
-            } else if has_paused_paid {
-                "存在被暂停的付费种（规则3：先清理再加）".to_string()
-            } else if !ratio_ok {
-                format!("当前分享率 {} < 下限 {:.2}", ratio.map(|r| format!("{r:.2}")).unwrap_or_else(|| "未知".into()), acct.paid_min_ratio)
-            } else {
-                format!("投影分享率 U/(D+2×已在管付费剩余) < 下限 {:.2}", acct.paid_min_ratio)
-            };
-            self.state.log("warn", format!("账号 {} 本轮禁止添加付费种：{reason}", acct.id));
-        }
 
         // 分类：仅匹配上行→上行；仅匹配魔力→魔力；同时匹配→魔力；都不匹配→不准入。
         // 各类用各自权重评分。（分类仅用于添加阶段，不持久化。）
@@ -1474,14 +1484,22 @@ impl Orchestrator {
         let fw_active = site_cfg.as_ref().map(|s| s.free_window.clamped().active_at(now)).unwrap_or(false);
         // 距限免窗口结束剩余秒数（不在窗口内=None）——用于「临期停载下不完的在下种、腾带宽给下得完的」。
         let fw_remaining = site_cfg.as_ref().and_then(|s| s.free_window.clamped().remaining_at(now));
-        // 分享率保护 + 付费下载门控：非免费种仅当 allow_paid_download 且分享率达标才允许继续下载（同 scan 口径）。
+        // 分享率保护 + 付费下载门控：非免费种仅当 allow_paid_download 且分享率达标且上传冗余达标
+        // 才允许继续下载（同 scan 口径，含规则1.5 冗余门）。
         let min_ratio = acct_cfg.as_ref().map(|a| a.paid_min_ratio).unwrap_or(0.0);
         let allow_paid = acct_cfg.as_ref().map(|a| a.allow_paid_download).unwrap_or(false);
         let cur_ratio = self.state.account_ratio.read().await.get(account_id).copied();
-        let paid_ok = allow_paid && (min_ratio <= 0.0 || cur_ratio.map(|r| r >= min_ratio).unwrap_or(false));
         // 规则2 用账号累计上传/下载（读后台 5min 缓存；冷启动为 (0,0)→ U=0 恒不误判可续下，保守）。
         let (acct_up, acct_dl) = self.state.account_profile.read().await.get(account_id)
             .map(|p| (p.uploaded, p.downloaded)).unwrap_or((0, 0));
+        // 冗余门（规则1.5）：profile 缓存冷（U=D=0）时不据此误停在下种——只有拿到真实数据且冗余不足才收紧。
+        let surplus_bytes =
+            (acct_cfg.as_ref().map(|a| a.paid_min_surplus_gb).unwrap_or(100.0).max(0.0) * 1_073_741_824.0) as u64;
+        let surplus_ok = (acct_up == 0 && acct_dl == 0)
+            || autopt_core::paid_protection::paid_surplus_ok(acct_up, acct_dl, surplus_bytes);
+        let paid_ok = allow_paid
+            && (min_ratio <= 0.0 || cur_ratio.map(|r| r >= min_ratio).unwrap_or(false))
+            && surplus_ok;
         // 被移除检测的轮转基准：非可疑做种种按此每分钟抽查 1/N，~N 分钟遍历一遍（有界，不给下载器造成风暴）。
         const REMOVED_SWEEP_BUCKETS: u64 = 15;
         let sweep_now = (now / 60).rem_euclid(REMOVED_SWEEP_BUCKETS as i64) as u64;

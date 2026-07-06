@@ -47,6 +47,16 @@ pub fn paid_add_allowed(
     projected_add_ratio(uploaded, downloaded, new_bytes, managed_paid_remaining) >= min_ratio
 }
 
+/// 规则1.5（用户 2026-07-06 定）：付费下载还须**上传冗余**达标——账号累计上传超出累计下载
+/// `min_surplus_bytes` 以上（默认 100 GiB）才允许开启付费下载。冗余是分享率之外的**绝对量**
+/// 安全垫：分享率高但基数小的新号（U=20G/D=2G，ratio=10）经不起一个大付费种的冲击。
+pub fn paid_surplus_ok(uploaded: u64, downloaded: u64, min_surplus_bytes: u64) -> bool {
+    if min_surplus_bytes == 0 {
+        return true; // 未设冗余门 → 不启用
+    }
+    uploaded.saturating_sub(downloaded) > min_surplus_bytes
+}
+
 /// 是否为「被暂停的付费种」：非免费 且 已被限速停载(THROTTLED) 且 未下完。
 /// `is_paid`/`throttled` 由调用方从原始 DlTorrent 的标签求（ManagedView 不含 tags/progress）。
 pub fn is_paused_paid(is_paid: bool, throttled: bool, progress: f64) -> bool {
@@ -130,6 +140,20 @@ mod tests {
         assert_eq!(decide_paused_paid(0.6, 100 * GB, 150 * GB, 100 * GB), PaidPausedDecision::EvaluateByScore);
         // 边界 progress=0.5(不 <0.5)、剩余 0、U=D → Resume(U≥D)。
         assert_eq!(decide_paused_paid(0.5, 0, 100 * GB, 100 * GB), PaidPausedDecision::Resume);
+    }
+
+    #[test]
+    fn paid_surplus_gate() {
+        // 冗余 = U-D 须 > 门槛（默认 100GiB 由配置传入）。
+        assert!(paid_surplus_ok(300 * GB, 100 * GB, 100 * GB), "冗余 200G > 100G");
+        assert!(!paid_surplus_ok(150 * GB, 100 * GB, 100 * GB), "冗余 50G 不够");
+        assert!(!paid_surplus_ok(200 * GB, 100 * GB, 100 * GB), "恰等于门槛不放行(须严格大于)");
+        // 高分享率但基数小的新号：ratio=10 也过不了冗余门（绝对量安全垫的意义）。
+        assert!(!paid_surplus_ok(20 * GB, 2 * GB, 100 * GB));
+        // D>U 不下溢。
+        assert!(!paid_surplus_ok(10 * GB, 50 * GB, 100 * GB));
+        // 门槛 0 = 未启用 → 恒过。
+        assert!(paid_surplus_ok(0, 0, 0));
     }
 
     #[test]
