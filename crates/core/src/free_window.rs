@@ -128,6 +128,47 @@ pub struct SearchPlan {
     pub base: bool,
 }
 
+/// 扫描深度档（2026-07 扫描拆分：**上行浅扫高频 · 魔力深挖低频**）。
+///
+/// 背景：上行候选只在「最新 free」里、时效敏感须高频；魔力候选（大免费/冷门稀缺）是慢变量、
+/// 每 15 分钟重扫同一页纯属浪费，且非限免期第 2 页以后永远看不到。拆分后总请求量**下降**
+/// （浅扫 2 pass×高频 + 深挖 4+ pass×低频 < 原 3 pass×高频），发现深度反而 ×3。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanDepth {
+    /// 浅扫（scan_cron 高频）：追新 + 商城限免发现，2 pass/区。
+    Shallow,
+    /// 深挖（deep_scan_cron 低频）：翻页大免费种 + 冷门稀缺种。限免窗口内应跳过（浅扫已全覆盖）。
+    Deep,
+    /// 全量（=拆分前的历史 3 pass 集）：手动扫描/dry-run/未启用深挖时用。
+    Full,
+}
+
+/// 按扫描深度规划本轮**每个分区**要发的搜索 pass（纯逻辑）。
+/// `fw_active` 时一律返回限免激进全集（浅扫轮直接跑全集；**深挖轮由调用方跳过**，避免双倍烧限频）。
+pub fn search_plans_for(depth: ScanDepth, fw_active: bool, fw_discover_pages: u32, deep_pages: u32) -> Vec<SearchPlan> {
+    if fw_active {
+        return search_plans(true, fw_discover_pages);
+    }
+    match depth {
+        ScanDepth::Full => search_plans(false, fw_discover_pages),
+        ScanDepth::Shallow => vec![
+            // ①最新(base)——新种 leecher 最多(刷上行)，新免费种/新官方种都在其中，时效敏感。
+            SearchPlan { discount: None, sort_field: Some("CREATED_DATE"), sort_dir: Some("DESC"), page: 1, base: true },
+            // ②默认排序——魔力商城单种免费(mallSingleFree)靠置顶发现，限时短，必须留在高频轮。
+            SearchPlan { discount: None, sort_field: None, sort_dir: None, page: 1, base: false },
+        ],
+        ScanDepth::Deep => {
+            // ③免费·最大 p1..N——大体积免费种(高魔力)覆盖前 N×100 名（原来只看 p1 且每 15 分钟重扫）。
+            let mut plans: Vec<SearchPlan> = (1..=deep_pages.clamp(1, 10))
+                .map(|p| SearchPlan { discount: Some("FREE"), sort_field: Some("SIZE"), sort_dir: Some("DESC"), page: p, base: false })
+                .collect();
+            // ④最冷门——挖稀缺高 rarity 魔力种（原来只有限免窗口才扫，平时也该低频跑）。
+            plans.push(SearchPlan { discount: None, sort_field: Some("SEEDERS"), sort_dir: Some("ASC"), page: 1, base: false });
+            plans
+        }
+    }
+}
+
 /// 规划本轮**每个分区**要发的搜索 pass（纯逻辑）。
 /// 关键：**免费种通常不在「最新/最大」排序里**（站点新种多为非免费），必须用 `discount=FREE` 过滤
 /// 才能检索到（成人区等可有上千个免费种）。故每轮：
@@ -282,6 +323,29 @@ mod tests {
         assert!(p.iter().any(|x| x.sort_field == Some("SEEDERS") && x.sort_dir == Some("ASC")));
         assert!(p.iter().any(|x| x.discount == Some("FREE")));
         assert!(p.iter().any(|x| x.sort_field.is_none()), "默认排序 pass 仍在");
+    }
+
+    #[test]
+    fn scan_depth_plan_sets() {
+        // 浅扫：最新(base) + 默认排序，2 pass；不含 FREE·SIZE。
+        let sh = search_plans_for(ScanDepth::Shallow, false, 6, 3);
+        assert_eq!(sh.len(), 2);
+        assert!(sh[0].base && sh[0].sort_field == Some("CREATED_DATE"));
+        assert!(sh.iter().any(|p| p.sort_field.is_none()), "商城限免发现必须留在浅扫");
+        assert!(!sh.iter().any(|p| p.discount == Some("FREE")));
+        // 深挖：FREE·SIZE p1..3 + 冷门 = 4 pass，全部 best-effort（无 base）。
+        let dp = search_plans_for(ScanDepth::Deep, false, 6, 3);
+        assert_eq!(dp.len(), 4);
+        assert_eq!(dp.iter().filter(|p| p.discount == Some("FREE") && p.sort_field == Some("SIZE")).count(), 3);
+        assert!(dp.iter().any(|p| p.sort_field == Some("SEEDERS") && p.sort_dir == Some("ASC")));
+        assert!(dp.iter().all(|p| !p.base));
+        // 深挖页数夹紧 [1,10]。
+        assert_eq!(search_plans_for(ScanDepth::Deep, false, 6, 0).len(), 2, "0 页→夹到 1 页+冷门");
+        // Full = 历史 3 pass 集。
+        assert_eq!(search_plans_for(ScanDepth::Full, false, 6, 3), search_plans(false, 6));
+        // 限免窗口：任何深度都返回激进全集（深挖轮由调用方跳过）。
+        assert_eq!(search_plans_for(ScanDepth::Shallow, true, 6, 3), search_plans(true, 6));
+        assert_eq!(search_plans_for(ScanDepth::Deep, true, 6, 3), search_plans(true, 6));
     }
 
     #[test]

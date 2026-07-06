@@ -638,7 +638,8 @@ async fn scan_run(State(st): State<AppState>, Query(q): Query<HashMap<String, St
             added += a;
             report.extend(events.into_iter().map(|e| json!({"ts": e.ts, "level": e.level, "msg": e.msg})));
         } else {
-            added += orch.scan_account(id, false).await?;
+            // 手动「立即扫描」用 Full 深度：用户主动触发时应看到/收到全量发现面。
+            added += orch.scan_account(id, false, autopt_core::free_window::ScanDepth::Full).await?;
         }
     }
     Ok(Json(json!({"ok": true, "added": added, "dry_run": dry, "report": report})))

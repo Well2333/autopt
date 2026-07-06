@@ -179,11 +179,25 @@ fn swarm_competition(seeders: u64) -> f64 {
     1.0 / (1.0 + seeders as f64 / 10.0)
 }
 
-/// 「预测口径」上传价值 [0,2)：需求(leechers)÷竞争(seeders)×折扣倍数。
+/// 源可用性因子 [0,1)：`sat(seeders, 2)`——0 源=0、1 源≈0.33、3 源=0.6、5 源≈0.71、20 源≈0.91。
+///
+/// 实证依据（2026-07-06 本机队 3.5 天观测）：**0 完整源阶段上传≈0**（手里没有块可转传，
+/// leechers 再多也传不出）；上行甜点区是「已出现源(≥1，最好 3~20)且 leechers 高」——该组
+/// 24h 上行是 s≤2 组的 ~6 倍。与 `swarm_competition` 相乘后峰值自然落在 s≈3~8（供给已存在、
+/// 竞争仍少），s=0 归零（终结「评分把 0 源当满分」的病根），s=1~2 保留折扣后的中等分
+/// （低-非零 seeders 仍是优质形态，不过狠）。
+fn source_availability(seeders: u64) -> f64 {
+    sat(seeders as f64, 2.0)
+}
+
+/// 「预测口径」上传价值 [0,2)：需求(leechers) × 源可用性(seeders) ÷ 竞争(seeders) × 折扣倍数。
 /// 候选与在管种**同口径**（都只用 seeders/leechers/discount，不用实测 upspeed），
 /// 供「组合反馈式准入」公平比较（冷启动也可用，因不依赖实测产出）。
 pub fn predicted_upload_value(mv: &ManagedView) -> f64 {
-    sat(mv.leechers as f64, 8.0) * swarm_competition(mv.seeders) * mv.discount.upload_multiplier()
+    sat(mv.leechers as f64, 8.0)
+        * source_availability(mv.seeders)
+        * swarm_competition(mv.seeders)
+        * mv.discount.upload_multiplier()
 }
 
 /// 单种「基础魔力贡献」排序键 `a = S · rarity(seeders)`（m-team 官方公式内层项）。
@@ -275,12 +289,14 @@ pub fn reclaim_eligible_guarded(
 pub fn upload_potential(mv: &ManagedView) -> f64 {
     let demand = sat(mv.leechers as f64, 8.0);
     let volume = sat(mv.size_gb, 30.0);
-    demand * mv.discount.upload_multiplier() * volume
+    // 源可用性：0 源的种传不出任何数据（实证），再热再大也没有上传潜力，不配破例/突发空间。
+    demand * source_availability(mv.seeders) * mv.discount.upload_multiplier() * volume
 }
 
 /// 动用「额外缓存容量」收种的上传潜力门槛：低于此值不配占用突发空间。
-/// 0.5 ≈「很热的大体积普通 free（如 ~50GB、100+ 下载者）」或「中等热度的 2xfree 大种」。
-pub const HIGH_UPLOAD_POTENTIAL: f64 = 0.5;
+/// 0.4 ≈「很热的大体积普通 free（如 ~50GB、100+ 下载者、源充足）」或「中等热度的 2xfree 大种」
+/// （原 0.5 按无源可用性因子标定；引入 `source_availability`(s≥8→~0.8) 后同标的等效值 ≈0.4）。
+pub const HIGH_UPLOAD_POTENTIAL: f64 = 0.4;
 
 // ===================== 回收：双维度实时价值 + 双排行取低移除 =====================
 
@@ -560,10 +576,28 @@ pub fn select_reclaim(
     out
 }
 
-/// 是否可作为回收候选（保护 / HnR 守卫）。
+/// 完成后回收免死窗(秒)：**刚下完**的种给 6h 宽限证明上传价值，再谈被换出/清理。
+/// 与 `ZOMBIE_PROTECT_RECENT_SECS` 同族；官方囤种另有 3 天 `HOARD_PROTECT_RECENT_SECS`。
+pub const EVICT_PROTECT_RECENT_SECS: i64 = 21_600; // 6 小时
+
+/// 是否可作为回收候选（保护 / HnR / 下载中 / 新完成 守卫）。所有回收路径（主动回收、清僵尸、
+/// 冷种轮替、被动以旧换新）的共同咽喉。
+///
+/// 下载保护（2026-07 修复「删加死循环」）：
+/// - **仍在活跃下载**（progress<1 且未被 autopt 停载）→ 绝不做 victim。删半成品=白下已下字节
+///   （72h 曾白下 305GiB）；下不动的交死种检测专管，回收永不撕毁进行中的下载。
+/// - **已被停载的未完成种**（THROTTLED/暂停）仍可回收——付费止损与免费到期清理依赖此路径。
+/// - **刚完成**（progress≥1 且做种 < 6h）→ 免死，给新种时间证明上传价值（qBit 对未完成种
+///   seeding_time=0，故此条必须带 progress≥1 前置，否则会把停载种也挡死）。
 pub fn reclaim_eligible(mv: &ManagedView, allow_break_hnr: bool) -> bool {
     if mv.protected {
         return false;
+    }
+    if mv.progress < 1.0 && !mv.download_halted {
+        return false; // 活跃下载中：绝不删半成品
+    }
+    if mv.progress >= 1.0 && mv.seeding_secs < EVICT_PROTECT_RECENT_SECS {
+        return false; // 刚下完：完成宽限
     }
     mv.hnr_satisfied || allow_break_hnr
 }
@@ -607,6 +641,8 @@ mod tests {
             official: false,
             age_secs: 0,
             magic_eligible: true,
+            progress: 1.0,
+            download_halted: false,
             site_extra: BTreeMap::new(),
         }
     }
@@ -614,6 +650,40 @@ mod tests {
     #[test]
     fn objective_default_balanced() {
         assert_eq!(Objective::default(), Objective::Balanced);
+    }
+
+    #[test]
+    fn reclaim_protects_active_download_and_fresh_completion() {
+        // 活跃下载中（未完成、未停载）→ 绝不做 victim（删加死循环修复的核心）。
+        let mut downloading = mv(100.0, 0, 5, 40, true);
+        downloading.progress = 0.3;
+        downloading.download_halted = false;
+        downloading.seeding_secs = 0;
+        assert!(!reclaim_eligible(&downloading, true), "下载中的半成品绝不可回收");
+        // 已停载的未完成种（付费止损/免费到期）→ 仍可回收（否则永久泄漏）。
+        let mut halted = downloading.clone();
+        halted.download_halted = true;
+        assert!(reclaim_eligible(&halted, true), "停载未完成种必须可回收");
+        // 刚完成（<6h）→ 完成宽限免死。
+        let mut fresh_done = mv(100.0, 0, 5, 40, true);
+        fresh_done.seeding_secs = 3600;
+        assert!(!reclaim_eligible(&fresh_done, true));
+        // 完成且过宽限 → 照常可回收。
+        let mut aged_done = mv(100.0, 0, 5, 40, true);
+        aged_done.seeding_secs = EVICT_PROTECT_RECENT_SECS + 1;
+        assert!(reclaim_eligible(&aged_done, true));
+    }
+
+    #[test]
+    fn zero_seeder_candidate_scores_zero_upload() {
+        // 实证修复：0 完整源=传不出任何数据，上传预期与上传潜力都应为 0（终结"0 源满分"）。
+        let no_src = mv(133.0, 0, 0, 39, true);
+        assert_eq!(predicted_upload_value(&no_src), 0.0);
+        assert_eq!(upload_potential(&no_src), 0.0);
+        // 甜点区（s=3~20、高 leechers）应显著高于 s=1。
+        let sweet = mv(50.0, 0, 5, 40, true);
+        let low = mv(50.0, 0, 1, 40, true);
+        assert!(predicted_upload_value(&sweet) > predicted_upload_value(&low));
     }
 
     #[test]

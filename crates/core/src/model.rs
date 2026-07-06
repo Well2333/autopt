@@ -169,7 +169,19 @@ pub struct ManagedView {
     /// 站点眼中非 100% 完整、恒产 0 魔力,回收/槽排名一律按零魔力对待(只靠上行维度计价)。默认 true。
     #[serde(default = "default_true")]
     pub magic_eligible: bool,
+    /// 完成比 0~1。回收侧据此保护「仍在下载中」的种（删半成品=白下已下字节）。默认 1.0=已完成
+    /// （旧数据缺字段时按已完成对待，保持历史回收行为不误保护）。
+    #[serde(default = "default_progress")]
+    pub progress: f64,
+    /// 下载是否已被 autopt 停载（THROTTLED 1B/s 限速 / 暂停）。停载的未完成种**仍可回收**——
+    /// 付费止损（规则2 EvaluateByScore）与免费到期清理依赖回收删它们；仅「活跃下载中」的未完成种免死。
+    #[serde(default)]
+    pub download_halted: bool,
     pub site_extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn default_progress() -> f64 {
+    1.0
 }
 
 fn default_true() -> bool {

@@ -26,7 +26,9 @@ autopt 是**近乎无状态**的编排器，不缓存会过时的运行态：
 - **仅持久化配置（明文 `config.yaml`）+ 可选观测库**；运行态一律不落盘，进程随时可重启/迁移。
   凭据以明文存于 `config.yaml`（由数据目录权限保护，不再加密、无 master.key）；审计走内存。
 - **可丢弃瞬态**：限频令牌、上行 EMA、单轮工作集只在进程内存（重启重建）。分级刷新缓存（见
-  `refresh-tiers.md`）也仅内存。
+  `refresh-tiers.md`）也仅内存。同类还有：**「最近加过/删过」冷却台账**（`state.rs::RecentKind`，防
+  删加死循环，见 selection-algorithm §5.10）与**连续上行饱和起点 `saturated_since`**（`DlCache`，
+  长期饱和只换不进的依据）——均为软保护/软状态，重启丢失只是短暂降级、不产生错误行为。
 
 ### 2.2 完全脱离本机环境
 autopt **不假设**与下载器/种子文件同机：
@@ -48,7 +50,8 @@ GlobalConfig                       // 全局（与具体养种无关）
    refresh(数据分级刷新)、tuning(选种预算调参)
 
 site_types: [ SiteTypeConfig ]     // 全局站点类型，如 "mteam"
-   kind、api_base、默认 scan/reclaim/monitor cron、HnR 默认、use_proxy、include_adult
+   kind、api_base、默认 scan/deep_scan/reclaim/monitor cron、deep_scan_pages、
+   HnR 默认、use_proxy、include_adult
 
 accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
    id、kind、api_key(明文)、cron 覆盖、
@@ -66,9 +69,9 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
 
 | 设置 | 层级 |
 |------|------|
-| 代理+范围、通知、cf 隧道、刷新分级、选种调参 | 全局 `GlobalConfig` |
-| kind、api_base、默认 cron、HnR 默认、use_proxy、include_adult | 站点类型 `SiteTypeConfig` |
-| api_key、cron 覆盖、upload/bonus/retention 规则、HnR 覆盖、upload_share、strictness、max_add、include_adult 覆盖 | 账号 `AccountConfig` |
+| 代理+范围、通知、cf 隧道、刷新分级、选种调参（`tuning`，含在途预算消化视界 `inflight_horizon_hours`） | 全局 `GlobalConfig` |
+| kind、api_base、默认 cron（含深挖 `deep_scan_cron`，默认每 2h、空串=关闭拆分）、`deep_scan_pages`（默认 3）、HnR 默认、use_proxy、include_adult | 站点类型 `SiteTypeConfig` |
+| api_key、cron 覆盖（含 `deep_scan_cron`，null=继承站点类型）、upload/bonus/retention 规则、HnR 覆盖、upload_share、strictness、max_add、include_adult 覆盖 | 账号 `AccountConfig` |
 | 连接、capacity_cap、save_path、category、隔离护栏、weight、extra_buffer、reclaim_strategy、paused_on_add | 下载器 `DownloaderConfig` |
 
 > 配额/评分/规则**绑定账号**（每账号一种养种风格）；空间/路径/容量**绑定下载器**（账号下每个 IP 各自管）。
@@ -107,13 +110,15 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
 
 ## 6. 编排（以账号为中心，`crates/app/src/orchestrator/`）
 
-单 ticker 每 5s 检查各启用账号的 scan/reclaim/monitor cron 是否到点（`tick`），到点触发对应 job：
+单 ticker 每 5s 检查各启用账号的 scan/deep_scan/reclaim/monitor cron 是否到点（`tick`），到点触发对应 job：
 
 1. **ScanJob (`scan_account`)**：搜站点（normal 区，账号开启则加 adult 区）→ 双套规则粗筛并分类（刷上行/
    刷魔力）→ 组合反馈式动态准入（相对持仓择优）→ 评分精排 → 按 `upload_share` 配额取候选 → 加权选下载器
    （`alloc.rs`）+ 上行饱和/50 槽门控 → 必要时被动以旧换新腾位 → genDlToken 加种（打
-   `autopt`/`autopt:<site>`/`autopt:acct:<id>`/`tid:<id>` 标签）。去重靠下载器内 `tid` 标签。算法细节见
-   [`selection-algorithm.md`](./selection-algorithm.md)。
+   `autopt`/`autopt:<site>`/`autopt:acct:<id>`/`tid:<id>` 标签）。去重靠下载器内 `tid` 标签。**扫描分两档
+   cron**：浅扫（`scan_cron`，高频接新种）与深挖（`deep_scan_cron`，低频翻页挖冷门/大免费种；cron 无效
+   或空串则不排班、回退全量），两档走同一 job 函数体、仅搜索面不同。算法细节见
+   [`selection-algorithm.md`](./selection-algorithm.md)（扫描两档见其 §5.8）。
 2. **MonitorJob (`monitor_account`)**：处理有限期 free 的在下载种子——已下完去 `free_until` 标签；free
    临近结束（距到期 ≤ grace）仍未下完则停下载、保留上传、去标签按常规对待。纯凭种子上的 `free_until`
    标签判断，无需观察列表。
@@ -131,7 +136,7 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
 `cron` crate 已具备秒级粒度，故连秒级高频任务也能用 cron 表达，无「cron 粒度不够」的借口）。禁止再用写死
 的 `tokio::time::sleep(固定秒)` 或写死间隔常量来实现周期任务。
 
-- **已合规**：`scan` / `monitor` / `reclaim` —— 单 ticker 每 5s 检查各账号 cron 是否到点。
+- **已合规**：`scan` / `deep_scan` / `monitor` / `reclaim` —— 单 ticker 每 5s 检查各账号 cron 是否到点。
 - **须改造（历史遗留固定间隔，逐项转 cron）**：定期摘要 `notify summary`（现 `summary_interval_secs`）、
   账号 profile 刷新（现硬编码 300s）、观测采样 `observe`（现硬编码 3600s）、更新检测 `update`（现硬编码 6h）。
 - **分级刷新 T1/T2/T3（`cache.rs`）**：本质是高频数据轮询，可保留「间隔秒」表达，但间隔须**可配**且概念上

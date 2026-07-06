@@ -68,6 +68,14 @@
               <div class="space-y-2"><span class="lbl">扫描 scan_cron</span>
                 <CronPreset value={st.scan_cron} inheritable={false} onchange={(v) => onpatch(i, { scan_cron: v ?? st.scan_cron })} />
               </div>
+              <div class="space-y-2"><span class="lbl">深挖扫描 deep_scan_cron</span>
+                <CronPreset value={st.deep_scan_cron} inheritable={false} onchange={(v) => onpatch(i, { deep_scan_cron: v ?? st.deep_scan_cron })} />
+                <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">低频翻页挖大免费/冷门种；清空=关闭拆分（扫描回退全量）。</p>
+              </div>
+              <div class="space-y-2"><span class="lbl">深挖翻页数 deep_scan_pages</span>
+                <input class="field" type="number" min="1" max="10" step="1" value={st.deep_scan_pages} oninput={(e) => onpatch(i, { deep_scan_pages: Math.round(+(e.currentTarget as HTMLInputElement).value) })} />
+                <p class="text-[0.7rem] leading-snug text-[var(--color-ink-faint)]">每次深挖扫描翻的页数（1–10）。</p>
+              </div>
               <div class="space-y-2"><span class="lbl">回收 reclaim_cron</span>
                 <CronPreset value={st.reclaim_cron} inheritable={false} onchange={(v) => onpatch(i, { reclaim_cron: v ?? st.reclaim_cron })} />
               </div>

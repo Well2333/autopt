@@ -2,7 +2,8 @@
 
 > 单一事实源（CLAUDE.md §1）。本文描述 autopt **当前**的选种全链路：站点魔力模型的消费契约（§1，
 > 站点无关）、评分（`scoring.rs`）、组合反馈式动态准入（`relative_admission.rs`）、推荐向导模板（`recommend.rs`）、调参
-> （`tuning.rs`）、配额拆分与运行态门控（上行饱和 / 50 槽 / free 窗口）、以及回收的双维度双排行选删。
+> （`tuning.rs`）、配额拆分与运行态门控（上行饱和 / 50 槽 / free 窗口 / 在途预算 / 死种预筛 / 冷却台账）、
+> 扫描两档结构（浅高频 / 深低频）、以及回收的双维度双排行选删。
 > 整体架构见 [`architecture.md`](./architecture.md)；数据分级刷新见 [`refresh-tiers.md`](./refresh-tiers.md)。
 > 合并并取代 `specs/2026-06-27-downloader-refresh-tiers.md` 与
 > `specs/2026-06-28-adaptive-templates-and-roi.md` 的选种相关内容（云端遥测部分已移除）。
@@ -64,13 +65,22 @@ w_idle·闲置惩罚`。`value_per_gb = value / size_gb` 用于以旧换新的�
 （`plan_placement`）。
 
 ### 2.3 预测口径上传价值 `predicted_upload_value(mv)`
-`sat(leechers, 8) · swarm_competition(seeders) · discount.upload_multiplier()`，其中竞争因子
-`swarm_competition = 1/(1+seeders/10)`（独种=1.0、10 人≈0.5）。候选与在管**同口径**（都只用
-seeders/leechers/discount，不用实测 upspeed），供动态准入公平比较且**冷启动友好**。
+`sat(leechers, 8) · src_avail(seeders) · swarm_competition(seeders) · discount.upload_multiplier()`：
+
+- **源可用性因子 `src_avail = sat(seeders, 2)`**：0 源 = 0 分——没有完整源既下不完也几乎传不出去
+  （2026-07-06 用 3.5 天观测数据实证：0 完整源阶段上传 ≈ 0）。
+- **竞争因子 `swarm_competition = 1/(1+seeders/10)`**（10 人≈0.5）：源越多、你的边际份额越低。
+- 二者相乘使峰值落在 **s≈3~8**，与实证甜点区一致（s=3~20 且 leechers 高的组，24h 上行是 s≤2 组的
+  ~6 倍）。旧公式独种=1.0 最高，会把「抢 0/1 源新种」当最优——实证恰好相反；且晚 15 分钟等源确认
+  的进场代价 <5%，抢跑并无收益。
+
+候选与在管**同口径**（都只用 seeders/leechers/discount，不用实测 upspeed），供动态准入公平比较且
+**冷启动友好**。
 
 ### 2.4 上传潜力 `upload_potential(mv)` 与高潜力门槛
-`sat(leechers,8) · upload_multiplier · sat(size_gb,30)`——又热又大（最好 2xfree）才得高分。常量
-`HIGH_UPLOAD_POTENTIAL = 0.5` 是「动用额外缓存容量收种」与「上行饱和破例」的门槛
+`sat(leechers,8) · sat(seeders,2) · upload_multiplier · sat(size_gb,30)`——又热、又大、**且有源**
+（最好 2xfree）才得高分。常量 `HIGH_UPLOAD_POTENTIAL = 0.4`（随源可用性因子引入由 0.5 同标定下调，
+门槛实际严格度不变）是「动用额外缓存容量收种」与「上行饱和破例」的门槛
 （≈很热的大体积 free 或中等热度 2xfree 大种）。
 
 > 注：`msUp`、外部评分、置顶等「不确定如何加权」的信号**当前只进本地观测采集**，不硬编入评分，靠后续
@@ -140,7 +150,12 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 ### 5.3 上行饱和门控（对刷上行候选）
 某下载器「接受」刷上行候选需：容量可放下 **且** 平滑上行 `up_ema < upload_saturation_pct × up_limit`
 （默认 90%，平滑 EMA 见 `refresh-tiers.md`）。按权重级联逐个下载器尝试，都饱和才放弃。
-`upload_potential ≥ HIGH_UPLOAD_POTENTIAL(0.5)` 的**极高价值种破例**（无视饱和）。刷魔力候选不受影响。
+`upload_potential ≥ HIGH_UPLOAD_POTENTIAL(0.4)` 的**极高价值种破例**（无视饱和）。刷魔力候选不受影响。
+
+**长期饱和只换不进**：`DlCache.saturated_since` 记录各盒**连续**上行饱和的起点（T1 采样时维护，见
+refresh-tiers §5）；账号内**所有**已设上行限速的盒连续饱和 **≥24h** → 取消上述「极高价值破例」，进入
+只换不进。原因：上行管道已长期灌满，破例再塞新种只会稀释现有热种的连接份额，不产生净增上传；等现有
+热种自然衰减、饱和解除后破例自动重开。
 
 ### 5.4 50 槽门控（对刷魔力候选）
 基础做种上限（m-team 为前 50，见 sites/mteam §B）由**准入侧** `admit_bonus` 强制、而非评分里的饱和折扣：
@@ -153,21 +168,35 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 下载量浪费，或临期堆一堆下不完的僵尸）。**判据 = 全局字节预算**（替代旧「每种独立公平份额 ÷ 竞争人头 ×
 多个 <1 因子连乘」的过悲观模型——低带宽 + 数十竞争者时会把大种全拒）：
 
-`已承诺剩余字节(在下 + 本轮已加) + 本种 ≤ 有效下行速率 × 剩余秒 × 余量(0.8)`
+`已承诺剩余字节(在下 + 本轮已加) + 本种 ≤ 有效下行速率 × min(剩余 free 秒, 消化视界) × 余量(0.8)`
+（纯函数 `bandwidth::byte_budget(rate, deadline, horizon)`）
 
+- **消化视界 `tuning.inflight_horizon_hours`**（默认 4h，夹 [1,48]）：预算时间轴的统一上限。**无期限
+  候选（付费/官方、无限期 free）也受视界约束**——旧逻辑对它们完全没有字节门，一轮可无限堆在途；长
+  deadline 候选同样不再按「还有 3 天」透支预算。视界的含义是「几小时内消化得完才准进」——扫描每 15
+  分钟一轮，在途积压没必要也不应该超过几小时的量。
+- **`dl_committed` 只计有源在途**：活跃下载中 `seeders>0 或 availability≥1` 的种才算已承诺需求；无源
+  种的 remaining 另计为 `unsourced`、不算需求——没源根本下不动、不占下行管道，计入会虚高 committed、
+  误挡真正下得动的候选，也会污染吞吐饥饿判定（见下）。
 - **有效下行速率 = 需求感知实测封顶**（`bandwidth::effective_dl_rate`）：`if committed ≥ 名义限速×60s
   { min(名义限速, 近1h实测下行EMA) } else { 名义限速 }`。`committed`（在途未下完字节）作快/慢盒判别：
   空闲快盒 committed≈0 → 用名义限速不误伤（「下得快所以没在下」）；有 backlog 却跑不快的盒 → 按实测封顶
   （「下不动所以没在下」）。**病根修复**：旧逻辑直接用配置 `dl_limit` 当带宽，对「限速远高于真实吞吐」的盒
   （网络/连接预算受限的 NAS）高估容量几十~上百倍 → 限免期猛加一堆下不完。数据源 = `DlCache.dl_ema_disp`
   最长档（1h，见 refresh-tiers）。
-- **轻量 seeder 先验**：>20GiB 且做种 <5 且非刚发布 → 跳过（挑能快下完的）。
+- **大种 seeder 先验**：>20GiB 且做种 <5 且有下完期限 → 跳过（挑能快下完的）。**不再豁免刚发布新种**
+  ——「新种源稍后会长出来」的赌注对 20GiB+ 不划算：赌错即几十 GiB 白下，而实证晚一两轮等源确认的
+  进场代价 <5%。
 - **临期收尾（monitor）**：距窗口结束按 `remaining_at` 判「明显下不完」（剩余/下速 > 窗口剩余×1.5、进度<90%）
   → 停载（限速≈1B/s + THROTTLED）腾带宽给下得完的；**窗口内绝不删**（删了释放字节预算→同种被 scan 重新加回）；
   窗口结束由「过期 free 转 full → 付费规则2 删低进度」自愈（见 §5.7）。
-- **吞吐饥饿告警**（`bandwidth::is_throughput_starved`，边沿触发/每小时一次/重启安全）：某盒 backlog 大但近 1h
-  实测 < 名义 1/10 → 告警。**最常见成因是该盒种子数超出其连接预算（qBit max_connec）、下载种抢不到做种者
-  连接**（并非网络故障）；建议提高 max_connec / 启用下载队列限并发 / 减少常驻种子。
+- **吞吐饥饿告警**（`bandwidth::is_throughput_starved`，边沿触发/每小时一次/重启安全）**三重判据全部
+  满足才报**：①**有源** backlog 大（committed 用上述有源口径——无源在途另计，不构成「下不动」的证据）；
+  ②近 1h 平滑均速(EMA) < 名义限速的 1/10；③实测 < **绝对速度地板 5MiB/s**（`STARVED_ABS_FLOOR_BPS`）
+  ——实测 ≥5MiB/s 一律不算「下不动」。绝对地板修复「名义限速填得越高越容易误报」：名义值是用户随手
+  填的上限、不是承诺吞吐，纯相对判据会把正常满速的盒报成故障。**告警文案如实**：称「近 1h 平滑均速
+  (EMA)」并注明无源在途另计；归因按概率给三层（swarm 供给有限属常态 / 非托管任务占带宽 / 网络异常），
+  **不再指控 max_connec 连接预算不足**——代码从未读过该值、该归因已被实测证伪。
 
 ### 5.6 空间放置与以旧换新（`alloc.rs` + `plan_placement`）
 1. `alloc::select`：在「不删旧种即可放下」者中选 `weight−填充率` 最大者。
@@ -194,6 +223,52 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
   保守改判 `dlrate_full` → 进入付费生命周期（免除"过期免费·停载"永久卡死）。
 - **限免期自洽**：monitor 计 `fw_active`（本站点 free_window）；窗口内**永不判免费到期、不转 full**（全站免费=一切皆免），免费种照常强制下载；窗口结束恢复。
 
+### 5.8 扫描两档：浅高频 + 深低频（`core/free_window.rs::search_plans_for`，`ScanDepth` 枚举）
+
+「接新种」要时效（分钟级）、「挖冷门存量大种」要广度（翻多页）但存量变化极慢——旧的单档 3 pass 每
+15 分钟全跑，既浪费请求又只覆盖大免费种前 100 名、冷门稀缺 pass 还只在限免窗口才有。拆成两档 cron：
+
+- **浅扫**（`scan_cron`，默认每 15 分钟）：每区 2 pass——①最新发布 `CREATED_DATE DESC` p1（接新种基本盘）；
+  ②站点默认排序 p1（商城限免等置顶/推荐发现）。
+- **深挖**（`deep_scan_cron`，默认 `0 37 */2 * * *` 每 2h、刻意错开浅扫时点；**空串=关闭拆分、回退全量**）：
+  `FREE·SIZE DESC` p1..`deep_scan_pages`（默认 3 页）+ `SEEDERS ASC` p1（冷门稀缺——原来仅限免窗口才扫，
+  现常态化）。
+- **手动扫描 / dry-run** 用 Full（历史 3 pass 全集），一次看全便于调试。
+- **限免窗口内**：浅扫轮改跑激进全集（多页大体积 + 最冷门），深挖轮跳过（避免重复）；窗口内请求量不变。
+- **两档共用同一函数体**：预筛/准入/预算/放置全套门每轮都完整跑——深挖不是「宽松版扫描」，只是搜索面不同。
+
+请求预算（2 区）：原 3 pass×2 区×96 轮/天 = **576 搜索/天** → 浅 2×2×96 + 深 4×2×12 = **480/天（−17%）**；
+同时大免费种覆盖 100→300 名、冷门稀缺种从限免专属变常态。配置分层：`site_type.deep_scan_cron` /
+`deep_scan_pages`，账号级 `deep_scan_cron` 覆盖（null=继承站点类型）。调度：tick jobs 增加 `deep_scan`
+（cron 无效或空串=不排班）。
+
+### 5.9 死种预筛与体积门（`core/deadseed.rs::undownloadable_on_search`）
+
+选种前排除「根本下不动」的候选（无完整源信号，如 seeders=0）——事后删远贵于事前不加：复盘 144 次死种
+删除共白下 541GiB，其中 s≤2 的占 78%。新种宽限：发布 <30 分钟的 0 源种放行（源可能还没上来）——但
+**>20GiB 的 0 源种不享受宽限**（`DeadParams.fresh_grace_max_bytes` 默认 20GiB）：大种赌错的代价是几十
+GiB 白下 + 一次下载令牌，等 1~2 轮扫描（15~30 分钟）确认真实源再收即可（实证晚进场代价 <5%）；小种
+宽限保留（赌错代价小、抢首发仍有价值）。在库死种（零下载/过慢/无完整源）由监控侧事后检测删除，删除
+计入 §5.10 冷却台账、6h 内不重新准入。
+
+### 5.10 删加死循环防护：运行态冷却台账（`app/state.rs::RecentKind`，内存瞬态）
+
+**病根**：删种（死种/回收/付费止损）后该 tid 立刻重新出现在搜索结果里、再次通过准入 → 加回来 → 再删
+——曾 72h 白下 305GiB；另有 tid 解析不出（下载器 comment 为空）的在库种因 tag 去重失效被反复重加
+（曾单种 72h 重加 212 次，每次白耗一次 m-team 下载令牌）。防护 = 进程内「最近加过/删过」台账（可丢弃
+瞬态、重启即清，符合无状态原则——冷却是软保护，丢了最多多试一次）：
+
+| 类别 | 冷却期 | 挡什么 |
+|---|---|---|
+| 死种删除 | 6h | 刚被判死的种短期不重新准入（源结构不会几分钟内变好） |
+| 回收删除 | 24h | 被以旧换新/回收删掉的种不与新候选反复对换抖动 |
+| 付费止损删除 | 24h | 止损后不再花下载量重蹈覆辙 |
+| 已加台账 | 48h | 挡「tid 解析不出的在库种」被反复重加（tag 去重的兜底） |
+
+配套修复：qBittorrent `add()` **校验响应体**——HTTP 200 但 body 为 `Fails.` 判失败（旧逻辑当成功，
+产生「以为加上了」的幽灵状态）；加种被拒（已存在）也记入已加台账。回收侧的对应守卫见 §6
+`reclaim_eligible`。
+
 ## 6. 回收：双维度实时价值 + 双排行取低移除（`scoring::select_reclaim`）
 
 回收**与添加完全解耦**、**不参与账号偏好比例**，只看种子当前实时价值。对一个下载器内全部在管种子算两
@@ -207,7 +282,17 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 仅在需腾空间时，从**不受保护**（非 protected）且**不违反 H&R**（或 `allow_break_hnr`）的种子里，按
 `keep_rank` **从大到小**（两榜都靠后者最先）累计删，腾够即停；同 `keep_rank` 按体积降序次级排序。
 **某档归 0 例外**：`use_upload`/`use_bonus` 关掉对应维度，仅按另一维度排序移除（与 §5.1 一致）。
-`reclaim_eligible` 守卫：protected 永不回收、未满足 HnR 不回收（除非 allow_break_hnr）。
+**`reclaim_eligible` 守卫**（一切回收路径——select_reclaim / 清僵尸 / 冷种轮替 / `plan_placement`
+victim——的共同咽喉）：
+
+- protected 永不回收；未满足 HnR 不回收（除非 allow_break_hnr）；
+- **活跃下载中的未完成种绝不做 victim**：删它=已下部分全白费，且释放的字节预算会让同类候选再进来，
+  正是「删加死循环」（72h 白下 305GiB）的能量来源；**已停载（THROTTLED/暂停）的未完成种仍可回收**
+  ——付费止损与免费到期清理依赖此路径；
+- **刚完成 <6h 免死**（`EVICT_PROTECT_RECENT_SECS`=21600）：刚下完还没来得及产出上传就被换出 = 纯烧
+  下行。`ManagedView` 为此新增 `progress` / `download_halted` 字段。
+
+被删/被加的 tid 同时进入运行态冷却台账（§5.10），冷却期内不重新准入，闭合「删 ↔ 加」两侧。
 
 ### 6.1 账号级 50 槽感知（软坍缩，`regular_slot_cutoff` / `slot_bonus_multiplier`）
 
@@ -267,8 +352,9 @@ seeders/leechers/discount，不用实测 upspeed），供动态准入公平比�
 
 `RecommendTuning` 集中存放过去散落的魔法数字（每轮加种数、模板硬约束、动态准入名次/分位/裕度），每字段
 `#[serde(default)]`，**默认值 = 历史硬编码值**（行为不变）。存于 `config` blob，经 `/api/config` 改 JSON
-即生效、无需重编译。`clamped()` 把各值夹到安全范围防错配。三组：① 每轮加种数（按下行带宽）② 上行/魔力
-模板硬约束 ③ 组合反馈式动态准入参数。
+即生效、无需重编译。`clamped()` 把各值夹到安全范围防错配。四组：① 每轮加种数（按下行带宽）② 上行/魔力
+模板硬约束 ③ 组合反馈式动态准入参数 ④ 在途预算消化视界 `inflight_horizon_hours`（默认 4h，夹 [1,48]，
+见 §5.5）。
 
 ## 8. 不变量 / 安全
 

@@ -264,6 +264,11 @@ impl Downloader for QbitClient {
         if !status.is_success() {
             anyhow::bail!("qBittorrent 加种失败 (status={status}, body={body})");
         }
+        // qBit v4 对「重复种子/无效种子」返回 200 + "Fails."——不校验 body 会把失败当成功
+        //（假『已加种』日志 + 每轮白耗一次站点下载令牌）。
+        if body.trim().eq_ignore_ascii_case("fails.") {
+            anyhow::bail!("qBittorrent 拒绝加种 (body=Fails.，通常=种子已存在或 .torrent 无效)");
+        }
         // qBit add 不返回 hash；依赖标签去重/纳管。
         Ok(None)
     }

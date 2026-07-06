@@ -85,6 +85,13 @@ fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams, site: &dyn 
         // 种龄拼装阶段未知(无站点发布时间);有 tid 的种由 get_site 覆盖,接管老种留 0=成熟(时间因子不惩罚)。
         age_secs: 0,
         magic_eligible,
+        progress: t.progress,
+        // 下载已被 autopt 停载(THROTTLED 1B/s 限速)或暂停/停止态 → 未完成也可回收(付费止损/免费到期清理
+        // 依赖);否则未完成=活跃下载中,回收侧免死(绝不删半成品白丢已下字节)。
+        download_halted: t.tags.iter().any(|x| x == tags::THROTTLED) || {
+            let s = t.state.to_ascii_lowercase();
+            s.contains("paus") || s.contains("stop") || s.contains("error")
+        },
         site_extra,
     }
 }

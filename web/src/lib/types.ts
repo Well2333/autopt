@@ -141,6 +141,8 @@ export interface AccountCfg {
 
   // schedule — null = inherit site-type default
   scan_cron: string | null;
+  /** 深挖扫描 cron；null = 继承站点类型；空串 = 本账号关闭拆分。 */
+  deep_scan_cron: string | null;
   reclaim_cron: string | null;
   monitor_cron: string | null;
 
@@ -180,6 +182,10 @@ export interface SiteTypeCfg {
   kind: string;
   api_base: string | null;
   scan_cron: string;
+  /** 深挖扫描 cron（低频翻页挖大免费/冷门魔力种）；空字符串 = 关闭拆分（scan_cron 回退全量扫描）。 */
+  deep_scan_cron: string;
+  /** 深挖翻页数（1..10）。 */
+  deep_scan_pages: number;
   reclaim_cron: string;
   monitor_cron: string;
   hnr_min_seed_secs: number;
@@ -281,6 +287,8 @@ export interface RecommendTuning {
   margin_base: number;
   margin_span: number;
   min_portfolio: number;
+  /** 在途消化视界（小时），1..48。默认 4。 */
+  inflight_horizon_hours: number;
 }
 
 /** 实验功能 · 本地观测：逐小时把在管种快照写入独立 data/observations.db，离线分析调参用。 */

@@ -158,7 +158,8 @@ impl Orchestrator {
     ) -> anyhow::Result<(usize, Vec<crate::events::Event>)> {
         use tokio::sync::broadcast::error::TryRecvError;
         let mut rx = self.state.events.subscribe();
-        let added = self.scan_account(account_id, true).await?;
+        // dry-run 用 Full 深度：用户测试时应看到全量 pass 的完整决策面。
+        let added = self.scan_account(account_id, true, autopt_core::free_window::ScanDepth::Full).await?;
         let needle = format!("账号 {account_id}");
         let mut report = Vec::new();
         loop {
@@ -177,7 +178,14 @@ impl Orchestrator {
 
     /// 扫描一个账号：搜站点 → 优选规则 → 准入 → 加权选下载器 → 加种。
     /// `dry_run=true` 时只预览（模拟运行测试）：算出会加/会回收什么但不实际执行。
-    pub async fn scan_account(&self, account_id: &str, dry_run: bool) -> anyhow::Result<usize> {
+    /// `depth`：扫描深度（浅扫追新高频 / 深挖翻页低频 / 全量）——除搜索 pass 集不同外，
+    /// 预筛/准入/预算/放置等全部门共用同一函数体，每轮完整重算，无重复亦无遗漏。
+    pub async fn scan_account(
+        &self,
+        account_id: &str,
+        dry_run: bool,
+        depth: autopt_core::free_window::ScanDepth,
+    ) -> anyhow::Result<usize> {
         let cfg = self.state.config.read().await.clone();
         let Some(acct) = cfg.account(account_id).cloned() else {
             return Ok(0);
@@ -209,8 +217,12 @@ impl Orchestrator {
         let mut dl_views: Vec<Vec<ManagedView>> = Vec::with_capacity(dl_clients.len());
         // 各下载器当前「正在下载」的种子数（含非托管，因带宽是全局共享的）——free 窗口下载估算用。
         let mut dl_active: Vec<usize> = Vec::with_capacity(dl_clients.len());
-        // 各下载器当前「正在下载」种子的**剩余字节总和**（已承诺下载量）——全局字节预算门控用。
+        // 各下载器当前「正在下载」且**集群有源**（下得动）种子的剩余字节总和（已承诺下载量）——
+        // 全局字节预算门控/吞吐饥饿判定用。**无源种（0 做种者、可用度<1）的 remaining 不计入需求**：
+        // 它们物理上下不动，是死种检测的事；混入会把「swarm 供给为零」误翻译成「网络下不动」（误报根源）。
         let mut dl_committed: Vec<u64> = Vec::with_capacity(dl_clients.len());
+        // 各下载器「无源在途」剩余字节（另计，仅用于告警说明与观测）。
+        let mut dl_unsourced: Vec<u64> = Vec::with_capacity(dl_clients.len());
         // 同站「非托管」（用户自有）做种数：不计空间、绝不触碰，但计入魔力/50 做种上限。
         let tracker_hosts = site.tracker_hosts();
         let mut nonmanaged_seeds = 0usize;
@@ -268,7 +280,18 @@ impl Orchestrator {
                 }
             }
             dl_active.push(list.iter().filter(|t| is_actively_downloading(t)).count());
-            dl_committed.push(list.iter().filter(|t| is_actively_downloading(t)).map(|t| t.remaining_bytes()).sum());
+            dl_committed.push(
+                list.iter()
+                    .filter(|t| is_actively_downloading(t) && has_download_source(t))
+                    .map(|t| t.remaining_bytes())
+                    .sum(),
+            );
+            dl_unsourced.push(
+                list.iter()
+                    .filter(|t| is_actively_downloading(t) && !has_download_source(t))
+                    .map(|t| t.remaining_bytes())
+                    .sum(),
+            );
             for v in &views {
                 if !v.torrent_id.is_empty() {
                     existing.insert(v.torrent_id.clone());
@@ -291,6 +314,8 @@ impl Orchestrator {
         // 使真实吞吐远低于配置限速的盒（网络受限的 NAS）不再被高估容量而猛加下不完的种。
         // 取展示 EMA 的最长档（dashboard_speed_windows_secs 末档，默认 3600s）。缓存冷=None。
         let mut dl_dl_ema1h: Vec<Option<f64>> = Vec::with_capacity(dl_clients.len());
+        // 各下载器上行「连续饱和起点」（0=未饱和/缓存冷）——「长期饱和只换不进」判定用。
+        let mut dl_sat_since: Vec<i64> = Vec::with_capacity(dl_clients.len());
         // 浮动自适应用：账号内「已设限速」下载器的平滑上行 EMA 之和 / 限速之和（容量加权利用率）。
         let mut sum_up_ema = 0f64;
         let mut sum_up_limit = 0u64;
@@ -303,6 +328,7 @@ impl Orchestrator {
                     sum_up_limit += lim;
                 }
                 dl_dl_ema1h.push(c.dl_ema_disp.last().copied());
+                dl_sat_since.push(c.saturated_since);
                 dl_speed.push(Some(c.speed));
             } else {
                 let s = client.speed_info().await.ok().flatten();
@@ -314,6 +340,7 @@ impl Orchestrator {
                     }
                 }
                 dl_dl_ema1h.push(None); // 缓存冷：无 1h EMA → 门控回退名义速率
+                dl_sat_since.push(0);
                 dl_speed.push(s);
             }
         }
@@ -323,17 +350,34 @@ impl Orchestrator {
             let known: Vec<bool> = dl_up_sat.iter().flatten().copied().collect();
             !known.is_empty() && known.iter().all(|&s| s)
         };
+        // 上传链路**长期**饱和（所有已设限速盒连续饱和 ≥24h）：边际上行≈0——新种只是把顶格的
+        // 上行从旧种嘴里转移到新种嘴里，还要付出下载/磁盘/换血 churn 成本 → 连「极高价值破例」也取消，
+        // 进入**只换不进**（现有热种衰减、EMA 跌破阈值后此门自动重开）。
+        const SATURATED_LONG_SECS: i64 = 24 * 3600;
+        let upload_saturated_long = upload_saturated && {
+            let now = crate::util::now_secs();
+            let known: Vec<(bool, i64)> = dl_up_sat
+                .iter()
+                .zip(dl_sat_since.iter())
+                .filter_map(|(s, since)| s.map(|s| (s, *since)))
+                .collect();
+            !known.is_empty()
+                && known.iter().all(|(s, since)| *s && *since > 0 && now - *since >= SATURATED_LONG_SECS)
+        };
         if upload_saturated {
             self.state.log(
                 "info",
-                format!("账号 {} 上传链路已饱和（≥{}% 限速，平滑值）：刷上行候选将被挡（极高价值破例）",
-                    acct.id, cfg.global.refresh.clamped().upload_saturation_pct),
+                format!("账号 {} 上传链路已饱和（≥{}% 限速，平滑值）：刷上行候选将被挡{}",
+                    acct.id, cfg.global.refresh.clamped().upload_saturation_pct,
+                    if upload_saturated_long { "；已连续饱和 ≥24h，极高价值破例一并取消（只换不进）" } else { "（极高价值破例）" }),
             );
         }
 
-        // —— 「吞吐饥饿」告警（边沿触发）——某下载器有大量在途 backlog 却近 1h 实测吞吐远低于名义限速
-        // （<1/10）→ 明显下不动。**最常见成因：该盒同时持有的种子数远超其连接预算（qBit max_connec），
-        // 每个下载种分不到足够的做种者连接**（而非网络故障）；其次才是网络受限。需求感知门控已自动少加种适配。
+        // —— 「吞吐饥饿」告警（边沿触发）——某下载器有大量**有源**在途 backlog、近 1h 平滑均速(EMA)
+        // 既低于名义限速 1/10 又低于绝对地板(5MiB/s) → 才算「下不动」。三重判据修掉两类历史误报：
+        // ①无源种(0 做种者)的 remaining 不再被当"需求"（那是死种检测的事，属正常现象）；
+        // ②名义限速远超盒子真实能力时不再结构性必报（绝对地板）。
+        // 归因不再无证据地指控 max_connec（代码从未读过该值，历史文案属拍脑袋——已被用户实测证伪）。
         // 每小时至多告警一次；判据全取实时/持久值，重启安全。
         for (di, (dl_id, _)) in dl_clients.iter().enumerate() {
             let Some(Some(si)) = dl_speed.get(di) else { continue };
@@ -357,13 +401,19 @@ impl Orchestrator {
             };
             if should_warn {
                 let measured = ema1h.unwrap_or(0.0).max(0.0);
-                let ratio = if measured > 0.0 { (nominal as f64 / measured).round() } else { 999.0 };
+                let unsourced = dl_unsourced.get(di).copied().unwrap_or(0);
+                let unsourced_note = if unsourced > 0 {
+                    format!("；另有无源在途 {:.1}GiB（0 做种者，不计入需求，死种检测将处理）",
+                        unsourced as f64 / 1_073_741_824.0)
+                } else {
+                    String::new()
+                };
                 let msg = format!(
-                    "下载器 {dl_id} 明显下不动：近 1h 实测下载 {:.0}KiB/s，仅为配置限速 {:.0}MiB/s 的约 1/{:.0}\
-                     （在途未下完 {:.1}GiB）。最可能是**该盒持有的种子数超出其连接预算**（qBittorrent 全局连接上限 max_connec），\
-                     导致每个下载种抢不到足够的做种者连接（并非一定是网络故障）。autopt 已自动减少向它加种以适配；\
-                     建议：提高该盒 max_connec、或启用下载队列(max_active_downloads)限制并发下载、或减少常驻种子数；若排除以上再查网络/端口转发。",
-                    measured / 1024.0, nominal as f64 / (1024.0 * 1024.0), ratio,
+                    "下载器 {dl_id} 下载吞吐持续偏低：近 1h 平滑均速 {:.0}KiB/s（配置限速 {:.0}MiB/s），\
+                     有源在途 {:.1}GiB{unsourced_note}。autopt 已按实测吞吐自动收紧其在途预算。\
+                     常见原因按概率：①在途种子的集群供给有限（做种者少/大家都在抢，PT 常态，无需处理）；\
+                     ②带宽被该盒上非托管任务占用；③网络/端口转发异常。仅当「做种者充足的种子」也长期跑不动时才需排查②③。",
+                    measured / 1024.0, nominal as f64 / (1024.0 * 1024.0),
                     committed as f64 / 1_073_741_824.0);
                 self.state.log("warn", format!("账号 {} {msg}", acct.id));
                 // warning 事件模板为 "[{scope}] {message}"，须填 scope/message（否则推送显示原始占位符）。
@@ -465,7 +515,24 @@ impl Orchestrator {
         if acct.include_adult {
             modes.push("adult");
         }
-        let plans = autopt_core::free_window::search_plans(fw_active, fw_consts.discover_pages);
+        // 扫描拆分：deep_scan_cron 有效即拆分开——scan_cron 轮退化为浅扫（追新 2 pass）；
+        // 关闭拆分（空串/非法 cron）时浅扫轮回退历史全量 3 pass，行为与拆分前逐字节一致。
+        use autopt_core::free_window::ScanDepth;
+        let deep_split_on = crate::cronutil::next_after(acct.deep_scan_cron(&st), 0).is_some();
+        // 限免窗口内浅扫轮已跑激进全集，深挖轮直接跳过（跑了只会双倍烧站点限频预算）。
+        if depth == ScanDepth::Deep && fw_active {
+            self.state.log("info", format!("账号 {} 深挖扫描跳过：限免窗口内浅扫已覆盖全部发现 pass", acct.id));
+            return Ok(0);
+        }
+        let eff_depth = if depth == ScanDepth::Shallow && !deep_split_on { ScanDepth::Full } else { depth };
+        let plans = autopt_core::free_window::search_plans_for(
+            eff_depth, fw_active, fw_consts.discover_pages, st.deep_scan_pages);
+        let depth_label = match eff_depth {
+            _ if fw_active => "限免激进",
+            ScanDepth::Shallow => "浅扫",
+            ScanDepth::Deep => "深挖",
+            ScanDepth::Full => "全量",
+        };
         let mut candidates: Vec<TorrentView> = Vec::new();
         let mut seen_tid: HashSet<String> = HashSet::new();
         // **交错各区按 pass 轮发**（plan 外层、mode 内层）：站点限频是滚动配额，若一区跑完所有 pass 再跑
@@ -512,8 +579,9 @@ impl Orchestrator {
         for (mi, mode) in modes.iter().enumerate() {
             self.state.log(
                 "info",
-                format!("账号 {} {} 区搜索发现 {} 个去重候选（{} 个 pass{}）",
-                    acct.id, mode, mode_added[mi], plans.len(), if fw_active { "，free 窗口激进发现" } else { "" }),
+                format!("账号 {} {} 区[{}]搜索发现 {} 个去重候选（{} 个 pass{}）",
+                    acct.id, mode, depth_label, mode_added[mi], plans.len(),
+                    if fw_active { "，free 窗口激进发现" } else { "" }),
             );
         }
 
@@ -580,10 +648,8 @@ impl Orchestrator {
         // 账号级「非官方 50 魔力槽」cutoff：被动以旧换新的 victim 价值据此槽感知(槽外僵尸魔力归零→更易换出)。
         let bonus_cutoff =
             scoring::regular_slot_cutoff(&managed_flat, magic.regular_slot_cap, nonmanaged_seeds, &magic);
-        let rel_params = relative_admission::RelParams::derive(
-            eff_strictness,
-            &cfg.global.tuning.clamped(),
-        );
+        let tuning = cfg.global.tuning.clamped();
+        let rel_params = relative_admission::RelParams::derive(eff_strictness, &tuning);
 
         // —— 非免费(付费)下载门控（安全：任何增加下载量的行为都需用户显式开启 + 分享率保护）——
         // 取账号 profile（含累计上传/下载/分享率）；整份存入缓存供 monitor 读（规则2 用 U/D）。
@@ -626,11 +692,25 @@ impl Orchestrator {
         let dead_cfg = autopt_core::deadseed::DeadParams::default();
         let seeders_reliable = acct.kind == "mteam";
         let mut dead_skipped = 0usize;
+        // 「最近加过/删过」台账：①冷却——刚被回收/死种/止损删掉的种 N 小时内不重新准入（打断
+        // 「删了下轮又加回」死循环）；②已加台账——tid 解析不出的在库种（空 comment）不在 existing 里，
+        // 靠台账挡重复加种（曾单种 72h 重复加 212 次、每次白耗一次站点下载令牌）。
+        let recent_blocked = self.state.recent_blocked_tids(account_id).await;
+        let mut cooldown_skipped = 0usize;
         let mut admitted: Vec<(TorrentView, f64, CandKind)> = candidates
             .into_iter()
             .filter(|c| !existing.contains(&c.torrent_id))
             .filter(|c| {
-                if seeders_reliable && autopt_core::deadseed::undownloadable_on_search(c.seeders, c.age_secs, &dead_cfg) {
+                if recent_blocked.contains(&c.torrent_id) {
+                    cooldown_skipped += 1;
+                    return false;
+                }
+                true
+            })
+            .filter(|c| {
+                if seeders_reliable
+                    && autopt_core::deadseed::undownloadable_on_search(c.seeders, c.age_secs, c.size_bytes, &dead_cfg)
+                {
                     dead_skipped += 1;
                     return false;
                 }
@@ -678,6 +758,12 @@ impl Orchestrator {
             self.state.log(
                 "info",
                 format!("账号 {} 死种预筛：{} 个候选因集群无完整源(seeders=0)被跳过不加", acct.id, dead_skipped),
+            );
+        }
+        if cooldown_skipped > 0 {
+            self.state.log(
+                "info",
+                format!("账号 {} 删除冷却/已加台账：{} 个候选被跳过（近期删过或已在库）", acct.id, cooldown_skipped),
             );
         }
 
@@ -734,8 +820,9 @@ impl Orchestrator {
             // 注：不再因「50 做种位已满」硬挡魔力候选——50 槽只折扣其评分（SATURATED_BASE_FACTOR），
             // 是否收下交给容量 / 滚动替换裁决（用户策略：种子按上传价值轮替，跑不出速度的被换掉）。
             // 上行饱和门控：刷上行候选避开「上行已饱和」的下载器（按权重级联到未饱和者）；
-            // 极高价值种破例（无视饱和）；刷魔力候选不受影响。
-            let extreme = scoring::upload_potential(&candidate_view(&c)) >= scoring::HIGH_UPLOAD_POTENTIAL;
+            // 极高价值种破例（无视饱和）——但**长期饱和（≥24h）时破例取消**：边际上行≈0，只换不进。
+            let extreme = !upload_saturated_long
+                && scoring::upload_potential(&candidate_view(&c)) >= scoring::HIGH_UPLOAD_POTENTIAL;
             let gate_upload = matches!(kind, CandKind::Upload) && !extreme;
             self.state.log(
                 "info",
@@ -839,42 +926,51 @@ impl Orchestrator {
             } else {
                 None
             };
-            if let Some(secs) = deadline_secs {
-                // —— 全局字节预算门控（替代旧「每种独立公平份额 ÷ 人头」的过悲观模型）——
-                // 约束：`已承诺剩余字节(在下 + 本轮已加) + 本种 ≤ 带宽 × 剩余时间 × 余量`。
-                // 自限流：承诺越多闸门自动越紧；种子下完释放承诺→下轮可再收。不再层层相乘小于 1 的因子。
-                if let Some(Some(si)) = dl_speed.get(di) {
-                    // 有效速率：**需求感知封顶**——有 backlog 的盒按近 1h 实测下行封顶名义限速，
-                    // 空闲快盒仍用名义（committed 小=没活干、非没能力）；未设限速则用实测 EMA、冷则瞬时。
-                    // 这修掉「名义限速 30MiB/s 但真实吞吐 300KiB/s 的 NAS 被高估 100 倍→猛加下不完」的病根。
-                    let committed_backlog = dl_committed.get(di).copied().unwrap_or(0);
-                    let ema1h = dl_dl_ema1h.get(di).copied().flatten();
-                    let rate = match si.dl_limit.filter(|&l| l > 0) {
-                        Some(lim) => autopt_core::bandwidth::effective_dl_rate(lim, ema1h, committed_backlog),
-                        None => ema1h.map(|e| e.max(0.0) as u64).unwrap_or(si.dl_speed),
-                    };
-                    if rate > 0 && secs > 0 {
-                        const MARGIN_NUM: u128 = 8;
-                        const MARGIN_DEN: u128 = 10;
-                        let capacity = (rate as u128) * (secs as u128) * MARGIN_NUM / MARGIN_DEN;
-                        let committed = dl_committed.get(di).copied().unwrap_or(0) as u128 + added_bytes[di] as u128;
-                        let available = capacity.saturating_sub(committed);
-                        if c.size_bytes as u128 > available {
-                            let why = if fw_deadline.is_some() { "限免窗口" } else { "个体 free" };
-                            self.state.log("info", format!(
-                                "账号 {} 跳过 {}（{:.1}GiB）：{} 剩余 {:.1}h 内已承诺下载量将超带宽预算（可下约 {:.0}GiB、已承诺 {:.0}GiB），避免开一堆下不完",
-                                acct.id, c.name, c.size_gb, why, secs as f64 / 3600.0,
-                                capacity as f64 / 1_073_741_824.0, committed as f64 / 1_073_741_824.0));
-                            continue;
-                        }
+            // —— 全局字节预算门控（消化能力锚定，**所有候选**都过，含无期限的付费/官方种）——
+            // 约束：`已承诺剩余字节(在下·有源 + 本轮已加) + 本种 ≤ 有效速率 × min(下完期限, 消化视界) × 余量`。
+            // 消化视界（inflight_horizon_hours，默认 4h）修掉两个历史病根：①免费期长/无限期免费时
+            // 预算=速率×期限（可达数百 GiB~天文数字），在途积压 332GiB 即由此来；②无 deadline 候选
+            // （官方付费种）原本完全没有字节门。自限流：承诺越多闸门自动越紧；下完释放承诺→下轮可再收。
+            if let Some(Some(si)) = dl_speed.get(di) {
+                // 有效速率：**需求感知封顶**——有 backlog 的盒按近 1h 实测下行封顶名义限速，
+                // 空闲快盒仍用名义（committed 小=没活干、非没能力）；未设限速则用实测 EMA、冷则瞬时。
+                let committed_backlog = dl_committed.get(di).copied().unwrap_or(0);
+                let ema1h = dl_dl_ema1h.get(di).copied().flatten();
+                let rate = match si.dl_limit.filter(|&l| l > 0) {
+                    Some(lim) => autopt_core::bandwidth::effective_dl_rate(lim, ema1h, committed_backlog),
+                    None => ema1h.map(|e| e.max(0.0) as u64).unwrap_or(si.dl_speed),
+                };
+                if rate > 0 {
+                    let horizon = (tuning.inflight_horizon_hours * 3600.0) as i64;
+                    let capacity = autopt_core::bandwidth::byte_budget(rate, deadline_secs, horizon);
+                    let committed = committed_backlog as u128 + added_bytes[di] as u128;
+                    let available = capacity.saturating_sub(committed);
+                    if c.size_bytes as u128 > available {
+                        let why = if fw_deadline.is_some() {
+                            "限免窗口"
+                        } else if deadline_secs.is_some() {
+                            "个体 free"
+                        } else {
+                            "消化视界"
+                        };
+                        self.state.log("info", format!(
+                            "账号 {} 跳过 {}（{:.1}GiB）：{} 预算内已承诺下载量将超上限（可下约 {:.0}GiB、已承诺 {:.0}GiB），在途只囤消化得动的量",
+                            acct.id, c.name, c.size_gb, why,
+                            capacity as f64 / 1_073_741_824.0, committed as f64 / 1_073_741_824.0));
+                        continue;
                     }
                 }
-                // 轻量 seeder 先验：大种（>20GiB）且做种人数极少（<5）且非刚发布→下不快，跳过（挑能快下完的）。
+            }
+            if deadline_secs.is_some() {
+                // 轻量 seeder 先验：大种（>20GiB）且做种人数极少（<5）→ 限期内下不快，跳过。
+                // **不再豁免刚发布的新种**（旧豁免正是 0~1 源大种白下事故的放行通道）——
+                // 大种等 1~2 轮扫描（15~30min）确认真实做种者再收，热种跑不掉、代价 <5%（实证）。
                 const BIG_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-                if c.size_bytes > BIG_BYTES && c.seeders < 5 && c.age_secs > 1800 {
+                if c.size_bytes > BIG_BYTES && c.seeders < 5 {
                     self.state.log("info", format!(
-                        "账号 {} 跳过 {}（{:.1}GiB）：做种人数仅 {}、大种下不快，优先挑高做种数能快下完的",
-                        acct.id, c.name, c.size_gb, c.seeders));
+                        "账号 {} 跳过 {}（{:.1}GiB）：做种人数仅 {}、大种限期内下不快{}",
+                        acct.id, c.name, c.size_gb, c.seeders,
+                        if c.age_secs <= 1800 { "（新发布，待下轮确认真实源后再收）" } else { "，优先挑高做种数能快下完的" }));
                     continue;
                 }
             }
@@ -909,6 +1005,8 @@ impl Orchestrator {
                             self.state
                                 .audit("delete", format!("{}:{}:{}", acct.id, dl_cfg.id, v.torrent_id))
                                 .await;
+                            // 冷却：刚被判低价值换出的种 24h 内不重新准入（防「删了下轮又加回」振荡）。
+                            self.state.mark_recent(&acct.id, &v.torrent_id, crate::state::RecentKind::EvictDeleted).await;
                         }
                     }
                     self.state.notify(
@@ -950,6 +1048,8 @@ impl Orchestrator {
                 };
                 match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref(), free_until, c.discount.clone(), kind).await {
                     Ok(_) => {
+                        // 已加台账：tid 解析不出的种（空 comment）不会进 existing，靠台账挡后续轮重复加种。
+                        self.state.mark_recent(&acct.id, &c.torrent_id, crate::state::RecentKind::Added).await;
                         added += 1;
                         if matches!(kind, CandKind::Upload) { added_up += 1; } else { added_bn += 1; }
                         added_to[di] += 1;
@@ -967,7 +1067,18 @@ impl Orchestrator {
                                 .var("downloader", &dl_cfg.id),
                         );
                     }
-                    Err(e) => self.state.log("error", format!("加种失败 [{}]: {e}", c.torrent_id)),
+                    Err(e) => {
+                        let es = e.to_string();
+                        if es.contains("Fails.") {
+                            // qBit 明确拒绝（通常=种子已存在，tid 解析不出才没进 existing）：
+                            // 记入已加台账，后续轮不再白耗站点下载令牌重复尝试。
+                            self.state.mark_recent(&acct.id, &c.torrent_id, crate::state::RecentKind::Added).await;
+                            self.state.log("warn", format!(
+                                "加种被拒 [{}]（qBit 返回 Fails.，通常=已存在）：记入台账，48h 内不再重试", c.torrent_id));
+                        } else {
+                            self.state.log("error", format!("加种失败 [{}]: {e}", c.torrent_id));
+                        }
+                    }
                 }
             }
         }
@@ -1300,6 +1411,8 @@ impl Orchestrator {
                         self.state
                             .audit("delete", format!("{}:{}:{}", acct.id, dl_id, m.torrent_id))
                             .await;
+                        // 冷却：被回收删掉的种 24h 内不重新准入。
+                        self.state.mark_recent(&acct.id, &m.torrent_id, crate::state::RecentKind::EvictDeleted).await;
                         self.state.notify(
                             Notification::new(NotifKind::TorrentDeleted, now)
                                 .var("name", &m.name)
@@ -1526,6 +1639,10 @@ impl Orchestrator {
                                 self.state.log("warn", format!(
                                     "账号 {account_id} 删除低进度付费暂停种 {}（进度 {:.0}% < 50%，规则2止损）", t.name, t.progress * 100.0));
                                 self.state.audit("delete", format!("{account_id}:{dl_id}:paused_paid_low_progress")).await;
+                                // 冷却：止损删掉的付费种 24h 内不重新准入（重加=再白耗一次下载量）。
+                                if let Some(tid) = &tid {
+                                    self.state.mark_recent(account_id, tid, crate::state::RecentKind::StopLossDeleted).await;
+                                }
                                 self.state.notify(Notification::new(NotifKind::TorrentDeleted, now)
                                     .var("name", &t.name)
                                     .var("size_gb", format!("{:.2}", t.size as f64 / 1_073_741_824.0))
@@ -1610,6 +1727,10 @@ impl Orchestrator {
                             t.name, t.size as f64 / 1_073_741_824.0, age_secs as f64 / 3600.0,
                             t.progress * 100.0, t.seeders, t.availability, verdict.reason()));
                         self.state.audit("delete", format!("{account_id}:{dl_id}:{}:{}", verdict.reason(), t.name)).await;
+                        // 短冷却（6h）：死种删除后别立刻重加；源恢复后（隔天）仍允许再试（实证有成功先例）。
+                        if let Some(tid) = &tid {
+                            self.state.mark_recent(account_id, tid, crate::state::RecentKind::DeadDeleted).await;
+                        }
                         self.state.notify(Notification::new(NotifKind::TorrentDeleted, now)
                             .var("name", &t.name)
                             .var("size_gb", format!("{:.2}", t.size as f64 / 1_073_741_824.0))
@@ -1800,10 +1921,15 @@ impl Orchestrator {
             };
             let jobs = [
                 ("scan", acct.scan_cron(st).to_string()),
+                ("deep_scan", acct.deep_scan_cron(st).to_string()),
                 ("reclaim", acct.reclaim_cron(st).to_string()),
                 ("monitor", acct.monitor_cron(st).to_string()),
             ];
             for (job, cron) in jobs {
+                // 深挖扫描：空串/非法 cron = 拆分关闭，不排任务（浅扫轮自动回退全量 pass 集）。
+                if job == "deep_scan" && crate::cronutil::next_after(&cron, 0).is_none() {
+                    continue;
+                }
                 let key = format!("{}:{}", acct.id, job);
                 let mut sched = self.state.schedule.write().await;
                 let entry = sched.entry(key.clone()).or_default();
@@ -1813,9 +1939,14 @@ impl Orchestrator {
                     entry.last = now;
                     entry.next = crate::cronutil::next_after(&cron, now).unwrap_or(0);
                     drop(sched);
+                    use autopt_core::free_window::ScanDepth;
                     if job == "scan" {
-                        if let Err(e) = self.scan_account(&acct.id, false).await {
+                        if let Err(e) = self.scan_account(&acct.id, false, ScanDepth::Shallow).await {
                             self.state.log("error", format!("账号 {} 扫描出错: {e}", acct.id));
+                        }
+                    } else if job == "deep_scan" {
+                        if let Err(e) = self.scan_account(&acct.id, false, ScanDepth::Deep).await {
+                            self.state.log("error", format!("账号 {} 深挖扫描出错: {e}", acct.id));
                         }
                     } else if job == "monitor" {
                         if let Err(e) = self.monitor_account(&acct.id).await {
@@ -1873,6 +2004,12 @@ fn is_actively_downloading(t: &DlTorrent) -> bool {
     !(s.contains("paus") || s.contains("stop") || s.contains("error") || s.contains("queued"))
 }
 
+/// 该种子的集群**是否有源可下**（tracker 汇报有完整做种者，或已连 swarm 能拼出完整副本）。
+/// availability<0 = 无读数，此时只看 seeders。刚加种未 announce 时二者暂为 0 → 短暂低估 committed，可接受。
+fn has_download_source(t: &DlTorrent) -> bool {
+    t.seeders > 0 || t.availability >= 1.0
+}
+
 /// 是否应停载该托管种的**下载**（保留上传）——纯逻辑，据折扣档判定：
 /// ① 免费到期未下完 → 停（保上传，待重新核验改档）；
 /// ② 非免费(half/full/pct30)未下完 且 不允许付费下载/分享率不达标(`!paid_ok`) → 停（绝不擅自替用户产生付费下载量）。
@@ -1921,6 +2058,8 @@ fn candidate_view(c: &TorrentView) -> ManagedView {
         official: c.official,
         age_secs: c.age_secs, // 候选种龄(来自站点 createdDate),供魔力时间因子
         magic_eligible: true, // 候选尚未下载,按可产魔力评估
+        progress: 1.0,        // 中性默认(候选评分不涉及回收保护)
+        download_halted: false,
         site_extra: Default::default(),
     }
 }
@@ -2260,7 +2399,8 @@ mod tests {
             uploaded_bytes: 0,
             ratio: 1.0,
             upload_speed: 0,
-            seeding_secs: 0,
+            // 过完成宽限(6h)：回收资格测试针对 HnR/保护/价值语义，不测新完成免死窗。
+            seeding_secs: 100_000,
             idle_secs: 0,
             min_seed_secs: 0,
             target_ratio: 0.0,
@@ -2275,6 +2415,8 @@ mod tests {
             official: false,
             age_secs: 0,
             magic_eligible: true,
+            progress: 1.0,
+            download_halted: false,
             site_extra: Default::default(),
         }
     }

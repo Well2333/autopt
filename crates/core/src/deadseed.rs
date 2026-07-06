@@ -34,6 +34,10 @@ pub struct DeadParams {
     pub no_source_grace_secs: i64,
     /// 选种预筛:新种发布后 announce 宽限(墙钟秒),避免刚发布种站点瞬时读到 seeders=0 被误杀。默认 30min。
     pub fresh_grace_secs: i64,
+    /// 选种预筛:享受 fresh 宽限的**体积上限**(字节)。超过此体积的 0 源新种**不豁免**——
+    /// 实证:0 完整源阶段上传≈0、大种白下代价与体积成正比(133GiB 曾 0 源进场→2h 判死白干);
+    /// 大种等 1~2 轮扫描(15~30min)确认真实做种者再收,热种跑不掉、死种不进门。默认 20 GiB。
+    pub fresh_grace_max_bytes: u64,
     /// 规则D「低值闲置」起判的最小加种时长(秒)。比 A/B 的 2h 更长,给「长期」更强置信。默认 4h。
     pub w_idle_secs: i64,
     /// 规则D:完整度 < 此值才纳入「低值闲置」判定(用户要求 <2)。默认 2.0。
@@ -53,6 +57,7 @@ impl Default for DeadParams {
             meta_grace_secs: 1_800,
             no_source_grace_secs: 3_600,
             fresh_grace_secs: 1_800,
+            fresh_grace_max_bytes: 20 * 1_073_741_824,
             w_idle_secs: 14_400,
             avail_min_idle: 2.0,
             up_eps_bytes: 33_554_432,
@@ -185,12 +190,17 @@ pub fn verdict(
 }
 
 /// 选种预筛:搜索期即可判「下不动」的种 —— 集群无完整源(seeders==0)→ 永远拿不到全量 → 不加。
-/// 新种给 announce 宽限(发布者刚 announce 时站点数据可能瞬时读到 0)。
+/// 新**小**种给 announce 宽限(发布者刚 announce 时站点数据可能瞬时读到 0);**大种不享受宽限**
+/// (超过 `fresh_grace_max_bytes` 的 0 源种不论多新一律不加,等下轮扫描确认真实源——
+/// 实证:0 源阶段上传≈0,赌错一次白下几十上百 GiB,而等 15 分钟的代价 <5%)。
 /// **仅对能提供可信 seeders 的站点启用**(调用方保证;如 m-team 搜索恒返回真实 seeders;
 /// 注:m-team 的 lastSeederAction 实测大量为 null 不可靠,故预筛只用 seeders)。
 /// 绝不用低-非零 seeders(1~3)判死 —— 那正是优质上传种形态,会误杀。
-pub fn undownloadable_on_search(seeders: u64, age_secs: i64, cfg: &DeadParams) -> bool {
-    seeders == 0 && age_secs >= cfg.fresh_grace_secs
+pub fn undownloadable_on_search(seeders: u64, age_secs: i64, size_bytes: u64, cfg: &DeadParams) -> bool {
+    if seeders > 0 {
+        return false;
+    }
+    size_bytes > cfg.fresh_grace_max_bytes || age_secs >= cfg.fresh_grace_secs
 }
 
 #[cfg(test)]
@@ -299,9 +309,21 @@ mod tests {
     #[test]
     fn undownloadable_only_zero_seeders_after_grace() {
         let c = cfg();
-        assert!(undownloadable_on_search(0, 3600, &c));
-        assert!(!undownloadable_on_search(0, 600, &c));
-        assert!(!undownloadable_on_search(1, 999_999, &c));
-        assert!(!undownloadable_on_search(3, 999_999, &c));
+        assert!(undownloadable_on_search(0, 3600, GB, &c));
+        assert!(!undownloadable_on_search(0, 600, GB, &c), "小种 fresh 宽限内放行");
+        assert!(!undownloadable_on_search(1, 999_999, GB, &c));
+        assert!(!undownloadable_on_search(3, 999_999, GB, &c));
+    }
+
+    #[test]
+    fn undownloadable_big_torrent_no_fresh_grace() {
+        let c = cfg();
+        // 大种(>20GiB)0 源:不论多新一律拦(等下轮确认真实源)——133GiB BDMV 白下事故的直接修复。
+        assert!(undownloadable_on_search(0, 60, 133 * GB, &c), "0 源大新种不享受宽限");
+        assert!(undownloadable_on_search(0, 0, 21 * GB, &c), "刚过体积线即拦");
+        // 恰在体积线内的小种仍享受宽限。
+        assert!(!undownloadable_on_search(0, 60, 20 * GB, &c));
+        // 有源的大新种照常放行。
+        assert!(!undownloadable_on_search(1, 60, 133 * GB, &c));
     }
 }

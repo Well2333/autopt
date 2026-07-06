@@ -282,6 +282,14 @@ pub struct SiteTypeConfig {
     pub api_base: Option<String>,
     #[serde(default = "default_scan_cron")]
     pub scan_cron: String,
+    /// 深挖扫描 cron（低频翻页挖大免费/冷门魔力种；`scan_cron` 退化为浅扫追新）。
+    /// 空字符串/非法 cron = 关闭拆分：不排深挖任务，浅扫轮回退历史全量 pass 集。
+    /// 默认每 2 小时第 37 分（错开浅扫的 :00/:15/:30/:45 时点，避免同 tick 叠发搜索撞限频）。
+    #[serde(default = "default_deep_scan_cron")]
+    pub deep_scan_cron: String,
+    /// 深挖翻页数（免费·按体积降序 p1..N，每页 100）。夹 [1,10]。默认 3（覆盖前 300 个大免费种）。
+    #[serde(default = "default_deep_scan_pages")]
+    pub deep_scan_pages: u32,
     #[serde(default = "default_reclaim_cron")]
     pub reclaim_cron: String,
     #[serde(default = "default_monitor_cron")]
@@ -305,6 +313,13 @@ pub struct SiteTypeConfig {
     pub free_window: autopt_core::free_window::FreeWindowConsts,
 }
 
+fn default_deep_scan_cron() -> String {
+    "0 37 */2 * * *".into()
+}
+fn default_deep_scan_pages() -> u32 {
+    3
+}
+
 fn default_seed_count_template() -> String {
     "官方 {managed_official} · 非官方 {managed_regular} · 非托管官方 {nonmanaged_official} · 非托管非官方 {nonmanaged_regular}".into()
 }
@@ -314,6 +329,8 @@ fn default_site_types() -> Vec<SiteTypeConfig> {
         kind: "mteam".into(),
         api_base: None,
         scan_cron: default_scan_cron(),
+        deep_scan_cron: default_deep_scan_cron(),
+        deep_scan_pages: default_deep_scan_pages(),
         reclaim_cron: default_reclaim_cron(),
         monitor_cron: default_monitor_cron(),
         // m-team 默认无 H&R 规则：最小做种时长与目标分享率均为 0 ⇒ 种子始终满足 HnR、
@@ -338,6 +355,9 @@ pub struct AccountConfig {
     /// cron 覆盖（None=继承站点类型默认）。
     #[serde(default)]
     pub scan_cron: Option<String>,
+    /// 深挖扫描 cron 覆盖（None=继承站点类型默认；空字符串=本账号关闭深挖拆分）。
+    #[serde(default)]
+    pub deep_scan_cron: Option<String>,
     #[serde(default)]
     pub reclaim_cron: Option<String>,
     #[serde(default)]
@@ -408,6 +428,10 @@ impl AccountConfig {
     /// 解析有效 cron（账号覆盖优先，否则站点类型默认）。
     pub fn scan_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.scan_cron.as_deref().unwrap_or(&st.scan_cron)
+    }
+    /// 深挖扫描有效 cron（账号覆盖优先）。空串=关闭拆分。
+    pub fn deep_scan_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
+        self.deep_scan_cron.as_deref().unwrap_or(&st.deep_scan_cron)
     }
     pub fn reclaim_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.reclaim_cron.as_deref().unwrap_or(&st.reclaim_cron)
@@ -867,6 +891,7 @@ mod tests {
             kind: "mteam".into(),
             api_key: "deadbeef".into(),
             scan_cron: None,
+            deep_scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
             upload_rules: RuleSet::default(),
@@ -951,6 +976,7 @@ accounts:
             kind: "mteam".into(),
             api_key: String::new(),
             scan_cron: Some("0 0 * * * *".into()),
+            deep_scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
             upload_rules: RuleSet::default(),
@@ -981,6 +1007,7 @@ accounts:
             kind: "mteam".into(),
             api_key: String::new(),
             scan_cron: None,
+            deep_scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
             upload_rules: RuleSet::default(),

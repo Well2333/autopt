@@ -27,6 +27,9 @@ pub struct DlCache {
     pub downloading: Vec<DlTorrent>,
     /// T3：全部种子列表（全字段）。
     pub full_list: Vec<DlTorrent>,
+    /// 上行**连续**饱和的起始 unix 秒（0=当前未饱和）。T1 每采样维护：饱和→保持首次时刻；
+    /// 回落→清零。供「上行长期饱和 → 取消极高价值破例(只换不进)」判定（边际上行≈0 时别再进货）。
+    pub saturated_since: i64,
     /// 各级最后更新 unix 秒（0=从未）。
     pub t1_at: i64,
     pub t2_at: i64,
@@ -180,6 +183,7 @@ pub fn spawn(state: crate::state::AppState) {
                     let downloading = client.list_downloading().await.ok();
                     let win = refresh.ema_window_secs as f64;
                     let disp_wins = refresh.dashboard_speed_windows_secs.clone();
+                    let sat_frac = refresh.upload_saturation_pct as f64 / 100.0;
                     state
                         .dl_cache
                         .update(acct, dl, |c| {
@@ -187,6 +191,14 @@ pub fn spawn(state: crate::state::AppState) {
                                 c.observe_upload(s.up_speed as f64, win, dt);
                                 c.observe_display(s.up_speed as f64, s.dl_speed as f64, &disp_wins, dt);
                                 c.speed = s;
+                                // 维护「连续饱和起点」：饱和保持首次时刻，回落清零（EMA 本身抗瞬时抖动）。
+                                if c.upload_saturated(sat_frac) {
+                                    if c.saturated_since == 0 {
+                                        c.saturated_since = now;
+                                    }
+                                } else {
+                                    c.saturated_since = 0;
+                                }
                             }
                             if let Some(d) = downloading {
                                 c.downloading = d;

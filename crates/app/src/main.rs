@@ -158,6 +158,7 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         kind: "mteam".into(),
         api_key: key.trim().to_string(),
         scan_cron: None,
+        deep_scan_cron: None,
         reclaim_cron: None,
         monitor_cron: None,
         upload_rules: Default::default(),

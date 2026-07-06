@@ -88,6 +88,7 @@
             kind: accKind || (cfg.site_types[0]?.kind ?? 'mteam'),
             has_api_key: false,
             scan_cron: null,
+            deep_scan_cron: null,
             reclaim_cron: null,
             monitor_cron: null,
             upload_rules: { rules: [] },

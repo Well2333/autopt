@@ -70,6 +70,12 @@ pub struct Inner {
     /// 各下载器「吞吐饥饿」告警去重（仅内存，边沿触发）：键=`account_id:downloader_id`，
     /// 值=上次告警 unix 秒。持续下不动的盒每小时至多告警一次，避免刷屏；重启后重发一次可接受。
     pub stuck_warn_at: RwLock<std::collections::HashMap<String, i64>>,
+    /// 「最近加过/删过」台账（仅内存、可丢弃瞬态）：键=`(account_id, tid)`。
+    /// 用途：①删除冷却——被回收/死种/付费止损删掉的种 N 小时内不重新准入（打断「删了下轮又加回」
+    /// 死循环，72h 曾白下 305GiB）；②已加台账——tid 解析不出的种（空 comment 老种）每轮都不在
+    /// `existing` 集里，靠此台账挡住重复加种（曾单种 72h 重复加 212 次、每次白耗一次站点下载令牌）。
+    /// 重启丢失可接受：最坏重加一轮，死种检测/加种失败识别数小时内兜底。
+    pub recent_torrents: RwLock<std::collections::HashMap<(String, String), RecentMark>>,
     /// 配置保存防抖代次：每次 PUT 自增，5s 后仅最新一代真正提交（持久化+重建+日志）。
     pub config_gen: std::sync::atomic::AtomicU64,
     /// 最近一次更新检测结果（供 /api/meta 与 WebUI 提示）。
@@ -81,6 +87,39 @@ pub struct Inner {
 pub struct AccountSchedule {
     pub last: i64,
     pub next: i64,
+}
+
+/// 「最近加过/删过」台账条目：时刻 + 类别（类别决定冷却时长，见 orchestrator 的 cooldown 常量）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecentMark {
+    pub ts: i64,
+    pub kind: RecentKind,
+}
+
+/// 台账事件类别。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecentKind {
+    /// 本次运行内已（尝试）加过：挡重复加种（含 qBit 返回 Fails.=已存在的情形）。
+    Added,
+    /// 被死种检测删除：短冷却（源恢复后允许再试——实证同一种隔天源多了能顺利下完）。
+    DeadDeleted,
+    /// 被回收（被动以旧换新/主动回收/冷种轮替/清僵尸）删除：长冷却（刚被判低价值，别马上加回）。
+    EvictDeleted,
+    /// 付费止损删除：长冷却（重加会再次白耗下载量）。
+    StopLossDeleted,
+}
+
+impl RecentKind {
+    /// 该类别的准入封锁时长（秒）。过期即自动失效（读写时顺手清理，防无界增长）。
+    pub fn cooldown_secs(&self) -> i64 {
+        match self {
+            // 已加台账要长：tid 解析不出的种一直在下载器里，台账一失效就恢复每 15 分钟白耗令牌。
+            RecentKind::Added => 48 * 3600,
+            RecentKind::DeadDeleted => 6 * 3600,
+            RecentKind::EvictDeleted => 24 * 3600,
+            RecentKind::StopLossDeleted => 24 * 3600,
+        }
+    }
 }
 
 /// 「浮动自适应」最近一轮快照：κ + 当前生效配额/严格度 + 上行利用率（供 WebUI 实时回显档位）。
@@ -131,6 +170,7 @@ impl AppState {
             account_ratio: RwLock::new(std::collections::HashMap::new()),
             account_profile: RwLock::new(std::collections::HashMap::new()),
             stuck_warn_at: RwLock::new(std::collections::HashMap::new()),
+            recent_torrents: RwLock::new(std::collections::HashMap::new()),
             config_gen: std::sync::atomic::AtomicU64::new(0),
             update_status: RwLock::new(crate::update::UpdateStatus {
                 current: crate::update::current_version().to_string(),
@@ -187,6 +227,29 @@ impl AppState {
     /// 最近 n 条审计事件（最新在前）。
     pub async fn recent_audit(&self, n: usize) -> Vec<AuditEvent> {
         self.audit.recent.read().await.iter().take(n).cloned().collect()
+    }
+
+    /// 记一条「最近加过/删过」台账（空 tid 不记）。顺手清理已过期条目，防 map 无界增长。
+    pub async fn mark_recent(&self, account_id: &str, tid: &str, kind: RecentKind) {
+        if tid.is_empty() {
+            return;
+        }
+        let now = crate::util::now_secs();
+        let mut g = self.recent_torrents.write().await;
+        g.retain(|_, m| now - m.ts < m.kind.cooldown_secs());
+        g.insert((account_id.to_string(), tid.to_string()), RecentMark { ts: now, kind });
+    }
+
+    /// 某账号当前处于准入封锁期（冷却中/已加台账）的 tid 集合快照。
+    pub async fn recent_blocked_tids(&self, account_id: &str) -> std::collections::HashSet<String> {
+        let now = crate::util::now_secs();
+        self.recent_torrents
+            .read()
+            .await
+            .iter()
+            .filter(|((acct, _), m)| acct == account_id && now - m.ts < m.kind.cooldown_secs())
+            .map(|((_, tid), _)| tid.clone())
+            .collect()
     }
 
     /// 让观测库状态与配置一致（运行期开/关 obs，无需重启）。

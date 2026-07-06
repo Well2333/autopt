@@ -455,6 +455,9 @@
           <div class="space-y-2"><span class="lbl">扫描 scan_cron</span>
             <CronPreset value={account.scan_cron} inheritedExpr={siteType?.scan_cron ?? null} onchange={(v) => patch({ scan_cron: v })} />
           </div>
+          <div class="space-y-2"><span class="lbl">深挖扫描 deep_scan_cron</span>
+            <CronPreset value={account.deep_scan_cron} inheritedExpr={siteType?.deep_scan_cron ?? null} onchange={(v) => patch({ deep_scan_cron: v })} />
+          </div>
           <div class="space-y-2"><span class="lbl">监控 monitor_cron</span>
             <CronPreset value={account.monitor_cron} inheritedExpr={siteType?.monitor_cron ?? null} onchange={(v) => patch({ monitor_cron: v })} />
           </div>
