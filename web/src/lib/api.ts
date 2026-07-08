@@ -13,6 +13,7 @@ import type {
   Meta,
   UpdateStatus,
 } from './types';
+import { auth } from './auth.svelte';
 
 export class ApiError extends Error {
   status: number;
@@ -29,14 +30,20 @@ const BASE = '/api';
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(BASE + path, {
-      headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-      ...init,
-    });
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...((init?.headers as Record<string, string>) || {}),
+    };
+    if (auth.token) headers['Authorization'] = `Bearer ${auth.token}`;
+    res = await fetch(BASE + path, { headers, ...init });
   } catch {
     throw new ApiError(0, '网络错误，无法连接到后端');
   }
   const text = await res.text();
+  if (res.status === 401) {
+    auth.require(); // 令牌缺失/失效 → 弹登录框
+    throw new ApiError(401, '未授权：请输入访问令牌', text);
+  }
   if (!res.ok) {
     throw new ApiError(res.status, `请求失败 (${res.status})`, text);
   }
@@ -85,10 +92,12 @@ export const api = {
     if (account) params.set('account', account);
     if (dry) params.set('dry_run', '1');
     const qs = params.toString();
-    return req<{ ok: boolean; added: number; dry_run: boolean }>(
-      qs ? `/scan/run?${qs}` : '/scan/run',
-      { method: 'POST' },
-    );
+    return req<{
+      ok: boolean;
+      added: number;
+      dry_run: boolean;
+      report?: { ts: number; level: string; msg: string }[];
+    }>(qs ? `/scan/run?${qs}` : '/scan/run', { method: 'POST' });
   },
 
   // ===== 推荐：生成刷上行+刷魔力两套规则（带宽自动取各下载器合计）=====
@@ -143,4 +152,19 @@ export const api = {
   updateApply: () => req<{ ok: boolean }>('/update/apply', { method: 'POST' }),
 };
 
-export const EVENTS_URL = BASE + '/events';
+// SSE：EventSource 无法设请求头，令牌经 ?token= 传递（后端中间件兼容此方式）。
+export function eventsUrl(): string {
+  return BASE + '/events' + (auth.token ? `?token=${encodeURIComponent(auth.token)}` : '');
+}
+
+// 登录前校验令牌：用给定令牌试访问受保护端点。返回 'ok' | 'bad'(401) | 'network'(连不上)。
+export async function validateToken(token: string): Promise<'ok' | 'bad' | 'network'> {
+  let res: Response;
+  try {
+    res = await fetch(BASE + '/config', { headers: { Authorization: `Bearer ${token}` } });
+  } catch {
+    return 'network';
+  }
+  if (res.status === 401) return 'bad';
+  return res.ok ? 'ok' : 'network';
+}

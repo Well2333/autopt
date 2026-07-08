@@ -108,6 +108,23 @@
     return last === 0 ? '尚未运行' : fmtRelPast(serverNow - last);
   }
 
+  // 按站点模板渲染「同站做种」括号内明细（占位符替换）。
+  function renderSeedCounts(a: DashboardAccount): string {
+    const sc = a.seed_counts;
+    const total = a.managed_count + (a.nonmanaged_same_site ?? 0);
+    const vals: Record<string, number> = {
+      total,
+      cap: a.seed_cap ?? 0,
+      managed: a.managed_count,
+      nonmanaged: a.nonmanaged_same_site ?? 0,
+      managed_official: sc?.managed_official ?? 0,
+      managed_regular: sc?.managed_regular ?? 0,
+      nonmanaged_official: sc?.nonmanaged_official ?? 0,
+      nonmanaged_regular: sc?.nonmanaged_regular ?? 0,
+    };
+    return (a.seed_count_template ?? '').replace(/\{(\w+)\}/g, (_, k) => String(vals[k] ?? ''));
+  }
+
   function dlFree(a: DashboardAccount): number | null {
     let any = false;
     let sum = 0;
@@ -185,7 +202,7 @@
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-line)] px-5 py-4">
           <div class="flex items-center gap-2.5">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--color-amber)" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/></svg>
-            <span class="num text-base font-bold">{acc.id}</span>
+            <button type="button" class="num text-base font-bold hover:text-[var(--color-amber)] hover:underline" title="打开该账号设置卡" onclick={() => router.go('accounts', { acct: acc.id })}>{acc.id}</button>
             <Badge tone="info">{acc.kind}</Badge>
           </div>
           <button class="btn btn-primary btn-xs" disabled={!!scanning} onclick={() => runScan(acc.id)}>
@@ -212,17 +229,16 @@
             <div class="num text-xs text-[var(--color-ink-faint)]">账号资料尚不可用（可能尚未首次扫描或 API 密钥未配置）。在管种子 {fmtNum(acc.managed_count)}。</div>
           {/if}
 
-          <!-- seed cap (50 做种上限) awareness：托管 + 非托管同站种子 -->
+          <!-- seed cap (50 做种上限) awareness：括号内明细按站点类型模板显示（用户可在全局设置自定义）。 -->
           {#if acc.seed_cap}
             {@const totalSeeds = acc.managed_count + (acc.nonmanaged_same_site ?? 0)}
             {@const saturated = totalSeeds >= acc.seed_cap}
             <div class="num flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.72rem]">
               <span class="text-[var(--color-ink-dim)]">同站做种</span>
               <span class="font-semibold" style="color:{saturated ? 'var(--color-warn)' : 'var(--color-ink)'}">{fmtNum(totalSeeds)} / {acc.seed_cap}</span>
-              {#if (acc.nonmanaged_same_site ?? 0) > 0}
-                <span class="text-[var(--color-ink-faint)]">（托管 {fmtNum(acc.managed_count)} + 非托管 {fmtNum(acc.nonmanaged_same_site)}）</span>
+              {#if acc.seed_count_template && acc.seed_counts}
+                <span class="text-[var(--color-ink-faint)]">（{renderSeedCounts(acc)}）</span>
               {/if}
-              {#if saturated}<span class="text-[var(--color-warn)]">· 基础魔力已饱和，优先官方/高上传种子</span>{/if}
             </div>
           {/if}
 
@@ -251,7 +267,9 @@
               </div>
               <div class="grid gap-3 lg:grid-cols-2">
                 {#each acc.downloaders as dl (dl.id)}
-                  <StorageGauge {dl} />
+                  <button type="button" class="w-full text-left transition hover:brightness-110" title="打开该下载器设置卡" onclick={() => router.go('accounts', { acct: acc.id, dl: dl.id })}>
+                    <StorageGauge {dl} windows={data?.speed_windows_secs ?? [10, 300, 3600]} />
+                  </button>
                 {/each}
               </div>
             </div>

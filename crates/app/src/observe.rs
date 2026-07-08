@@ -1,33 +1,29 @@
 //! 长期观测采样（本地积累，绝不外发）。
 //!
-//! 周期性把每个托管种的「群体（做种/下载人数）+ 实测产出（累计上传/做种时长/当前上行）」
-//! 和账号级「上传/下载/魔力」快照写入本地 SQLite，供日后离线数据分析与（可选）云端调参。
+//! 周期性把每个托管种的「特征（体积/群体/free/官方）+ 实测上传字节产出（累计上传/做种时长）」
+//! 快照写入本地 SQLite，供日后离线回归「哪些特征预测真实上传需求」与（可选）云端调参。
 //! 不含任何隐私字段：无站点用户名/IP/凭据/种子名，只有数值/类别特征。
 //!
-//! 不额外调用站点搜索接口：群体数据取自扫描时顺带填充的内存缓存（可能为空=该种近期未出现在搜索结果里），
-//! 实测产出取自下载器（无需站点请求）。账号魔力快照每轮调一次 profile（低频，约每小时）。
-
-use std::time::Duration;
+//! 账号级魔力快照已移除（其时间线性/淘汰稳健假设已验证，见 docs/guidelines/observation.md）——
+//! 因此本采样**完全不调用站点接口**：群体数据取自扫描顺带填充的内存缓存（可能为空=该种近期未出现在搜索结果里），
+//! 实测产出取自下载器。零额外站点请求。
 
 use autopt_core::model::tags;
 
 use crate::state::AppState;
 
-/// 采样目标快照：(账号 id, 站点适配器, [(下载器 id, 客户端)])。
-type SampleTarget = (
-    String,
-    std::sync::Arc<dyn autopt_site::SiteAdapter>,
-    Vec<(String, std::sync::Arc<dyn autopt_downloader::Downloader>)>,
-);
+/// 采样目标快照：(账号 id, [(下载器 id, 客户端)])。不再需要站点适配器（已无账号级 profile 调用）。
+type SampleTarget = (String, Vec<(String, std::sync::Arc<dyn autopt_downloader::Downloader>)>);
 
-/// 采样间隔（秒）。低频即可——这是长期趋势数据，不是实时监控。
-const SAMPLE_INTERVAL_SECS: u64 = 3600;
+/// 采样计划的回退间隔（秒；cron 非法时用）。低频即可——长期趋势数据，非实时监控。
+const SAMPLE_FALLBACK_SECS: u64 = 3600;
 
-/// 启动后台采样循环。
+/// 启动后台采样循环（cron 驱动，默认每小时）。（G1：定时任务一律 cron。）
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(SAMPLE_INTERVAL_SECS)).await;
+            let cron = state.config.read().await.global.observation.sample_cron.clone();
+            tokio::time::sleep(crate::cronutil::sleep_dur(&cron, crate::util::now_secs(), SAMPLE_FALLBACK_SECS)).await;
             sample_once(&state).await;
         }
     });
@@ -49,7 +45,6 @@ async fn sample_once(state: &AppState) {
             .map(|a| {
                 (
                     a.id.clone(),
-                    a.site.clone(),
                     a.downloaders.iter().map(|d| (d.id.clone(), d.client.clone())).collect(),
                 )
             })
@@ -57,8 +52,7 @@ async fn sample_once(state: &AppState) {
     };
 
     let mut t_rows = 0usize;
-    for (aid, site, dls) in &accounts {
-        let mut managed = 0i64;
+    for (aid, dls) in &accounts {
         for (_dl_id, client) in dls {
             let list = match client.list().await {
                 Ok(l) => l,
@@ -68,8 +62,7 @@ async fn sample_once(state: &AppState) {
                 if !t.tags.iter().any(|x| x == tags::ROOT) {
                     continue;
                 }
-                managed += 1;
-                let tid = match tags::parse_tid(&t.tags) {
+                let tid = match tags::resolve_tid(&t.comment, &t.tags) {
                     Some(id) => id,
                     None => continue,
                 };
@@ -82,7 +75,7 @@ async fn sample_once(state: &AppState) {
                 if let Err(e) = obs
                     .insert_obs_torrent(
                         now, aid, &tid, t.size, si.seeders, si.leechers, discount, free_remaining,
-                        si.official, t.uploaded, t.seeding_time, t.upspeed,
+                        si.official, t.uploaded, t.seeding_time,
                     )
                     .await
                 {
@@ -91,12 +84,6 @@ async fn sample_once(state: &AppState) {
                     t_rows += 1;
                 }
             }
-        }
-        // 账号级快照（魔力/上传/下载），用于反推魔力相关变量。
-        if let Ok(Some(p)) = site.profile().await {
-            let _ = obs
-                .insert_obs_account(now, aid, p.uploaded, p.downloaded, p.bonus, managed)
-                .await;
         }
     }
     if t_rows > 0 {

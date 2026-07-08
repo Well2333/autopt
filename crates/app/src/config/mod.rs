@@ -1,15 +1,11 @@
 //! 配置模型与持久化（v2 以账号为核心，spec 2026-06-27）。
-//! 仅持久化配置 + 加密凭据 + 可选审计；无运行态台账。
-
-pub mod crypto;
+//! 凭据以**明文**存于 `config.yaml`（不再加密、不再生成 master.key）；无运行态台账。
 
 use anyhow::Context;
 use autopt_core::rules::RuleSet;
 use autopt_core::scope::ManagementScope;
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 // ===================== 顶层 =====================
 
@@ -58,6 +54,9 @@ pub struct GlobalConfig {
     /// 选种/推荐「预算」调参（运行期可改、无需重编译）。默认值 = 历史硬编码值。
     #[serde(default)]
     pub tuning: autopt_core::tuning::RecommendTuning,
+    /// 养号偏好「浮动自适应」常量：随上行利用率/做种成熟度自动调权重·严格度·配额。默认启用。
+    #[serde(default)]
+    pub adaptive: autopt_core::adaptive::AdaptiveConsts,
     /// 本地观测（实验性）：是否开启逐种/账号采样写入独立库。默认关。
     #[serde(default)]
     pub observation: ObservationConfig,
@@ -67,14 +66,27 @@ pub struct GlobalConfig {
     /// 自动更新设置。
     #[serde(default)]
     pub update: UpdateConfig,
+    /// WebUI/API 访问令牌（明文）。所有 `/api/*`（除 `/api/health`）须携带它（`Authorization: Bearer <token>`
+    /// 或 `?token=`）。空=启动时自动生成并写回 `config.yaml`；绝不出现在 WebUI 响应里（仅回 `has_api_token`）。
+    #[serde(default)]
+    pub api_token: String,
 }
 
 /// 本地观测（实验性功能）。开启后逐小时把在管种/账号快照写入 `data/observations.db`，无限保留，
 /// 供日后离线分析/调 `tuning`。**不保证有效**。默认关闭、关时不建库。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObservationConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// 采样计划（cron，6 段含秒）。默认每小时 `0 0 * * * *`。（G1：定时任务一律 cron 驱动。）
+    #[serde(default = "default_sample_cron")]
+    pub sample_cron: String,
+}
+
+impl Default for ObservationConfig {
+    fn default() -> Self {
+        ObservationConfig { enabled: false, sample_cron: default_sample_cron() }
+    }
 }
 
 /// 文件日志设置。
@@ -131,11 +143,14 @@ pub struct UpdateConfig {
     /// 是否定期检测新版本（仅检测/提示，不会自动安装）。默认开。
     #[serde(default = "yes")]
     pub auto_check: bool,
+    /// 检测计划（cron，6 段含秒）。默认每 6 小时 `0 0 */6 * * *`。（G1：定时任务一律 cron 驱动。）
+    #[serde(default = "default_check_cron")]
+    pub check_cron: String,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
-        UpdateConfig { auto_check: true }
+        UpdateConfig { auto_check: true, check_cron: default_check_cron() }
     }
 }
 
@@ -160,6 +175,14 @@ pub struct RefreshConfig {
     /// 上行饱和阈值百分比。默认 90，范围 50–100。
     #[serde(default = "d_satpct")]
     pub upload_saturation_pct: u8,
+    /// 仪表盘下载器卡片「近一段时间下/上行均速」的三个平滑时间窗（秒）。默认 [T1(10)、300(5分钟)、3600(1小时)]。
+    /// 每个窗下限 = t1_secs（不能低于采样间隔,否则均值无意义）,上限 3600。
+    #[serde(default = "d_dash_wins")]
+    pub dashboard_speed_windows_secs: Vec<u64>,
+    /// 账号资料（分享率/上传下载量）刷新计划（cron，6 段含秒）。默认每 5 分钟 `0 */5 * * * *`。
+    /// 打站点 API，勿设过频。（G1：定时任务一律 cron 驱动；T1/T2/T3 为高频采样间隔故保留秒数。）
+    #[serde(default = "default_profile_cron")]
+    pub profile_cron: String,
 }
 
 impl Default for RefreshConfig {
@@ -171,6 +194,8 @@ impl Default for RefreshConfig {
             site_secs: d_site(),
             ema_window_secs: d_ema(),
             upload_saturation_pct: d_satpct(),
+            dashboard_speed_windows_secs: d_dash_wins(),
+            profile_cron: default_profile_cron(),
         }
     }
 }
@@ -185,12 +210,41 @@ impl RefreshConfig {
             site_secs: self.site_secs.clamp(60, 3600),
             ema_window_secs: self.ema_window_secs.clamp(5, 600),
             upload_saturation_pct: self.upload_saturation_pct.clamp(50, 100),
+            // 每个展示均速窗口夹到 [t1, 3600]（不能低于采样间隔）；空则回退默认三档。
+            dashboard_speed_windows_secs: {
+                let t1 = self.t1_secs.clamp(1, 60);
+                let mut v: Vec<u64> = self
+                    .dashboard_speed_windows_secs
+                    .iter()
+                    .map(|w| (*w).clamp(t1, 3600))
+                    .collect();
+                if v.is_empty() {
+                    v = d_dash_wins();
+                }
+                v
+            },
+            profile_cron: self.profile_cron.clone(),
         }
     }
 }
 
+fn default_profile_cron() -> String {
+    "0 */5 * * * *".into()
+}
+fn default_sample_cron() -> String {
+    "0 0 * * * *".into()
+}
+fn default_check_cron() -> String {
+    "0 0 */6 * * *".into()
+}
+fn default_summary_cron() -> String {
+    "0 0 */6 * * *".into()
+}
 fn d_t1() -> u64 {
     10
+}
+fn d_dash_wins() -> Vec<u64> {
+    vec![10, 300, 3600]
 }
 fn d_t2() -> u64 {
     60
@@ -211,9 +265,9 @@ fn d_satpct() -> u8 {
 /// cf 隧道：配了命名隧道用命名的，否则回退 trycloudflare（spec §9）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TunnelConfig {
-    /// 命名隧道 token（加密）；空=用 trycloudflare 临时隧道。
+    /// 命名隧道 token（明文）；空=用 trycloudflare 临时隧道。
     #[serde(default)]
-    pub named_token_enc: String,
+    pub named_token: String,
     /// 命名隧道对外域名（如 autopt.example.com）。
     #[serde(default)]
     pub named_hostname: String,
@@ -228,6 +282,14 @@ pub struct SiteTypeConfig {
     pub api_base: Option<String>,
     #[serde(default = "default_scan_cron")]
     pub scan_cron: String,
+    /// 深挖扫描 cron（低频翻页挖大免费/冷门魔力种；`scan_cron` 退化为浅扫追新）。
+    /// 空字符串/非法 cron = 关闭拆分：不排深挖任务，浅扫轮回退历史全量 pass 集。
+    /// 默认每 2 小时第 37 分（错开浅扫的 :00/:15/:30/:45 时点，避免同 tick 叠发搜索撞限频）。
+    #[serde(default = "default_deep_scan_cron")]
+    pub deep_scan_cron: String,
+    /// 深挖翻页数（免费·按体积降序 p1..N，每页 100）。夹 [1,10]。默认 3（覆盖前 300 个大免费种）。
+    #[serde(default = "default_deep_scan_pages")]
+    pub deep_scan_pages: u32,
     #[serde(default = "default_reclaim_cron")]
     pub reclaim_cron: String,
     #[serde(default = "default_monitor_cron")]
@@ -240,9 +302,30 @@ pub struct SiteTypeConfig {
     /// 该类站点是否默认走代理（与全局代理范围 site 取或）。
     #[serde(default)]
     pub use_proxy: bool,
-    /// 是否默认下载成人区种子（账号可覆盖）。默认关。
+    /// 仪表盘「同站做种」括号内明细的显示模板（**按站点类型自定义**，不同站点计数含义/侧重不同）。
+    /// 占位符：`{total}` `{cap}` `{managed}` `{nonmanaged}` `{managed_official}` `{managed_regular}`
+    /// `{nonmanaged_official}` `{nonmanaged_regular}`。空=不显示括号明细。
+    #[serde(default = "default_seed_count_template")]
+    pub seed_count_template: String,
+    /// 全站限免（site-wide free）窗口 + 激进抢种常量。**按站点类型独立**——限免是**单个站点**的事件，
+    /// 不同站点各有各的窗口，绝不能共用（放 global 会导致多站点被一起当限免）。**默认关闭**。
     #[serde(default)]
-    pub include_adult: bool,
+    pub free_window: autopt_core::free_window::FreeWindowConsts,
+}
+
+fn default_paid_min_surplus_gb() -> f64 {
+    100.0
+}
+
+fn default_deep_scan_cron() -> String {
+    "0 37 */2 * * *".into()
+}
+fn default_deep_scan_pages() -> u32 {
+    3
+}
+
+fn default_seed_count_template() -> String {
+    "官方 {managed_official} · 非官方 {managed_regular} · 非托管官方 {nonmanaged_official} · 非托管非官方 {nonmanaged_regular}".into()
 }
 
 fn default_site_types() -> Vec<SiteTypeConfig> {
@@ -250,6 +333,8 @@ fn default_site_types() -> Vec<SiteTypeConfig> {
         kind: "mteam".into(),
         api_base: None,
         scan_cron: default_scan_cron(),
+        deep_scan_cron: default_deep_scan_cron(),
+        deep_scan_pages: default_deep_scan_pages(),
         reclaim_cron: default_reclaim_cron(),
         monitor_cron: default_monitor_cron(),
         // m-team 默认无 H&R 规则：最小做种时长与目标分享率均为 0 ⇒ 种子始终满足 HnR、
@@ -257,7 +342,8 @@ fn default_site_types() -> Vec<SiteTypeConfig> {
         hnr_min_seed_secs: 0,
         hnr_target_ratio: 0.0,
         use_proxy: false,
-        include_adult: false,
+        seed_count_template: default_seed_count_template(),
+        free_window: autopt_core::free_window::FreeWindowConsts::default(),
     }]
 }
 
@@ -267,11 +353,15 @@ fn default_site_types() -> Vec<SiteTypeConfig> {
 pub struct AccountConfig {
     pub id: String,
     pub kind: String, // 站点类型
+    /// 站点 API Key（明文存盘）。
     #[serde(default)]
-    pub api_key_enc: String,
+    pub api_key: String,
     /// cron 覆盖（None=继承站点类型默认）。
     #[serde(default)]
     pub scan_cron: Option<String>,
+    /// 深挖扫描 cron 覆盖（None=继承站点类型默认；空字符串=本账号关闭深挖拆分）。
+    #[serde(default)]
+    pub deep_scan_cron: Option<String>,
     #[serde(default)]
     pub reclaim_cron: Option<String>,
     #[serde(default)]
@@ -287,23 +377,43 @@ pub struct AccountConfig {
     /// HnR 覆盖（None=继承站点类型默认）。
     #[serde(default)]
     pub min_seed_secs: Option<i64>,
-    #[serde(default)]
-    pub target_ratio: Option<f64>,
+    /// H&R **达标分享率**（做种约束）：做种到此分享率即视为满足 H&R、可回收。None=继承站点类型默认。
+    /// （原 `target_ratio`，G3 正名以区别于「下载消耗保护」的 `paid_min_ratio`。）
+    #[serde(default, alias = "target_ratio")]
+    pub hnr_target_ratio: Option<f64>,
     #[serde(default)]
     pub allow_break_hnr: bool,
+    /// 是否允许下载**非免费**种子（会消耗下载量）。**默认 false**：任何增加下载量的行为不默认开启。
+    /// 开启后才会下载非免费的官方种等；并受 `paid_min_ratio` 保护分享率下限保护。
+    #[serde(default)]
+    pub allow_paid_download: bool,
+    /// **保护分享率下限**（下载消耗保护，**纯账号级**，无站点默认）：账号当前分享率跌破此值即暂停全部
+    /// 非免费种下载（仅 >0 时生效）。默认 0（不设下限）。（原 `min_ratio`。）
+    #[serde(default, alias = "min_ratio")]
+    pub paid_min_ratio: f64,
+    /// 付费下载的**上传冗余下限**（GiB，规则1.5）：账号累计上传超出累计下载此值以上才允许付费下载。
+    /// 分享率之外的绝对量安全垫（高分享率但基数小的新号经不起一个大付费种冲击）。默认 100。0=不启用。
+    #[serde(default = "default_paid_min_surplus_gb")]
+    pub paid_min_surplus_gb: f64,
     /// 加种配额：上行类占比 %（0–100，余下为魔力类）。0=禁用刷上行；100=禁用刷魔力。
-    #[serde(default = "default_upload_share")]
+    /// `auto_tune` 开时由浮动自适应 κ 实时驱动（滑条只读显示当前档）；关时为手动值。
+    /// 容错反序列化：缺失或显式 `null`（历史遗留值）→ 默认 50。
+    #[serde(default = "default_upload_share", deserialize_with = "de_upload_share")]
     pub upload_share: u8,
     /// 推荐向导筛选严格度 0–100（0=宽松/量多，100=严格/质量高）。仅用于「应用推荐」生成规则。
     #[serde(default = "default_strictness")]
     pub recommend_strictness: u8,
+    /// 养号偏好「自动调节」：开启后由浮动自适应(κ)实时调严格度/配额（像自动换挡），
+    /// 上面两个滑条变为只读显示当前档位；关闭则手动拖动+应用。默认开启。
+    #[serde(default = "yes")]
+    pub auto_tune: bool,
     #[serde(default = "default_max_add")]
     pub max_add_per_cycle: u32,
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// 是否下载成人区种子；None=继承站点类型默认。
+    /// 是否下载成人区种子（**纯账号级**，无站点默认）。默认关。
     #[serde(default)]
-    pub include_adult: Option<bool>,
+    pub include_adult: bool,
     /// 下设的若干下载器（嵌套，1:1 归属本账号）。
     #[serde(default)]
     pub downloaders: Vec<DownloaderConfig>,
@@ -314,11 +424,12 @@ impl AccountConfig {
     pub fn upload_share(&self) -> u8 {
         self.upload_share.min(100)
     }
-    /// 把每轮 max_add 拆成 (上行配额, 魔力配额)。某档为 0 即该类禁用。
-    pub fn quota_split(&self) -> (u32, u32) {
-        let total = self.max_add_per_cycle;
+    /// 把**指定总量** total 用 upload_share 拆成 (上行配额, 魔力配额)。某档为 0 即该类禁用。
+    /// total 应为**本轮有效** max_add（全站限免时为放大后的 `o.max_add`，否则为 `max_add_per_cycle`），
+    /// 否则限免的加种放大会被基准配额静默压回（历史回归）。
+    pub fn quota_split_total(&self, total: u32, share: u8) -> (u32, u32) {
         // u64 防溢出；四舍五入。
-        let up = (((total as u64) * (self.upload_share() as u64) + 50) / 100) as u32;
+        let up = (((total as u64) * (share.min(100) as u64) + 50) / 100) as u32;
         let up = up.min(total);
         (up, total - up)
     }
@@ -326,21 +437,26 @@ impl AccountConfig {
     pub fn scan_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.scan_cron.as_deref().unwrap_or(&st.scan_cron)
     }
+    /// 深挖扫描有效 cron（账号覆盖优先）。空串=关闭拆分。
+    pub fn deep_scan_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
+        self.deep_scan_cron.as_deref().unwrap_or(&st.deep_scan_cron)
+    }
     pub fn reclaim_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.reclaim_cron.as_deref().unwrap_or(&st.reclaim_cron)
     }
     pub fn monitor_cron<'a>(&'a self, st: &'a SiteTypeConfig) -> &'a str {
         self.monitor_cron.as_deref().unwrap_or(&st.monitor_cron)
     }
-    /// 是否下载成人区（账号覆盖优先，否则站点类型默认）。
-    pub fn include_adult(&self, st: &SiteTypeConfig) -> bool {
-        self.include_adult.unwrap_or(st.include_adult)
-    }
     pub fn min_seed_secs(&self, st: &SiteTypeConfig) -> i64 {
         self.min_seed_secs.unwrap_or(st.hnr_min_seed_secs)
     }
-    pub fn target_ratio(&self, st: &SiteTypeConfig) -> f64 {
-        self.target_ratio.unwrap_or(st.hnr_target_ratio)
+    /// **生效的**付费保护分享率下限：配置值钳到软件地板 2.0 以上（用户不能设更低；
+    /// 存盘值保持原样不改写，仅使用处生效——绝不擅动用户配置）。
+    pub fn paid_min_ratio_eff(&self) -> f64 {
+        autopt_core::paid_protection::effective_paid_min_ratio(self.paid_min_ratio)
+    }
+    pub fn hnr_target_ratio(&self, st: &SiteTypeConfig) -> f64 {
+        self.hnr_target_ratio.unwrap_or(st.hnr_target_ratio)
     }
     pub fn downloader(&self, id: &str) -> Option<&DownloaderConfig> {
         self.downloaders.iter().find(|d| d.id == id)
@@ -356,12 +472,13 @@ impl AccountConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloaderConfig {
     pub id: String,
-    pub kind: String, // qbittorrent | transmission
+    pub kind: String, // qbittorrent(唯一受支持后端;transmission 已移除,见 state.rs 弃用分支)
     pub url: String,
     #[serde(default)]
     pub username: String,
+    /// 下载器密码（明文存盘）。
     #[serde(default)]
-    pub password_enc: String,
+    pub password: String,
     /// 此下载器容量上限（字节）；None=不限。
     #[serde(default)]
     pub capacity_cap: Option<u64>,
@@ -385,10 +502,57 @@ pub struct DownloaderConfig {
     /// - `Active`（主动，含被动）：定时维持预留 + 加种时以旧换新。
     #[serde(default)]
     pub reclaim_strategy: ReclaimStrategy,
+    /// 种子偏好：均衡(默认)/偏好上行/仅上行/偏好魔力/仅魔力。「仅」类硬性拒收另一类型新种。
+    #[serde(default)]
+    pub preference: DownloaderPreference,
     #[serde(default = "yes")]
     pub paused_on_add: bool,
+    /// 「魔力保活」：强制做种(绕过队列)魔力最高的 N 个**低上传**在管做种，防其被下载器排队停种丢魔力。
+    /// 0=关闭（默认）。注意：qBit 无每种连接数限制（仅全局），故用下方上传限速 + N 数量本身限制资源。
+    #[serde(default)]
+    pub force_seed_top_n: u32,
+    /// 每个被强制做种种子的上传限速(B/s)，0=不限。压低单种资源/带宽占用（魔力不依赖上传速度）。
+    #[serde(default)]
+    pub force_seed_upload_limit_bps: u64,
+    /// 清理「槽外零魔力零上传僵尸非官方种」：非官方魔力仅前 50 计，排在 50 名外的非官方产零魔力；
+    /// 若又长期零上传即纯占空间的僵尸。开启后每轮回收(含 passive、不依赖容量压力)清理这类种，
+    /// 在传的一律保住(保上行)、官方/新囤(3天内)/受保护/未满 HnR 全免。默认开启。
+    #[serde(default = "yes")]
+    pub prune_out_of_slot_regulars: bool,
+    /// 按文件可用性优化下载(仅 qBit)。见 [`FileOptimize`]。默认 `Reorder`(rarest-first 重排,对魔力种也安全)。
+    #[serde(default)]
+    pub file_optimize: FileOptimize,
+    /// 收种硬过滤（与 `preference` 路由正交）：该下载器只收哪类新种。默认两类都收。
+    #[serde(default)]
+    pub accepts: Accepts,
     #[serde(default = "yes")]
     pub enabled: bool,
+}
+
+/// 文件级下载优化强度(仅 qBit 生效;强度递进,用 enum 消灭"关文件却不跑优化器"这类非法组合)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOptimize {
+    /// 关闭:不碰任何文件优先级。
+    Off,
+    /// 重排(默认):对所有种按可用性 rarest-first 重排优先级(优先下低可用文件,加速冷门大种完成、更平滑),
+    /// **绝不关文件**——对魔力种安全,在 H&R 站也安全(种子照常下满)。
+    #[default]
+    Reorder,
+    /// 重排 + 关高可用文件:在 Reorder 基础上,对「刷上行且下满后也无魔力前途」的种额外关掉高可用文件、
+    /// 只下稀缺子集抢上传(小盘刷超容量大包)。**仅无 H&R 站生效**(关文件=永不 100% 完整,H&R 站会重罚)。
+    ReorderAndDeselect,
+}
+
+impl FileOptimize {
+    /// 是否启用优先级重排(Reorder 及以上)。
+    pub fn reorder_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+    /// 是否允许关闭高可用文件(仅 ReorderAndDeselect)。
+    pub fn deselect_enabled(&self) -> bool {
+        matches!(self, Self::ReorderAndDeselect)
+    }
 }
 
 /// 回收策略（二选一，回收始终开启）。
@@ -400,6 +564,70 @@ pub enum ReclaimStrategy {
     Passive,
     /// 主动（含被动）：定时维持预留空间 + 加种时以旧换新。
     Active,
+}
+
+/// 下载器**路由偏好**（纯路由）：多下载器时把某类候选优先路由到谁。不再承担「硬拒收」职责——
+/// 那已拆到 [`Accepts`]。仅影响**添加新种**的路由权重；不影响回收。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloaderPreference {
+    /// 均衡（默认）：路由不偏向。
+    #[default]
+    Balanced,
+    /// 偏好上行：刷上行种路由权重×2。适合带宽高的机器。
+    PreferUpload,
+    /// 偏好魔力：刷魔力种路由权重×2。适合容量大、带宽低的机器。
+    PreferBonus,
+}
+
+// 旧配置兼容:曾有 upload_only/bonus_only 两变体（兼含硬拒收）。硬拒收已迁到 `accepts`,
+// 路由部分回落均衡;旧值仍能无损反序列化（不 crash）。**非一次性迁移代码**（每次 load 都跑的容错反序列化）。
+impl<'de> Deserialize<'de> for DownloaderPreference {
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match String::deserialize(d)?.as_str() {
+            "prefer_upload" => Self::PreferUpload,
+            "prefer_bonus" | "bonus_only" => Self::PreferBonus,
+            _ => Self::Balanced, // balanced / upload_only / 未知
+        })
+    }
+}
+
+impl DownloaderPreference {
+    /// 多下载器路由软加权：偏好该类型→×2，反向→×0.5，均衡→×1。
+    pub fn weight_bias(&self, is_upload: bool) -> f64 {
+        match (self, is_upload) {
+            (Self::PreferUpload, true) | (Self::PreferBonus, false) => 2.0,
+            (Self::PreferUpload, false) | (Self::PreferBonus, true) => 0.5,
+            _ => 1.0,
+        }
+    }
+}
+
+/// 下载器**收种硬过滤**：该下载器物理上只收哪类新种（与路由偏好正交）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accepts {
+    /// 两类都收（默认）。
+    #[default]
+    Both,
+    /// 仅上行：硬拒收刷魔力种。
+    UploadOnly,
+    /// 仅魔力：硬拒收刷上行种。
+    BonusOnly,
+}
+
+impl Accepts {
+    /// 是否接受「刷上行」类新种。
+    pub fn allows_upload(&self) -> bool {
+        !matches!(self, Self::BonusOnly)
+    }
+    /// 是否接受「刷魔力」类新种。
+    pub fn allows_bonus(&self) -> bool {
+        !matches!(self, Self::UploadOnly)
+    }
 }
 
 impl DownloaderConfig {
@@ -472,8 +700,10 @@ pub struct NotificationConfig {
     pub channels: Vec<ChannelConfig>,
     #[serde(default)]
     pub events: std::collections::BTreeMap<String, autopt_notify::RoutingSetting>,
-    #[serde(default = "default_summary_interval")]
-    pub summary_interval_secs: u64,
+    /// 定期摘要计划（cron，6 段含秒）。默认每 6 小时 `0 0 */6 * * *`（等价旧 21600s）。
+    /// （G1：定时任务一律 cron 驱动。旧 `summary_interval_secs` 已移除；旧配置该键被 serde 忽略。）
+    #[serde(default = "default_summary_cron")]
+    pub summary_cron: String,
 }
 
 impl Default for NotificationConfig {
@@ -482,7 +712,7 @@ impl Default for NotificationConfig {
             enabled: true,
             channels: vec![],
             events: Default::default(),
-            summary_interval_secs: default_summary_interval(),
+            summary_cron: default_summary_cron(),
         }
     }
 }
@@ -524,11 +754,15 @@ fn default_max_add() -> u32 {
 fn default_upload_share() -> u8 {
     50
 }
+/// 容错:缺省/显式 null 都落到默认(兼容历史曾把 upload_share 存为 null 的配置)。
+fn de_upload_share<'de, D>(d: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<u8>::deserialize(d)?.unwrap_or_else(default_upload_share))
+}
 fn default_strictness() -> u8 {
     50
-}
-fn default_summary_interval() -> u64 {
-    21_600
 }
 fn default_scan_cron() -> String {
     "0 */15 * * * *".into() // 每 15 分钟
@@ -565,13 +799,19 @@ pub fn load_config(data_dir: &Path) -> anyhow::Result<Config> {
     }
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("读取 {}", path.display()))?;
-    serde_yml::from_str(&text).context("解析 config.yaml")
+    let cfg: Config = serde_yml::from_str(&text).context("解析 config.yaml")?;
+    Ok(cfg)
 }
 
 /// 保存配置到 `config.yaml`：先把旧文件备份为 `config.yaml.bak`（只留一份），再原子写（temp+rename）。
 pub fn save_config(data_dir: &Path, cfg: &Config) -> anyhow::Result<()> {
-    let path = config_path(data_dir);
     let yaml = serde_yml::to_string(cfg).context("序列化配置为 YAML")?;
+    write_yaml_atomic(data_dir, &yaml)
+}
+
+/// 原子写 `config.yaml`（先备份旧文件为 .bak，再 temp+rename）。
+fn write_yaml_atomic(data_dir: &Path, yaml: &str) -> anyhow::Result<()> {
+    let path = config_path(data_dir);
     if path.exists() {
         let bak = path.with_extension("yaml.bak");
         let _ = std::fs::copy(&path, &bak);
@@ -580,34 +820,6 @@ pub fn save_config(data_dir: &Path, cfg: &Config) -> anyhow::Result<()> {
     std::fs::write(&tmp, yaml.as_bytes()).with_context(|| format!("写入 {}", tmp.display()))?;
     std::fs::rename(&tmp, &path).with_context(|| format!("重命名到 {}", path.display()))?;
     Ok(())
-}
-
-/// 一次性迁移：若存在旧 `autopt.db` 且尚无 `config.yaml`，把 db 里的 config 读出写成 yaml。
-/// 仅迁移配置；旧 db 中的历史观测数据保持原样（可手动删除）。返回是否发生了迁移。
-pub async fn migrate_db_to_yaml(data_dir: &Path) -> anyhow::Result<bool> {
-    let yaml = config_path(data_dir);
-    let db = data_dir.join("autopt.db");
-    if yaml.exists() || !db.exists() {
-        return Ok(false);
-    }
-    let url = format!("sqlite://{}", db.display());
-    let opts = SqliteConnectOptions::from_str(&url)?.create_if_missing(false);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
-    let row: Option<(String,)> = sqlx::query_as("SELECT value FROM kv WHERE key='config'")
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten();
-    pool.close().await;
-    let Some((v,)) = row else {
-        return Ok(false);
-    };
-    let cfg: Config = serde_json::from_str(&v).context("解析旧 db 配置")?;
-    save_config(data_dir, &cfg)?;
-    Ok(true)
 }
 
 // ===================== 校验（安全引擎，spec §6） =====================
@@ -656,6 +868,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preference_routing_and_accepts_filter() {
+        use DownloaderPreference::*;
+        // 路由偏好（纯路由）：偏好类型加权、反向降权、均衡=1。
+        assert_eq!(Balanced.weight_bias(true), 1.0);
+        assert_eq!(Balanced.weight_bias(false), 1.0);
+        assert!(PreferUpload.weight_bias(true) > PreferUpload.weight_bias(false));
+        assert!(PreferBonus.weight_bias(false) > PreferBonus.weight_bias(true));
+        assert_eq!(DownloaderPreference::default(), Balanced);
+        // 收种硬过滤（正交）。
+        assert!(Accepts::Both.allows_upload() && Accepts::Both.allows_bonus());
+        assert!(Accepts::UploadOnly.allows_upload() && !Accepts::UploadOnly.allows_bonus());
+        assert!(!Accepts::BonusOnly.allows_upload() && Accepts::BonusOnly.allows_bonus());
+        assert_eq!(Accepts::default(), Accepts::Both);
+        // 旧值兼容：upload_only→路由均衡；bonus_only→偏好魔力（硬拒收迁到 accepts）。
+        let p: DownloaderPreference = serde_yml::from_str("bonus_only").unwrap();
+        assert_eq!(p, PreferBonus);
+        let p2: DownloaderPreference = serde_yml::from_str("upload_only").unwrap();
+        assert_eq!(p2, Balanced);
+    }
+
+    #[test]
     fn config_yaml_roundtrip_and_backup() {
         let dir = std::env::temp_dir().join(format!("autopt_cfg_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -669,21 +902,26 @@ mod tests {
         cfg.accounts.push(AccountConfig {
             id: "a1".into(),
             kind: "mteam".into(),
-            api_key_enc: "deadbeef".into(),
+            api_key: "deadbeef".into(),
             scan_cron: None,
+            deep_scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
             upload_rules: RuleSet::default(),
             bonus_rules: RuleSet::default(),
             retention_rules: RuleSet::default(),
             min_seed_secs: None,
-            target_ratio: None,
+            hnr_target_ratio: None,
             allow_break_hnr: false,
+            allow_paid_download: false,
+            paid_min_ratio: 0.0,
+            paid_min_surplus_gb: 100.0,
             upload_share: 50,
             recommend_strictness: 50,
+            auto_tune: true,
             max_add_per_cycle: 5,
             enabled: true,
-            include_adult: None,
+            include_adult: false,
             downloaders: vec![],
         });
         save_config(&dir, &cfg).unwrap();
@@ -705,6 +943,43 @@ mod tests {
         assert_eq!(c.global.logging.level, "info");
         assert_eq!(c.global.logging.keep_files, 30);
         assert!(c.global.update.auto_check);
+        // G1 新 cron 字段默认补齐、合法。
+        assert_eq!(c.global.notifications.summary_cron, "0 0 */6 * * *");
+        assert_eq!(c.global.update.check_cron, "0 0 */6 * * *");
+        assert_eq!(c.global.observation.sample_cron, "0 0 * * * *");
+        assert_eq!(c.global.refresh.clamped().profile_cron, "0 */5 * * * *");
+        assert!(crate::cronutil::is_valid(&c.global.notifications.summary_cron));
+    }
+
+    #[test]
+    fn legacy_account_fields_alias_and_default() {
+        // G2/G3 兼容：旧字段名/旧值无损读入新 schema（serde alias/default，零迁移代码）。
+        let y = "\
+accounts:
+  - id: a
+    kind: mteam
+    target_ratio: 1.5
+    min_ratio: 2.0
+    upload_share: 85
+    global: {}
+";
+        let c: Config = serde_yml::from_str(y).unwrap();
+        let a = &c.accounts[0];
+        assert_eq!(a.hnr_target_ratio, Some(1.5), "target_ratio→hnr_target_ratio");
+        assert_eq!(a.paid_min_ratio, 2.0, "min_ratio→paid_min_ratio(纯账号级 f64)");
+        assert_eq!(a.upload_share, 85, "upload_share 原样读入");
+        // 旧 summary_interval_secs 键被忽略、不报错。
+        let y2 = "global:\n  notifications:\n    summary_interval_secs: 9999\naccounts: []\n";
+        let c2: Config = serde_yml::from_str(y2).unwrap();
+        assert_eq!(c2.global.notifications.summary_cron, "0 0 */6 * * *");
+        // upload_share 缺省 → 默认 50。
+        let y3 = "accounts:\n  - id: b\n    kind: mteam\n";
+        let c3: Config = serde_yml::from_str(y3).unwrap();
+        assert_eq!(c3.accounts[0].upload_share, 50);
+        // 历史遗留:upload_share 显式 null + 已废弃 objective 键 → 容错落默认、objective 被忽略。
+        let y4 = "accounts:\n  - id: c\n    kind: mteam\n    objective: max_bonus\n    upload_share: null\n";
+        let c4: Config = serde_yml::from_str(y4).unwrap();
+        assert_eq!(c4.accounts[0].upload_share, 50, "null upload_share 容错→50");
     }
 
     #[test]
@@ -713,21 +988,26 @@ mod tests {
         let acct = AccountConfig {
             id: "a".into(),
             kind: "mteam".into(),
-            api_key_enc: String::new(),
+            api_key: String::new(),
             scan_cron: Some("0 0 * * * *".into()),
+            deep_scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
             upload_rules: RuleSet::default(),
             bonus_rules: RuleSet::default(),
             retention_rules: RuleSet::default(),
             min_seed_secs: None,
-            target_ratio: None,
+            hnr_target_ratio: None,
             allow_break_hnr: false,
+            allow_paid_download: false,
+            paid_min_ratio: 0.0,
+            paid_min_surplus_gb: 100.0,
             upload_share: 50,
             recommend_strictness: 50,
+            auto_tune: true,
             max_add_per_cycle: 5,
             enabled: true,
-            include_adult: None,
+            include_adult: false,
             downloaders: vec![],
         };
         assert_eq!(acct.scan_cron(st), "0 0 * * * *"); // 覆盖
@@ -740,27 +1020,32 @@ mod tests {
         let mk = |id: &str, url: &str| AccountConfig {
             id: id.into(),
             kind: "mteam".into(),
-            api_key_enc: String::new(),
+            api_key: String::new(),
             scan_cron: None,
+            deep_scan_cron: None,
             reclaim_cron: None,
             monitor_cron: None,
             upload_rules: RuleSet::default(),
             bonus_rules: RuleSet::default(),
             retention_rules: RuleSet::default(),
             min_seed_secs: None,
-            target_ratio: None,
+            hnr_target_ratio: None,
             allow_break_hnr: false,
+            allow_paid_download: false,
+            paid_min_ratio: 0.0,
+            paid_min_surplus_gb: 100.0,
             upload_share: 50,
             recommend_strictness: 50,
+            auto_tune: true,
             max_add_per_cycle: 5,
             enabled: true,
-            include_adult: None,
+            include_adult: false,
             downloaders: vec![DownloaderConfig {
                 id: "d".into(),
                 kind: "qbittorrent".into(),
                 url: url.into(),
                 username: String::new(),
-                password_enc: String::new(),
+                password: String::new(),
                 capacity_cap: None,
                 save_path: None,
                 category: None,
@@ -768,7 +1053,13 @@ mod tests {
                 weight: 1.0,
                 extra_buffer_bytes: 0,
                 reclaim_strategy: ReclaimStrategy::Passive,
+                preference: Default::default(),
                 paused_on_add: true,
+                force_seed_top_n: 0,
+                force_seed_upload_limit_bps: 0,
+                prune_out_of_slot_regulars: true,
+                file_optimize: FileOptimize::default(),
+                accepts: Default::default(),
                 enabled: true,
             }],
         };

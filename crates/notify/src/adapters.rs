@@ -76,7 +76,9 @@ impl Notifier for TelegramNotifier {
                 .post(&url)
                 .form(&[("chat_id", chat.as_str()), ("text", text.as_str())])
                 .send()
-                .await?;
+                .await
+                // 不直接传播 reqwest 错误：其 Display 会带上 URL，而 URL 路径里含 bot token → 防止 token 进日志。
+                .map_err(|_| anyhow::anyhow!("Telegram 请求失败 (chat={chat})"))?;
             if !resp.status().is_success() {
                 let body = resp.text().await.unwrap_or_default();
                 anyhow::bail!("Telegram 发送失败 (chat={chat}): {body}");

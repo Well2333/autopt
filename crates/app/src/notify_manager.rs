@@ -61,7 +61,7 @@ pub fn spawn_summary(state: AppState) {
     tokio::spawn(async move {
         loop {
             // 是否启用定期摘要 = 总开关 && summary 事件开关（默认关）。
-            let (enabled, interval) = {
+            let (enabled, cron) = {
                 let cfg = state.config.read().await;
                 let notif = &cfg.global.notifications;
                 let on = notif.enabled
@@ -70,14 +70,15 @@ pub fn spawn_summary(state: AppState) {
                         .get("summary")
                         .map(|r| r.enabled)
                         .unwrap_or_else(|| autopt_notify::default_routing("summary").enabled);
-                (on, notif.summary_interval_secs)
+                (on, notif.summary_cron.clone())
             };
-            // 未启用 / 间隔为 0：低频轮询等待开启，不做昂贵采集，也不推送。
-            if !enabled || interval == 0 {
+            // 未启用 / cron 非法：低频轮询等待开启，不做昂贵采集，也不推送。
+            if !enabled || !crate::cronutil::is_valid(&cron) {
                 tokio::time::sleep(Duration::from_secs(300)).await;
                 continue;
             }
-            tokio::time::sleep(Duration::from_secs(interval.max(60))).await;
+            // 睡到下一个 cron 触发点（G1）。
+            tokio::time::sleep(crate::cronutil::sleep_dur(&cron, crate::util::now_secs(), 21_600)).await;
 
             let accounts = state.accounts.read().await;
             let mut uploaded = 0u64;

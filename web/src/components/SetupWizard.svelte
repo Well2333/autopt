@@ -88,18 +88,24 @@
             kind: accKind || (cfg.site_types[0]?.kind ?? 'mteam'),
             has_api_key: false,
             scan_cron: null,
+            deep_scan_cron: null,
             reclaim_cron: null,
             monitor_cron: null,
             upload_rules: { rules: [] },
             bonus_rules: { rules: [] },
             retention_rules: { rules: [] },
             min_seed_secs: null,
-            target_ratio: null,
+            hnr_target_ratio: null,
             allow_break_hnr: false,
+            allow_paid_download: false,
+            paid_min_ratio: 2,
+            paid_min_surplus_gb: 100,
             upload_share: uploadShare,
             recommend_strictness: strictness,
+            auto_tune: true,
             max_add_per_cycle: maxAdd,
             enabled: true,
+            include_adult: false,
             downloaders: [],
           };
           cfg.accounts = [...cfg.accounts, blank];
@@ -132,7 +138,12 @@
             weight: 1,
             extra_buffer_bytes: 0,
             reclaim_strategy: 'passive',
+            preference: 'balanced',
+            accepts: 'both',
             paused_on_add: true,
+            force_seed_top_n: 0,
+            force_seed_upload_limit_bps: 0,
+            prune_out_of_slot_regulars: true,
             enabled: true,
           };
           if (dlPass.trim()) newDl.password = dlPass.trim();
@@ -140,8 +151,11 @@
         }
       }
 
-      // ④ special functions — global scope
-      const obs: ObservationConfig = { enabled: observation };
+      // ④ special functions — global scope（保留既有 sample_cron，缺省用后端默认每小时）
+      const obs: ObservationConfig = {
+        enabled: observation,
+        sample_cron: cfg.global.observation?.sample_cron ?? '0 0 * * * *',
+      };
       cfg.global.observation = obs;
       const p = proxyUrl.trim();
       cfg.global.network.proxy_url = p ? p : null;
@@ -193,7 +207,7 @@
       </div>
     {:else if step === 2}
       <div class="space-y-4">
-        <p class="text-xs leading-relaxed text-[var(--color-ink-faint)]">为上一步的账号添加一个下载器（qBittorrent / Transmission）。留空可跳过。</p>
+        <p class="text-xs leading-relaxed text-[var(--color-ink-faint)]">为上一步的账号添加一个下载器（qBittorrent）。留空可跳过。</p>
         <div class="rounded-lg border px-3.5 py-3 text-[0.78rem] leading-relaxed" style="border-color:rgba(240,86,106,0.45);background:rgba(240,86,106,0.08);color:var(--color-danger);">
           ⚠ 切勿让同一站点的多个账号使用同一公网 IP 的下载器，多账号同 IP 是封号高危行为。
         </div>
@@ -204,7 +218,6 @@
           <Field label="类型 kind">
             <select class="field" bind:value={dlKind}>
               <option value="qbittorrent">qBittorrent</option>
-              <option value="transmission">Transmission</option>
             </select>
           </Field>
         </div>
@@ -244,13 +257,19 @@
     {:else if step === 4}
       <div class="space-y-4">
         <div class="flex items-center justify-between rounded-lg border border-[var(--color-line)] p-3.5">
-          <div>
+          <div class="pr-3">
             <div class="text-sm font-semibold">实验功能 · 本地观测</div>
-            <div class="text-xs text-[var(--color-ink-faint)]">逐小时把在管种快照写入独立 data/observations.db，离线分析调参用。</div>
+            <div class="text-xs leading-relaxed text-[var(--color-ink-faint)]">
+              每小时给在管种子与账号拍一张「数值快照」（人数 / 体积 / free / 实际产出 / 魔力等，<b>不含种子名、用户名、IP、凭据</b>），
+              写入本机 <code class="num text-[var(--color-amber)]">data/observations.db</code> 并长期保留，供你日后用数据（含 AI）复盘「什么样的种子真正涨得快」。<b>全程本地、绝不外发。</b>
+            </div>
           </div>
           <Toggle checked={observation} onchange={(v) => (observation = v)} />
         </div>
-        <p class="text-[0.7rem] leading-snug text-[var(--color-warn)]">⚠ 实验性、默认关；开启后无限保留快照、不保证有效。</p>
+        <p class="text-[0.7rem] leading-snug text-[var(--color-warn)]">
+          ⚠ 实验性、默认关、<b>不保证有效</b>；开启后磁盘占用随时间增长。
+          详情见 <a class="underline hover:text-[var(--color-amber)]" href="https://github.com/well2333/autopt/blob/main/docs/observation.md" target="_blank" rel="noreferrer">本地观测说明文档 ↗</a>。
+        </p>
         <Field label="代理地址 proxy_url" hint="支持 http:// 与 socks5://；留空=不使用代理。各类请求是否走代理可在「全局 · 网络与代理」细化。">
           <input class="field" bind:value={proxyUrl} placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" />
         </Field>
@@ -262,7 +281,7 @@
         </div>
         <p class="text-sm font-semibold text-[var(--color-ink)]">准备就绪</p>
         <p class="text-xs leading-relaxed text-[var(--color-ink-faint)]">
-          点「完成」保存以上配置。之后可在「账号」页继续微调规则、在账号编辑里点「应用推荐」自动生成准入规则。本向导随时可从侧栏「设置向导」重新打开。
+          点「完成」保存以上配置。之后可在「账号」页继续微调养号偏好，系统会据此自动选种。本向导随时可从侧栏「设置向导」重新打开。
         </p>
       </div>
     {/if}

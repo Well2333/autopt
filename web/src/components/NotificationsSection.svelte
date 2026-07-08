@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { NotifyConfig, NotifySchema, NotifyChannel, NotifyEventRule } from '../lib/types';
+  import type { NotifyConfig, NotifySchema, NotifyChannel, NotifyEventRule, NetworkScopes } from '../lib/types';
   import { api, ApiError } from '../lib/api';
   import { toasts } from '../lib/events.svelte';
   import Badge from './Badge.svelte';
@@ -16,8 +16,18 @@
     onchange: (n: NotifyConfig) => void;
     /** structural change (channels) — persist immediately, returns success */
     onsavenow: () => Promise<boolean>;
+    /** 代理生效范围：渠道类代理开关就近放在各渠道卡片上（数据仍存全局 network.scopes）。 */
+    scopes: NetworkScopes;
+    /** 是否已配置全局代理 proxy_url（未配置时渠道代理开关无意义、禁用）。 */
+    hasProxy: boolean;
+    /** 切换某渠道类型是否走代理。 */
+    onscope: (kind: keyof NetworkScopes, on: boolean) => void;
   }
-  let { notifications, schema, onchange, onsavenow }: Props = $props();
+  let { notifications, schema, onchange, onsavenow, scopes, hasProxy, onscope }: Props = $props();
+
+  // 渠道类型 → network.scopes 键（一一对应）；SMTP 暂不支持代理（lettre 限制）。
+  const PROXY_KINDS: readonly (keyof NetworkScopes)[] = ['telegram', 'webhook', 'bark', 'ntfy', 'smtp'];
+  const isProxyKind = (k: string): k is keyof NetworkScopes => (PROXY_KINDS as readonly string[]).includes(k);
 
   let chForm = $state<{ open: boolean; channel: NotifyChannel | null }>({ open: false, channel: null });
   let deleteTarget = $state<NotifyChannel | null>(null);
@@ -120,7 +130,7 @@
     </div>
     <div class="space-y-4 p-5">
       <div class="flex items-center justify-between rounded-lg border p-3.5" style="border-color:{notifications.enabled ? 'rgba(52,211,181,0.35)' : 'var(--color-line)'};background:{notifications.enabled ? 'rgba(52,211,181,0.05)' : 'transparent'};">
-        <div><div class="text-sm font-semibold">启用通知 (enabled)</div><div class="text-xs text-[var(--color-ink-faint)]">总开关，关闭后所有渠道与事件均不推送。各类事件在下方「事件规则」里单独开关；「定期摘要」也在那里开关并设间隔。</div></div>
+        <div><div class="text-sm font-semibold">启用通知 (enabled)</div><div class="text-xs text-[var(--color-ink-faint)]">总开关，关闭后所有渠道与事件均不推送。各类事件在下方「事件规则」里单独开关；「定期摘要」也在那里开关并设推送计划。</div></div>
         <Toggle checked={notifications.enabled} onchange={setEnabled} label={notifications.enabled ? '已启用' : '已停用'} />
       </div>
     </div>
@@ -154,6 +164,20 @@
               </div>
               <button class="btn btn-ghost btn-xs shrink-0" onclick={() => (chForm = { open: true, channel: ch })}>编辑</button>
             </div>
+            {#if isProxyKind(ch.kind)}
+              <div class="mt-3 flex items-center justify-between gap-2 border-t border-[var(--color-line-soft)] pt-3">
+                <div class="flex items-center gap-2">
+                  <span class="text-xs font-semibold text-[var(--color-ink-dim)]">走代理</span>
+                  {#if ch.kind === 'smtp'}<span class="text-[0.68rem] text-[var(--color-ink-faint)]">（SMTP 暂不支持）</span>
+                  {:else if !hasProxy}<span class="text-[0.68rem] text-[var(--color-ink-faint)]">（未配置代理）</span>{/if}
+                </div>
+                <Toggle
+                  checked={scopes[ch.kind as keyof NetworkScopes] === true}
+                  disabled={ch.kind === 'smtp' || !hasProxy}
+                  onchange={(v) => onscope(ch.kind as keyof NetworkScopes, v)}
+                />
+              </div>
+            {/if}
             <div class="mt-3 flex gap-2 border-t border-[var(--color-line-soft)] pt-3">
               <button class="btn btn-ghost btn-xs flex-1" disabled={testing === ch.id} onclick={() => testChannel(ch)}>
                 {testing === ch.id ? '发送中…' : '发送测试'}
@@ -195,8 +219,8 @@
           rules={notifications.events}
           channels={notifications.channels}
           onchange={setEventRule}
-          summaryIntervalSecs={notifications.summary_interval_secs}
-          onSummaryInterval={(secs) => onchange({ ...notifications, summary_interval_secs: secs })}
+          summaryCron={notifications.summary_cron}
+          onSummaryCron={(cron) => onchange({ ...notifications, summary_cron: cron })}
         />
       </div>
     </section>

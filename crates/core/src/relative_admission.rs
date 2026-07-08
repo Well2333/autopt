@@ -6,8 +6,9 @@
 //! 未满槽→任何正贡献准入；官方种走独立无上限池、不受 50 限。
 //! 刷上行：候选**预测口径**上行价值须超过在管种预测价值的 `q` 分位 ×(1+margin)。
 //! 冷启动（持仓样本不足）旁路本判据，退回静态模板裁决。
-//! 详见 `docs/superpowers/specs/2026-06-28-adaptive-templates-and-roi.md`。
+//! 详见 `docs/guidelines/selection-algorithm.md`（历史设计见 `docs/design-history/specs/_archive/2026-06-28-adaptive-templates-and-roi.md`）。
 
+use crate::magic::MagicModel;
 use crate::model::ManagedView;
 use crate::scoring;
 use crate::tuning::RecommendTuning;
@@ -25,9 +26,15 @@ pub struct Portfolio {
 
 impl Portfolio {
     /// 从在管视图构造：拍平所有下载器的 ManagedView。
-    pub fn from_views(views: &[ManagedView], nonmanaged_seeds: usize) -> Self {
-        let mut base_pool_desc: Vec<f64> =
-            views.iter().map(scoring::base_bonus_contribution).collect();
+    /// **仅非官方**入基础池:官方走独立无上限池(admit_bonus 恒 bypass)、不占 50 普通槽,
+    /// 若把官方也算进 base_pool_desc 会虚抬普通候选的准入门槛。与回收侧 `regular_slot_cutoff`
+    /// 同源(都只看非官方 `base_bonus_contribution`),闭合"准入↔回收"环。
+    pub fn from_views(views: &[ManagedView], nonmanaged_seeds: usize, m: &MagicModel) -> Self {
+        let mut base_pool_desc: Vec<f64> = views
+            .iter()
+            .filter(|v| !v.official)
+            .map(|v| scoring::base_bonus_contribution(v, m))
+            .collect();
         base_pool_desc.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
         let up_predicted: Vec<f64> = views.iter().map(scoring::predicted_upload_value).collect();
         Portfolio { base_pool_desc, nonmanaged_seeds, up_predicted }
@@ -138,10 +145,16 @@ pub fn admit_upload(cand_up: f64, p: &Portfolio, rp: &RelParams) -> RelAdmit {
 }
 
 /// 总入口：按 kind 分派。`kind_is_bonus`=该候选被归为刷魔力。
-pub fn admit(cand: &ManagedView, kind_is_bonus: bool, p: &Portfolio, rp: &RelParams) -> RelAdmit {
+pub fn admit(
+    cand: &ManagedView,
+    kind_is_bonus: bool,
+    p: &Portfolio,
+    rp: &RelParams,
+    m: &MagicModel,
+) -> RelAdmit {
     if kind_is_bonus {
         // 魔力侧冷启动：基础池+非托管未占满目标名次时，admit_bonus 自然放行。
-        admit_bonus(scoring::base_bonus_contribution(cand), cand.official, p, rp)
+        admit_bonus(scoring::base_bonus_contribution(cand, m), cand.official, p, rp)
     } else {
         admit_upload(scoring::predicted_upload_value(cand), p, rp)
     }

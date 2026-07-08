@@ -1,4 +1,5 @@
-import { EVENTS_URL } from './api';
+import { eventsUrl } from './api';
+import { auth } from './auth.svelte';
 import type { LogEvent } from './types';
 
 const MAX = 500;
@@ -11,12 +12,13 @@ class EventStore {
 
   connect() {
     if (this.es) return;
+    if (!auth.token) return; // 无令牌先不连，待登录后由 App 触发
     this.open();
   }
 
   private open() {
     try {
-      this.es = new EventSource(EVENTS_URL);
+      this.es = new EventSource(eventsUrl());
     } catch {
       this.scheduleReconnect();
       return;

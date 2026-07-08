@@ -15,10 +15,13 @@
 ## 2. 缓存结构（`cache.rs`，仅内存）
 
 - 每个下载器一份 `DlCache`，键 `(account_id, downloader_id)`：
-  `speed`(全局上/下行速度+限速)、`up_ema`(平滑上行)、`free_space`、`downloading[]`(仅正在下载的种)、
-  `full_list[]`(全部种子)、各级 `t1_at/t2_at/t3_at`(最后更新 unix 秒)。
+  `speed`(全局上/下行速度+限速)、`up_ema`(平滑上行)、`saturated_since`(连续上行饱和起点)、`free_space`、
+  `downloading[]`(仅正在下载的种)、`full_list[]`(全部种子)、各级 `t1_at/t2_at/t3_at`(最后更新 unix 秒)。
 - 站点数据 `SiteInfo`，键 `(account_id, torrent_id)`：`seeders / leechers / official`（魔力计算用）。由
-  扫描的搜索结果**顺带填充**（零额外站点请求）。
+  扫描的搜索结果**顺带填充**（零额外站点请求），并按账号做估算容量裁剪，默认每账号 200MiB。
+- tracker 归属索引 `TrackerIndex`，键 `(account_id, downloader_id)`：当前账号站点 tracker 命中的 info_hash 集合。
+  由已有全量列表刷新顺手维护，供接管、在管拼装、仪表盘、手动操作和监控/回收复用，避免同一下载器混挂多站时
+  误管其他站点种子。
 
 后台轮询 `cache::spawn` 按各级频率刷新；消费方（扫描/回收/监控/仪表盘/门控）读缓存，缓存冷则当次接口兜底。
 
@@ -39,7 +42,8 @@
   `ManagedView`（下载器不提供这些字段）。
 - `RefreshConfig.site_secs` 默认 **600s（10min）**、范围 60–3600s，为「专门批量拉站点数据」的刷新周期预留
   旋钮；受站点令牌用量护栏约束。站点数据变化慢，10min 延迟可接受。
-  > m-team 是否有「我的做种/已完成」批量端点**待确认**；若无则按 tid 分批 search，仍以最少请求拿最多数据。
+  > 站点若无「我的做种/已完成」批量端点（如 m-team 待确认），则按 tid 分批 search，仍以最少请求拿最多数据。
+  > 具体端点能力属站点适配层，见 `docs/sites/<站点>/`。
 
 ## 5. 上行 EMA 平滑与饱和判断
 
@@ -48,8 +52,16 @@
   失真；首采直接取值）。平滑时间窗 `ema_window_secs` 默认 **60s**、范围 5–600。
 - **饱和判断**（`DlCache::upload_saturated(frac)`）：`up_ema ≥ up_limit × frac`；无已知上传限速则视为未饱和。
   阈值 `upload_saturation_pct` 默认 **90%**、范围 50–100。
+- **连续饱和起点 `saturated_since`**：每次 T1 采样后维护——`upload_saturated` 为真且尚未记录 → 记下
+  当前时刻；转为不饱和 → 清空。消费方（上行饱和门控）据此判「账号内全部已设限速盒**连续**饱和 ≥24h」→
+  取消极高价值破例、只换不进（selection-algorithm §5.3）。仅内存、重启重计——丢失只是延后重新触发
+  「只换不进」，安全方向。
 - 上行饱和判断一律用 `ema`（不用瞬时值），避免瞬时抖动误判。它仅用于挡「刷上行」候选（极高价值破例），
   消费逻辑见 [`selection-algorithm.md`](./selection-algorithm.md) §5.3。
+- **吞吐饥饿判定**（`bandwidth::is_throughput_starved`，消费 T1 的近 1h 下行 EMA `dl_ema_disp`）**三重
+  判据**：①**有源** committed backlog 大（无源在途另计、不算需求——没源本来就下不动）②近 1h 下行
+  EMA < 名义限速 1/10 ③实测 < 绝对地板 **5MiB/s**（≥5MiB/s 一律不算「下不动」，防「名义限速填得越高
+  越容易误报」）。详见 selection-algorithm §5.5。
 
 ## 6. `RefreshConfig` 旋钮（全局默认）
 

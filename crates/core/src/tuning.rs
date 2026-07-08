@@ -3,7 +3,7 @@
 //! 这里集中存放过去散落在 `recommend.rs` 与 `relative_admission.rs` 里的**魔法数字**
 //! （每轮加种数、体积/窗口/竞争比门槛、动态准入名次/分位/裕度等）。所有默认值 = 历史硬编码值，
 //! 行为与之前完全一致。积累足够本地观测数据、离线分析得出更优参数后，
-//! **改配置 JSON（`data/autopt.db` 的 `config` blob，经 `/api/config` 读写）即可生效，无需重编译**。
+//! **改 `data/config.yaml`（经 `/api/config` 读写）即可生效，无需重编译**。
 //!
 //! 每个字段都带 `#[serde(default)]`：旧配置缺字段时回退默认、未来加字段也向后兼容。
 
@@ -94,6 +94,12 @@ pub struct RecommendTuning {
     /// 持仓样本 < 此值时旁路相对判据（冷启动）。默认 5。
     #[serde(default = "d_min_portfolio")]
     pub min_portfolio: usize,
+
+    // ===== ④ 在途消化视界 =====
+    /// 加种字节预算的**消化视界**（小时）：在途未下完总量最多囤「有效速率 × 此时长」的量，
+    /// 免费期限更短则取更短者；非免费/无限期免费候选也受此约束。默认 4，夹 [1,48]。
+    #[serde(default = "d_inflight_horizon_hours")]
+    pub inflight_horizon_hours: f64,
 }
 
 impl Default for RecommendTuning {
@@ -124,6 +130,7 @@ impl Default for RecommendTuning {
             margin_base: d_margin_base(),
             margin_span: d_margin_span(),
             min_portfolio: d_min_portfolio(),
+            inflight_horizon_hours: d_inflight_horizon_hours(),
         }
     }
 }
@@ -157,6 +164,7 @@ impl RecommendTuning {
         t.margin_base = t.margin_base.clamp(0.0, 1.0);
         t.margin_span = t.margin_span.clamp(0.0, 1.0);
         t.min_portfolio = t.min_portfolio.max(1);
+        t.inflight_horizon_hours = t.inflight_horizon_hours.clamp(1.0, 48.0);
         t
     }
 }
@@ -236,6 +244,9 @@ fn d_margin_span() -> f64 {
 }
 fn d_min_portfolio() -> usize {
     5
+}
+fn d_inflight_horizon_hours() -> f64 {
+    4.0
 }
 
 #[cfg(test)]
