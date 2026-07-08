@@ -19,7 +19,7 @@
    - 时间统一转 unix 秒，注意站点时区。
 3. **限频**：用 `ratelimit::TokenBucket` 保护账号；搜索与下载令牌分别限流；处理 429/退避。
 4. **容错解析**：优先用 `serde_json::Value` 导航 + 容错取值，站点改版不致崩。
-5. 在 `AppState::rebuild_clients` 中按 `SiteConfig.kind` 装配新适配器。
+5. 在 `AppState::rebuild_clients` 中按 `AccountConfig.kind` 找到对应 `SiteTypeConfig.kind` 并装配新适配器。
 6. **文档同提交**（CLAUDE.md §6）：新增 `docs/sites/<site>/`（端点/认证/字段映射/限频/坑点）。
 7. **测试**（CLAUDE.md §8）：对「响应 fixture → TorrentView」的纯映射写单元测试；网络部分靠真实环境手测。
 
@@ -27,4 +27,4 @@
 
 - 适配器**不得**自行持久化运行态（无状态原则 spec §2.1）。
 - 字段命名稳定，新增派生字段只增不改名，保证用户 Rhai 脚本向后兼容。
-- 凭据只从加密配置读取，**绝不**打印到日志。
+- 凭据只从配置读取（当前 `config.yaml` 明文存储，由数据目录权限保护），**绝不**打印到日志。

@@ -36,7 +36,11 @@ pub fn select(bindings: &[Binding], size: u64) -> Option<usize> {
     bindings
         .iter()
         .filter(|b| b.fits(size))
-        .max_by(|a, b| a.score().partial_cmp(&b.score()).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|a, b| {
+            a.score()
+                .partial_cmp(&b.score())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .map(|b| b.index)
 }
 
@@ -75,7 +79,12 @@ mod tests {
 
     #[test]
     fn uncapped_available_by_weight() {
-        let bs = vec![Binding { index: 3, weight: 0.2, used: 999 * GB, capacity_cap: None }];
+        let bs = vec![Binding {
+            index: 3,
+            weight: 0.2,
+            used: 999 * GB,
+            capacity_cap: None,
+        }];
         assert_eq!(select(&bs, GB), Some(3));
     }
 

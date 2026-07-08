@@ -18,7 +18,10 @@
   `speed`(全局上/下行速度+限速)、`up_ema`(平滑上行)、`saturated_since`(连续上行饱和起点)、`free_space`、
   `downloading[]`(仅正在下载的种)、`full_list[]`(全部种子)、各级 `t1_at/t2_at/t3_at`(最后更新 unix 秒)。
 - 站点数据 `SiteInfo`，键 `(account_id, torrent_id)`：`seeders / leechers / official`（魔力计算用）。由
-  扫描的搜索结果**顺带填充**（零额外站点请求）。
+  扫描的搜索结果**顺带填充**（零额外站点请求），并按账号做估算容量裁剪，默认每账号 200MiB。
+- tracker 归属索引 `TrackerIndex`，键 `(account_id, downloader_id)`：当前账号站点 tracker 命中的 info_hash 集合。
+  由已有全量列表刷新顺手维护，供接管、在管拼装、仪表盘、手动操作和监控/回收复用，避免同一下载器混挂多站时
+  误管其他站点种子。
 
 后台轮询 `cache::spawn` 按各级频率刷新；消费方（扫描/回收/监控/仪表盘/门控）读缓存，缓存冷则当次接口兜底。
 

@@ -5,12 +5,16 @@ use autopt_core::model::{tags, Discount, ManagedView};
 use autopt_core::scope::{ManagementScope, TorrentRef};
 use autopt_downloader::DlTorrent;
 use autopt_site::SiteAdapter;
+use std::collections::HashSet;
 
 /// 拼装参数（来自 Prefs）。
 pub struct AssembleParams {
     pub scope: ManagementScope,
     pub min_seed_secs: i64,
     pub target_ratio: f64,
+    /// 当前账号站点 tracker 命中的种子 hash 集合。
+    /// 命中 scope 后仍须命中这里，防一个下载器混挂多站时误管。
+    pub same_site_hashes: HashSet<String>,
 }
 
 /// 把一个下载器的实时列表拼装为在管视图（已按 scope 过滤）。
@@ -26,13 +30,18 @@ pub fn assemble(
             p.scope.matches(&TorrentRef {
                 tags: &t.tags,
                 save_path: &t.save_path,
-            })
+            }) && p.same_site_hashes.contains(&t.hash)
         })
         .map(|t| to_managed(t, site_default, p, site))
         .collect()
 }
 
-fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams, site: &dyn SiteAdapter) -> ManagedView {
+fn to_managed(
+    t: &DlTorrent,
+    site_default: &str,
+    p: &AssembleParams,
+    site: &dyn SiteAdapter,
+) -> ManagedView {
     let site_id = tags::parse_site(&t.tags).unwrap_or_else(|| site_default.to_string());
     // torrent_id 由**种子文件 comment**（m-team 自带 tid，纯数字优先）派生，老种回退 `tid:` 标签。
     let torrent_id = tags::resolve_tid(&t.comment, &t.tags).unwrap_or_default();
@@ -43,10 +52,16 @@ fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams, site: &dyn 
     let size_gb = t.size as f64 / 1_073_741_824.0;
     // 暴露「可筛选」的 autopt 标签给 WebUI（折扣档/保护/限速/强制/队列绕过），供用户点击组合筛选。
     // 只暴露有意义的类别标签，过滤掉 root/site/acct/tid 等噪声。
-    let filter_tags: Vec<&str> = t.tags.iter().map(|s| s.as_str())
+    let filter_tags: Vec<&str> = t
+        .tags
+        .iter()
+        .map(|s| s.as_str())
         .filter(|x| {
             x.starts_with("dlrate_")
-                || matches!(*x, "autopt:protected" | "autopt:throttled" | "autopt:dlforce" | "autopt:forced")
+                || matches!(
+                    *x,
+                    "autopt:protected" | "autopt:throttled" | "autopt:dlforce" | "autopt:forced"
+                )
         })
         .collect();
     let mut site_extra: std::collections::BTreeMap<String, serde_json::Value> = Default::default();
@@ -100,18 +115,20 @@ fn to_managed(t: &DlTorrent, site_default: &str, p: &AssembleParams, site: &dyn 
 /// 这些种子**绝不**被 autopt 修改/删除、其体积**不计入** autopt 容量；但它们在站点照常
 /// 做种、计入魔力与 50 做种上限，故选种时需把它们算作已占用的做种额度。
 /// 返回 (数量, 总体积字节)。
-pub fn nonmanaged_same_site(list: &[DlTorrent], tracker_hosts: &[&str]) -> (usize, u64) {
+pub fn nonmanaged_same_site(
+    list: &[DlTorrent],
+    same_site_hashes: &HashSet<String>,
+) -> (usize, u64) {
     list.iter()
+        .filter(|t| same_site_hashes.contains(&t.hash))
         .filter(|t| !t.tags.iter().any(|x| x == tags::ROOT))
-        .filter(|t| {
-            !t.tracker.is_empty() && tracker_hosts.iter().any(|h| t.tracker.contains(h))
-        })
         .fold((0usize, 0u64), |(n, sz), t| (n + 1, sz + t.size))
 }
 
-/// 手动一键接管：返回所有「尚无 autopt 标签」的种子 hash。
-pub fn manual_adoption(list: &[DlTorrent]) -> Vec<String> {
+/// 手动一键接管：仅返回「属于本站 tracker」且尚无 autopt 标签的种子 hash。
+pub fn manual_adoption(list: &[DlTorrent], same_site_hashes: &HashSet<String>) -> Vec<String> {
     list.iter()
+        .filter(|t| same_site_hashes.contains(&t.hash))
         .filter(|t| !t.tags.iter().any(|x| x == tags::ROOT))
         .map(|t| t.hash.clone())
         .collect()
@@ -153,6 +170,14 @@ mod tests {
             scope: ManagementScope::ByTag,
             min_seed_secs: 1000,
             target_ratio: 1.0,
+            same_site_hashes: [
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "managed".to_string(),
+            ]
+            .into_iter()
+            .collect(),
         }
     }
 
@@ -188,7 +213,12 @@ mod tests {
         let mv2 = assemble(&[t2], "mteam", &params(), &site());
         assert_eq!(mv2[0].torrent_id, "42");
         // comment 与 tid: 皆无 → 空（与旧接管种行为一致，不退化）。
-        let mv3 = assemble(&[dl("c", &["autopt"], "/d", 2000, 2.0)], "mteam", &params(), &site());
+        let mv3 = assemble(
+            &[dl("c", &["autopt"], "/d", 2000, 2.0)],
+            "mteam",
+            &params(),
+            &site(),
+        );
         assert_eq!(mv3[0].torrent_id, "");
     }
 
@@ -231,12 +261,12 @@ mod tests {
             dl("b", &[], "/d", 0, 0.0),
             dl("c", &["other"], "/d", 0, 0.0),
         ];
-        assert_eq!(manual_adoption(&list), vec!["b".to_string(), "c".to_string()]);
+        let same_site = ["b".to_string()].into_iter().collect();
+        assert_eq!(manual_adoption(&list, &same_site), vec!["b".to_string()]);
     }
 
     #[test]
     fn nonmanaged_same_site_counts_only_untagged_same_tracker() {
-        let hosts = ["tracker.m-team.cc"];
         let mut mteam_untagged = dl("a", &[], "/d", 0, 0.0); // 同站、未托管（用户自有）
         mteam_untagged.tracker = "https://tracker.m-team.cc/announce?x".into();
         let mut mteam_managed = dl("b", &["autopt"], "/d", 0, 0.0); // 同站、已托管 → 不算
@@ -244,7 +274,8 @@ mod tests {
         let mut other_site = dl("c", &[], "/d", 0, 0.0); // 他站 → 不算
         other_site.tracker = "https://tracker.other.org/announce".into();
         let list = vec![mteam_untagged, mteam_managed, other_site];
-        let (n, sz) = nonmanaged_same_site(&list, &hosts);
+        let same_site = ["a".to_string(), "b".to_string()].into_iter().collect();
+        let (n, sz) = nonmanaged_same_site(&list, &same_site);
         assert_eq!(n, 1);
         assert_eq!(sz, 2 * 1_073_741_824);
     }
@@ -255,6 +286,17 @@ mod tests {
         let list = vec![
             dl("managed", &["autopt", "autopt:acct:mteam"], "/d", 0, 1.0),
             dl("user-own", &[], "/d", 0, 1.0), // 用户自有、未托管
+        ];
+        let mv = assemble(&list, "mteam", &params(), &site());
+        assert_eq!(mv.len(), 1);
+        assert_eq!(mv[0].info_hash, "managed");
+    }
+
+    #[test]
+    fn assemble_requires_same_site_tracker_index_even_when_tagged() {
+        let list = vec![
+            dl("managed", &["autopt", "autopt:acct:mteam"], "/d", 0, 1.0),
+            dl("other-site", &["autopt", "autopt:acct:mteam"], "/d", 0, 1.0),
         ];
         let mv = assemble(&list, "mteam", &params(), &site());
         assert_eq!(mv.len(), 1);

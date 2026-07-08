@@ -12,8 +12,8 @@ use autopt_core::magic::MagicModel;
 use autopt_core::model::{tags, DownloadSource, ManagedView, TorrentView};
 use autopt_core::relative_admission;
 use autopt_core::scoring;
-use autopt_downloader::{AddOpts, DlTorrent, Downloader, SpeedInfo, Source};
-use autopt_notify::{Notification, NotifKind};
+use autopt_downloader::{AddOpts, DlTorrent, Downloader, Source, SpeedInfo};
+use autopt_notify::{NotifKind, Notification};
 use autopt_site::SearchQuery;
 use serde::Serialize;
 
@@ -67,11 +67,17 @@ impl Orchestrator {
         Orchestrator { state }
     }
 
-    fn assemble_params(acct: &AccountConfig, dl: &DownloaderConfig, st: &SiteTypeConfig) -> AssembleParams {
+    fn assemble_params(
+        acct: &AccountConfig,
+        dl: &DownloaderConfig,
+        st: &SiteTypeConfig,
+        same_site_hashes: std::collections::HashSet<String>,
+    ) -> AssembleParams {
         AssembleParams {
             scope: dl.management_scope.clone(),
             min_seed_secs: acct.min_seed_secs(st),
             target_ratio: acct.hnr_target_ratio(st),
+            same_site_hashes,
         }
     }
 
@@ -87,11 +93,22 @@ impl Orchestrator {
         let list = match client.list().await {
             Ok(l) => l,
             Err(e) => {
-                self.state.log("error", format!("列举 {}/{} 失败: {e}", acct.id, dl.id));
+                self.state
+                    .log("error", format!("列举 {}/{} 失败: {e}", acct.id, dl.id));
                 return vec![];
             }
         };
-        assemble(&list, &acct.kind, &Self::assemble_params(acct, dl, st), site)
+        let idx = self
+            .state
+            .dl_cache
+            .update_tracker_index(&acct.id, &dl.id, &list, site.tracker_hosts())
+            .await;
+        assemble(
+            &list,
+            &acct.kind,
+            &Self::assemble_params(acct, dl, st, idx.same_site),
+            site,
+        )
     }
 
     /// 公开包装：拼装某账号某下载器的在管视图（供 HTTP 层用）。
@@ -115,19 +132,28 @@ impl Orchestrator {
         let tagset = vec![tags::ROOT.to_string(), tags::site(&acct.kind), acct.tag()];
         match client.add_tags(hashes, &tagset).await {
             Ok(_) => {
-                self.state.log("info", format!("账号 {} 接管 {} 个现有种子", acct.id, hashes.len()));
+                self.state.log(
+                    "info",
+                    format!("账号 {} 接管 {} 个现有种子", acct.id, hashes.len()),
+                );
                 self.state.notify(
                     Notification::new(NotifKind::Adopted, crate::util::now_secs())
                         .var("downloader", &acct.id)
                         .var("count", hashes.len().to_string()),
                 );
             }
-            Err(e) => self.state.log("error", format!("接管失败 {}: {e}", acct.id)),
+            Err(e) => self
+                .state
+                .log("error", format!("接管失败 {}: {e}", acct.id)),
         }
     }
 
     /// 手动一键接管账号某下载器的全部未纳管种子。
-    pub async fn manual_adopt(&self, account_id: &str, downloader_id: &str) -> anyhow::Result<usize> {
+    pub async fn manual_adopt(
+        &self,
+        account_id: &str,
+        downloader_id: &str,
+    ) -> anyhow::Result<usize> {
         let cfg = self.state.config.read().await.clone();
         let acct = cfg
             .account(account_id)
@@ -143,7 +169,12 @@ impl Orchestrator {
             .find(|d| d.id == downloader_id)
             .ok_or_else(|| anyhow::anyhow!("下载器未连接"))?;
         let list = dl.client.list().await?;
-        let hashes = assemble::manual_adoption(&list);
+        let idx = self
+            .state
+            .dl_cache
+            .update_tracker_index(account_id, downloader_id, &list, rt.site.tracker_hosts())
+            .await;
+        let hashes = assemble::manual_adoption(&list, &idx.same_site);
         let n = hashes.len();
         self.adopt(dl.client.as_ref(), &hashes, acct).await;
         Ok(n)
@@ -159,7 +190,9 @@ impl Orchestrator {
         use tokio::sync::broadcast::error::TryRecvError;
         let mut rx = self.state.events.subscribe();
         // dry-run 用 Full 深度：用户测试时应看到全量 pass 的完整决策面。
-        let added = self.scan_account(account_id, true, autopt_core::free_window::ScanDepth::Full).await?;
+        let added = self
+            .scan_account(account_id, true, autopt_core::free_window::ScanDepth::Full)
+            .await?;
         let needle = format!("账号 {account_id}");
         let mut report = Vec::new();
         loop {
@@ -194,14 +227,20 @@ impl Orchestrator {
             return Ok(0);
         };
         // 取该账号运行态快照
-        let (site, dl_clients): (Arc<dyn autopt_site::SiteAdapter>, Vec<(String, Arc<dyn Downloader>)>) = {
+        let (site, dl_clients): (
+            Arc<dyn autopt_site::SiteAdapter>,
+            Vec<(String, Arc<dyn Downloader>)>,
+        ) = {
             let accounts = self.state.accounts.read().await;
             let Some(rt) = accounts.iter().find(|a| a.id == account_id) else {
                 return Ok(0);
             };
             (
                 rt.site.clone(),
-                rt.downloaders.iter().map(|d| (d.id.clone(), d.client.clone())).collect(),
+                rt.downloaders
+                    .iter()
+                    .map(|d| (d.id.clone(), d.client.clone()))
+                    .collect(),
             )
         };
         // 站点魔力标定（注入 scoring；m-team 默认与历史一致）。
@@ -244,8 +283,18 @@ impl Orchestrator {
                     return Ok(0);
                 }
             };
+            let idx = self
+                .state
+                .dl_cache
+                .update_tracker_index(account_id, dl_id, &list, tracker_hosts)
+                .await;
             let mut views = if let Some(dc) = dl_cfg {
-                assemble::assemble(&list, &acct.kind, &Self::assemble_params(&acct, dc, &st), site.as_ref())
+                assemble::assemble(
+                    &list,
+                    &acct.kind,
+                    &Self::assemble_params(&acct, dc, &st, idx.same_site.clone()),
+                    site.as_ref(),
+                )
             } else {
                 vec![]
             };
@@ -254,7 +303,12 @@ impl Orchestrator {
             // （尤其官方种：站点 team 判定比种名后缀准）。无缓存的种子保留 assemble 的兜底值。
             for m in &mut views {
                 if !m.torrent_id.is_empty() {
-                    if let Some(si) = self.state.dl_cache.get_site(account_id, &m.torrent_id).await {
+                    if let Some(si) = self
+                        .state
+                        .dl_cache
+                        .get_site(account_id, &m.torrent_id)
+                        .await
+                    {
                         m.seeders = si.seeders;
                         m.leechers = si.leechers;
                         m.official = si.official;
@@ -264,15 +318,18 @@ impl Orchestrator {
                     }
                 }
             }
-            nonmanaged_seeds += assemble::nonmanaged_same_site(&list, tracker_hosts).0;
-            // 付费种保护累加(仅 autopt 托管种)：付费=有 dlrate 档且非免费。
+            nonmanaged_seeds += assemble::nonmanaged_same_site(&list, &idx.same_site).0;
+            // 付费种保护累加(仅本站 autopt 托管种)：付费=有 dlrate 档且非免费。
             for t in &list {
-                if !t.tags.iter().any(|x| x == tags::ROOT) {
+                if !idx.same_site.contains(&t.hash) || !t.tags.iter().any(|x| x == tags::ROOT) {
                     continue;
                 }
-                let is_paid = tags::parse_dlrate(&t.tags).map(|d| !tags::dlrate_is_free(d)).unwrap_or(false);
+                let is_paid = tags::parse_dlrate(&t.tags)
+                    .map(|d| !tags::dlrate_is_free(d))
+                    .unwrap_or(false);
                 if is_paid && t.progress < 1.0 {
-                    managed_paid_remaining = managed_paid_remaining.saturating_add(t.remaining_bytes());
+                    managed_paid_remaining =
+                        managed_paid_remaining.saturating_add(t.remaining_bytes());
                 }
                 let throttled = t.tags.iter().any(|x| x == tags::THROTTLED);
                 if autopt_core::paid_protection::is_paused_paid(is_paid, throttled, t.progress) {
@@ -332,7 +389,10 @@ impl Orchestrator {
                 dl_speed.push(Some(c.speed));
             } else {
                 let s = client.speed_info().await.ok().flatten();
-                dl_up_sat.push(s.as_ref().and_then(|s| s.up_limit.map(|_| s.upload_saturated(sat_frac))));
+                dl_up_sat.push(
+                    s.as_ref()
+                        .and_then(|s| s.up_limit.map(|_| s.upload_saturated(sat_frac))),
+                );
                 if let Some(si) = &s {
                     if let Some(lim) = si.up_limit {
                         sum_up_ema += si.up_speed as f64; // 缓存冷时用瞬时上行兜底
@@ -362,14 +422,23 @@ impl Orchestrator {
                 .filter_map(|(s, since)| s.map(|s| (s, *since)))
                 .collect();
             !known.is_empty()
-                && known.iter().all(|(s, since)| *s && *since > 0 && now - *since >= SATURATED_LONG_SECS)
+                && known
+                    .iter()
+                    .all(|(s, since)| *s && *since > 0 && now - *since >= SATURATED_LONG_SECS)
         };
         if upload_saturated {
             self.state.log(
                 "info",
-                format!("账号 {} 上传链路已饱和（≥{}% 限速，平滑值）：刷上行候选将被挡{}",
-                    acct.id, cfg.global.refresh.clamped().upload_saturation_pct,
-                    if upload_saturated_long { "；已连续饱和 ≥24h，极高价值破例一并取消（只换不进）" } else { "（极高价值破例）" }),
+                format!(
+                    "账号 {} 上传链路已饱和（≥{}% 限速，平滑值）：刷上行候选将被挡{}",
+                    acct.id,
+                    cfg.global.refresh.clamped().upload_saturation_pct,
+                    if upload_saturated_long {
+                        "；已连续饱和 ≥24h，极高价值破例一并取消（只换不进）"
+                    } else {
+                        "（极高价值破例）"
+                    }
+                ),
             );
         }
 
@@ -380,8 +449,12 @@ impl Orchestrator {
         // 归因不再无证据地指控 max_connec（代码从未读过该值，历史文案属拍脑袋——已被用户实测证伪）。
         // 每小时至多告警一次；判据全取实时/持久值，重启安全。
         for (di, (dl_id, _)) in dl_clients.iter().enumerate() {
-            let Some(Some(si)) = dl_speed.get(di) else { continue };
-            let Some(nominal) = si.dl_limit.filter(|&l| l > 0) else { continue };
+            let Some(Some(si)) = dl_speed.get(di) else {
+                continue;
+            };
+            let Some(nominal) = si.dl_limit.filter(|&l| l > 0) else {
+                continue;
+            };
             let ema1h = dl_dl_ema1h.get(di).copied().flatten();
             let committed = dl_committed.get(di).copied().unwrap_or(0);
             if !autopt_core::bandwidth::is_throughput_starved(nominal, ema1h, committed) {
@@ -403,8 +476,10 @@ impl Orchestrator {
                 let measured = ema1h.unwrap_or(0.0).max(0.0);
                 let unsourced = dl_unsourced.get(di).copied().unwrap_or(0);
                 let unsourced_note = if unsourced > 0 {
-                    format!("；另有无源在途 {:.1}GiB（0 做种者，不计入需求，死种检测将处理）",
-                        unsourced as f64 / 1_073_741_824.0)
+                    format!(
+                        "；另有无源在途 {:.1}GiB（0 做种者，不计入需求，死种检测将处理）",
+                        unsourced as f64 / 1_073_741_824.0
+                    )
                 } else {
                     String::new()
                 };
@@ -438,15 +513,27 @@ impl Orchestrator {
                 "info",
                 format!(
                     "账号 {} 同站做种 {}（托管 {} + 非托管 {}）{}",
-                    acct.id, total_seeds, managed_seeds, nonmanaged_seeds,
-                    if base_saturated { "；已达 50 做种上限，优先官方/高上传种子" } else { "" },
+                    acct.id,
+                    total_seeds,
+                    managed_seeds,
+                    nonmanaged_seeds,
+                    if base_saturated {
+                        "；已达 50 做种上限，优先官方/高上传种子"
+                    } else {
+                        ""
+                    },
                 ),
             );
         }
 
         // —— 养号偏好「浮动自适应」：随上行利用率/做种成熟度连续调 权重·严格度·配额 ——
         // κ≈0（新下载器/上行没跑满）→ 放宽收种+优先上传速度；κ≈1（上行稳定/养久）→ 收紧+偏好魔力。
-        let oldest_seed_secs = dl_views.iter().flatten().map(|v| v.seeding_secs).max().unwrap_or(0);
+        let oldest_seed_secs = dl_views
+            .iter()
+            .flatten()
+            .map(|v| v.seeding_secs)
+            .max()
+            .unwrap_or(0);
         let up_util = if sum_up_limit > 0 {
             Some((sum_up_ema / sum_up_limit as f64) / sat_frac.max(1e-6))
         } else {
@@ -500,7 +587,11 @@ impl Orchestrator {
         } else {
             // 关闭自动调节：清掉快照（WebUI 据此恢复手动可拖），退回静态（均衡权重 + 用户原严格度/配额）。
             self.state.adaptive_state.write().await.remove(account_id);
-            (scoring::Objective::Balanced.weights(), acct.recommend_strictness, acct.upload_share())
+            (
+                scoring::Objective::Balanced.weights(),
+                acct.recommend_strictness,
+                acct.upload_share(),
+            )
         };
 
         // 全站 free 是否生效：由**用户设定的时间窗**决定（零误判、零额外 API）。窗口内用更激进的搜索发现。
@@ -521,10 +612,20 @@ impl Orchestrator {
         let deep_split_on = crate::cronutil::next_after(acct.deep_scan_cron(&st), 0).is_some();
         // 限免窗口内浅扫轮已跑激进全集，深挖轮直接跳过（跑了只会双倍烧站点限频预算）。
         if depth == ScanDepth::Deep && fw_active {
-            self.state.log("info", format!("账号 {} 深挖扫描跳过：限免窗口内浅扫已覆盖全部发现 pass", acct.id));
+            self.state.log(
+                "info",
+                format!(
+                    "账号 {} 深挖扫描跳过：限免窗口内浅扫已覆盖全部发现 pass",
+                    acct.id
+                ),
+            );
             return Ok(0);
         }
-        let eff_depth = if depth == ScanDepth::Shallow && !deep_split_on { ScanDepth::Full } else { depth };
+        let eff_depth = if depth == ScanDepth::Shallow && !deep_split_on {
+            ScanDepth::Full
+        } else {
+            depth
+        };
 
         // —— 非免费(付费)下载门控（安全：任何增加下载量的行为都需用户显式开启 + 分享率保护）——
         // 在**搜索之前**求 paid_ok：深挖轮只有付费门全过才追加「不限折扣·最大」pass（否则纯浪费限频）。
@@ -535,18 +636,34 @@ impl Orchestrator {
         let profile = site.profile().await.ok().flatten();
         let ratio = profile.as_ref().map(|p| p.ratio);
         if let Some(p) = &profile {
-            self.state.account_ratio.write().await.insert(account_id.to_string(), p.ratio);
-            self.state.account_profile.write().await.insert(account_id.to_string(), p.clone());
+            self.state
+                .account_ratio
+                .write()
+                .await
+                .insert(account_id.to_string(), p.ratio);
+            self.state
+                .account_profile
+                .write()
+                .await
+                .insert(account_id.to_string(), p.clone());
         }
-        let (acct_up, acct_dl) = profile.as_ref().map(|p| (p.uploaded, p.downloaded)).unwrap_or((0, 0));
+        let (acct_up, acct_dl) = profile
+            .as_ref()
+            .map(|p| (p.uploaded, p.downloaded))
+            .unwrap_or((0, 0));
         // 生效下限=软件地板 2.0 与配置取高（用户不能设更低）；地板恒 >0，旧「0=不设下限」语义废除。
         let paid_min_ratio = acct.paid_min_ratio_eff();
         let ratio_ok = ratio.map(|r| r >= paid_min_ratio).unwrap_or(false);
         let proj_ok = autopt_core::paid_protection::paid_add_allowed(
-            acct_up, acct_dl, 0, managed_paid_remaining, paid_min_ratio,
+            acct_up,
+            acct_dl,
+            0,
+            managed_paid_remaining,
+            paid_min_ratio,
         );
         let surplus_bytes = (acct.paid_min_surplus_gb.max(0.0) * 1_073_741_824.0) as u64;
-        let surplus_ok = autopt_core::paid_protection::paid_surplus_ok(acct_up, acct_dl, surplus_bytes);
+        let surplus_ok =
+            autopt_core::paid_protection::paid_surplus_ok(acct_up, acct_dl, surplus_bytes);
         let paid_ok = acct.allow_paid_download
             && profile.is_some()
             && !has_paused_paid
@@ -559,18 +676,38 @@ impl Orchestrator {
             } else if has_paused_paid {
                 "存在被暂停的付费种（规则3：先清理再加）".to_string()
             } else if !ratio_ok {
-                format!("当前分享率 {} < 生效下限 {:.2}（软件地板 2.0）", ratio.map(|r| format!("{r:.2}")).unwrap_or_else(|| "未知".into()), paid_min_ratio)
+                format!(
+                    "当前分享率 {} < 生效下限 {:.2}（软件地板 2.0）",
+                    ratio
+                        .map(|r| format!("{r:.2}"))
+                        .unwrap_or_else(|| "未知".into()),
+                    paid_min_ratio
+                )
             } else if !surplus_ok {
-                format!("上传冗余 {:.1}GiB ≤ 下限 {:.0}GiB（规则1.5：冗余不足不开付费）",
-                    acct_up.saturating_sub(acct_dl) as f64 / 1_073_741_824.0, acct.paid_min_surplus_gb)
+                format!(
+                    "上传冗余 {:.1}GiB ≤ 下限 {:.0}GiB（规则1.5：冗余不足不开付费）",
+                    acct_up.saturating_sub(acct_dl) as f64 / 1_073_741_824.0,
+                    acct.paid_min_surplus_gb
+                )
             } else {
-                format!("投影分享率 U/(D+2×已在管付费剩余) < 生效下限 {:.2}", paid_min_ratio)
+                format!(
+                    "投影分享率 U/(D+2×已在管付费剩余) < 生效下限 {:.2}",
+                    paid_min_ratio
+                )
             };
-            self.state.log("warn", format!("账号 {} 本轮禁止添加付费种：{reason}", acct.id));
+            self.state.log(
+                "warn",
+                format!("账号 {} 本轮禁止添加付费种：{reason}", acct.id),
+            );
         }
 
         let plans = autopt_core::free_window::search_plans_for(
-            eff_depth, fw_active, fw_consts.discover_pages, st.deep_scan_pages, paid_ok);
+            eff_depth,
+            fw_active,
+            fw_consts.discover_pages,
+            st.deep_scan_pages,
+            paid_ok,
+        );
         let depth_label = match eff_depth {
             _ if fw_active => "限免激进",
             ScanDepth::Shallow => "浅扫",
@@ -606,16 +743,27 @@ impl Orchestrator {
                     }
                     Err(e) => {
                         if plan.base {
-                            self.state.log("error", format!("账号 {} {} 区搜索失败: {}", acct.id, mode, e));
+                            self.state.log(
+                                "error",
+                                format!("账号 {} {} 区搜索失败: {}", acct.id, mode, e),
+                            );
                             if *mode == "normal" {
                                 return Ok(0); // 综合区基础搜索失败才中止；成人区/发现 pass 仅跳过
                             }
                         } else {
                             // 发现 pass best-effort：失败仅跳过（如站点不支持该排序字段）→ 降级到「仅最新」。
-                            self.state.log("warn", format!(
-                                "账号 {} {} 区发现搜索[{} {}]p{} 跳过: {}",
-                                acct.id, mode, plan.sort_field.unwrap_or("DEFAULT"),
-                                plan.sort_dir.unwrap_or("-"), plan.page, e));
+                            self.state.log(
+                                "warn",
+                                format!(
+                                    "账号 {} {} 区发现搜索[{} {}]p{} 跳过: {}",
+                                    acct.id,
+                                    mode,
+                                    plan.sort_field.unwrap_or("DEFAULT"),
+                                    plan.sort_dir.unwrap_or("-"),
+                                    plan.page,
+                                    e
+                                ),
+                            );
                         }
                     }
                 }
@@ -624,9 +772,19 @@ impl Orchestrator {
         for (mi, mode) in modes.iter().enumerate() {
             self.state.log(
                 "info",
-                format!("账号 {} {} 区[{}]搜索发现 {} 个去重候选（{} 个 pass{}）",
-                    acct.id, mode, depth_label, mode_added[mi], plans.len(),
-                    if fw_active { "，free 窗口激进发现" } else { "" }),
+                format!(
+                    "账号 {} {} 区[{}]搜索发现 {} 个去重候选（{} 个 pass{}）",
+                    acct.id,
+                    mode,
+                    depth_label,
+                    mode_added[mi],
+                    plans.len(),
+                    if fw_active {
+                        "，free 窗口激进发现"
+                    } else {
+                        ""
+                    }
+                ),
             );
         }
 
@@ -636,15 +794,21 @@ impl Orchestrator {
             // 免费到期时刻对齐 300s 栅格，避免搜索→缓存/加种三处 now 抖动导致每轮换档 churn。
             let dl_end = if c.is_free && c.free_remaining_secs > 0 {
                 ((cache_now + c.free_remaining_secs) / 300) * 300
-            } else { 0 };
+            } else {
+                0
+            };
             self.state
                 .dl_cache
                 .put_site(
                     account_id,
                     &c.torrent_id,
                     crate::cache::SiteInfo {
-                        seeders: c.seeders, leechers: c.leechers, official: c.official, created_at: c.created_at,
-                        dlrate: tags::dlrate(&c.discount, dl_end), seen_at: cache_now,
+                        seeders: c.seeders,
+                        leechers: c.leechers,
+                        official: c.official,
+                        created_at: c.created_at,
+                        dlrate: tags::dlrate(&c.discount, dl_end),
+                        seen_at: cache_now,
                     },
                 )
                 .await;
@@ -658,7 +822,13 @@ impl Orchestrator {
             // 距窗口结束剩余秒数喂给限免自动调整（其内含「临近结束 taper 加种放大 + 设下完期限」的收尾逻辑）。
             let remaining = fw_consts.remaining_at(crate::util::now_secs()).unwrap_or(0);
             let o = autopt_core::free_window::apply_override(
-                &eff_weights, eff_strictness, eff_share, acct.max_add_per_cycle, &fw_consts, remaining);
+                &eff_weights,
+                eff_strictness,
+                eff_share,
+                acct.max_add_per_cycle,
+                &fw_consts,
+                remaining,
+            );
             eff_weights = o.weights;
             eff_strictness = o.strictness;
             eff_share = o.upload_share;
@@ -676,8 +846,14 @@ impl Orchestrator {
         let (mut up_quota, mut bn_quota) = acct.quota_split_total(eff_max_add, eff_share);
         // 下载器种子偏好：若没有任何启用的下载器接受某一类型，则该类型配额清零、并入另一类型
         // （否则配额会浪费在注定无处安放的候选上——「仅上行/仅魔力」下载器即据此整体生效）。
-        let any_up_dl = acct.downloaders.iter().any(|d| d.enabled && d.accepts.allows_upload());
-        let any_bn_dl = acct.downloaders.iter().any(|d| d.enabled && d.accepts.allows_bonus());
+        let any_up_dl = acct
+            .downloaders
+            .iter()
+            .any(|d| d.enabled && d.accepts.allows_upload());
+        let any_bn_dl = acct
+            .downloaders
+            .iter()
+            .any(|d| d.enabled && d.accepts.allows_bonus());
         let quota_total = up_quota + bn_quota;
         if !any_up_dl {
             up_quota = 0;
@@ -689,10 +865,15 @@ impl Orchestrator {
         // 组合反馈式动态准入：候选须**相对当前持仓**够好（魔力能挤进前 50 / 上行超持仓分位），
         // 取代固定阈值。持仓从在管视图派生（含非托管做种数占 50 槽），按严格度调名次/分位/裕度。
         let managed_flat: Vec<ManagedView> = dl_views.iter().flatten().cloned().collect();
-        let portfolio = relative_admission::Portfolio::from_views(&managed_flat, nonmanaged_seeds, &magic);
+        let portfolio =
+            relative_admission::Portfolio::from_views(&managed_flat, nonmanaged_seeds, &magic);
         // 账号级「非官方 50 魔力槽」cutoff：被动以旧换新的 victim 价值据此槽感知(槽外僵尸魔力归零→更易换出)。
-        let bonus_cutoff =
-            scoring::regular_slot_cutoff(&managed_flat, magic.regular_slot_cap, nonmanaged_seeds, &magic);
+        let bonus_cutoff = scoring::regular_slot_cutoff(
+            &managed_flat,
+            magic.regular_slot_cap,
+            nonmanaged_seeds,
+            &magic,
+        );
         let tuning = cfg.global.tuning.clamped();
         let rel_params = relative_admission::RelParams::derive(eff_strictness, &tuning);
 
@@ -721,7 +902,12 @@ impl Orchestrator {
             })
             .filter(|c| {
                 if seeders_reliable
-                    && autopt_core::deadseed::undownloadable_on_search(c.seeders, c.age_secs, c.size_bytes, &dead_cfg)
+                    && autopt_core::deadseed::undownloadable_on_search(
+                        c.seeders,
+                        c.age_secs,
+                        c.size_bytes,
+                        &dead_cfg,
+                    )
                 {
                     dead_skipped += 1;
                     return false;
@@ -744,8 +930,12 @@ impl Orchestrator {
                 // **上行优先**：只要候选作为「刷上行」种能准入，就按上行收——下载绝不被「魔力 50 槽」
                 // 准入规则卡住（用户策略：种子按上传价值轮替，跑不出速度的被换掉）。仅当它不匹配上行
                 // 规则、或上行也不准入时，才退回看魔力准入。任一准入即收；都不过才挡。
-                let up_ok = up && relative_admission::admit(&cv, false, &portfolio, &rel_params, &magic).admitted();
-                let bn_ok = bn && relative_admission::admit(&cv, true, &portfolio, &rel_params, &magic).admitted();
+                let up_ok = up
+                    && relative_admission::admit(&cv, false, &portfolio, &rel_params, &magic)
+                        .admitted();
+                let bn_ok = bn
+                    && relative_admission::admit(&cv, true, &portfolio, &rel_params, &magic)
+                        .admitted();
                 let kind = match classify_kind(fw_active, c.official, up_ok, bn_ok) {
                     Some(k) => k,
                     None => {
@@ -763,19 +953,28 @@ impl Orchestrator {
         if rel_rejected > 0 {
             self.state.log(
                 "info",
-                format!("账号 {} 组合反馈准入：{} 个候选因不及当前持仓被挡", acct.id, rel_rejected),
+                format!(
+                    "账号 {} 组合反馈准入：{} 个候选因不及当前持仓被挡",
+                    acct.id, rel_rejected
+                ),
             );
         }
         if dead_skipped > 0 {
             self.state.log(
                 "info",
-                format!("账号 {} 死种预筛：{} 个候选因集群无完整源(seeders=0)被跳过不加", acct.id, dead_skipped),
+                format!(
+                    "账号 {} 死种预筛：{} 个候选因集群无完整源(seeders=0)被跳过不加",
+                    acct.id, dead_skipped
+                ),
             );
         }
         if cooldown_skipped > 0 {
             self.state.log(
                 "info",
-                format!("账号 {} 删除冷却/已加台账：{} 个候选被跳过（近期删过或已在库）", acct.id, cooldown_skipped),
+                format!(
+                    "账号 {} 删除冷却/已加台账：{} 个候选被跳过（近期删过或已在库）",
+                    acct.id, cooldown_skipped
+                ),
             );
         }
 
@@ -787,7 +986,11 @@ impl Orchestrator {
                 "info",
                 format!(
                     "账号 {} 命中 {} 个（配额 上行 {} / 魔力 {}），按优秀度取前 {} 个尝试",
-                    acct.id, hit, up_quota, bn_quota, try_n.min(hit)
+                    acct.id,
+                    hit,
+                    up_quota,
+                    bn_quota,
+                    try_n.min(hit)
                 ),
             );
         }
@@ -819,12 +1022,22 @@ impl Orchestrator {
             // 规则1 逐候选投影门控：付费候选加入后，投影分享率 U/(D+2×(本种+已在管未下完付费剩余)) 须仍 ≥ min_ratio。
             if !c.is_free
                 && !autopt_core::paid_protection::paid_add_allowed(
-                    acct_up, acct_dl, c.size_bytes, running_paid_remaining, acct.paid_min_ratio_eff(),
+                    acct_up,
+                    acct_dl,
+                    c.size_bytes,
+                    running_paid_remaining,
+                    acct.paid_min_ratio_eff(),
                 )
             {
                 self.state.log(
                     "info",
-                    format!("账号 {} 跳过付费种 {}（{:.1}GiB）：加入后投影分享率将低于生效下限 {:.2}", acct.id, c.name, c.size_gb, acct.paid_min_ratio_eff()),
+                    format!(
+                        "账号 {} 跳过付费种 {}（{:.1}GiB）：加入后投影分享率将低于生效下限 {:.2}",
+                        acct.id,
+                        c.name,
+                        c.size_gb,
+                        acct.paid_min_ratio_eff()
+                    ),
                 );
                 continue;
             }
@@ -838,7 +1051,10 @@ impl Orchestrator {
             let gate_upload = matches!(kind, CandKind::Upload) && !extreme;
             self.state.log(
                 "info",
-                format!("账号 {} 候选: [{}] {} ({:.2}GiB, 评分 {:.2})", acct.id, c.torrent_id, c.name, c.size_gb, score),
+                format!(
+                    "账号 {} 候选: [{}] {} ({:.2}GiB, 评分 {:.2})",
+                    acct.id, c.torrent_id, c.name, c.size_gb, score
+                ),
             );
             // 加权选下载器：启用 +「种子偏好」接受本类 +（刷上行且非极高价值时）排除上行已饱和的下载器。
             // 偏好软加权：偏好本类的下载器权重×2、允许但非偏好×0.5，多下载器时把候选路由到对口机器。
@@ -853,7 +1069,11 @@ impl Orchestrator {
                 .filter(|(_, d)| dl_clients.iter().any(|(id, _)| id == &d.id))
                 .filter(|(_, d)| {
                     // 种子偏好硬过滤：仅上行下载器拒收魔力种、仅魔力下载器拒收上行种。
-                    let ok = if is_up { d.accepts.allows_upload() } else { d.accepts.allows_bonus() };
+                    let ok = if is_up {
+                        d.accepts.allows_upload()
+                    } else {
+                        d.accepts.allows_bonus()
+                    };
                     if !ok {
                         pref_blocked = true;
                     }
@@ -869,7 +1089,10 @@ impl Orchestrator {
                 .map(|(i, d)| alloc::Binding {
                     index: i,
                     weight: d.weight * d.preference.weight_bias(is_up),
-                    used: dl_used.get(idx_of(&dl_clients, &d.id)).copied().unwrap_or(0),
+                    used: dl_used
+                        .get(idx_of(&dl_clients, &d.id))
+                        .copied()
+                        .unwrap_or(0),
                     capacity_cap: d.capacity_cap,
                 })
                 .collect();
@@ -880,7 +1103,10 @@ impl Orchestrator {
                 } else {
                     "所有下载器上行已饱和（极高价值种才破例）"
                 };
-                self.state.log("info", format!("账号 {} 跳过 {}：{}", acct.id, c.name, reason));
+                self.state.log(
+                    "info",
+                    format!("账号 {} 跳过 {}：{}", acct.id, c.name, reason),
+                );
                 continue;
             }
 
@@ -890,9 +1116,23 @@ impl Orchestrator {
             // 不浪费稀缺的突发空间。
             // 允许放置/回收的下载器集合 = 上面 bindings 的下标（刷上行已排除饱和者）。
             let allowed: HashSet<usize> = bindings.iter().map(|b| b.index).collect();
-            let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(&bindings, c.size_bytes) {
+            let (pick, victims): (usize, Vec<ManagedView>) = match alloc::select(
+                &bindings,
+                c.size_bytes,
+            ) {
                 Some(i) => (i, vec![]),
-                None => match try_passive_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &eff_weights, &allowed, regular_count, bonus_cutoff, &magic) {
+                None => match try_passive_evict(
+                    &c,
+                    &acct,
+                    &dl_clients,
+                    &dl_used,
+                    &dl_views,
+                    &eff_weights,
+                    &allowed,
+                    regular_count,
+                    bonus_cutoff,
+                    &magic,
+                ) {
                     Some(plan) => plan,
                     None => {
                         let up_pot = scoring::upload_potential(&candidate_view(&c));
@@ -904,7 +1144,18 @@ impl Orchestrator {
                             continue;
                         }
                         if !burst_used {
-                            if let Some(plan) = try_burst_evict(&c, &acct, &dl_clients, &dl_used, &dl_views, &eff_weights, &allowed, regular_count, bonus_cutoff, &magic) {
+                            if let Some(plan) = try_burst_evict(
+                                &c,
+                                &acct,
+                                &dl_clients,
+                                &dl_used,
+                                &dl_views,
+                                &eff_weights,
+                                &allowed,
+                                regular_count,
+                                bonus_cutoff,
+                                &magic,
+                            ) {
                                 burst_used = true;
                                 self.state.log(
                                     "info",
@@ -949,12 +1200,15 @@ impl Orchestrator {
                 let committed_backlog = dl_committed.get(di).copied().unwrap_or(0);
                 let ema1h = dl_dl_ema1h.get(di).copied().flatten();
                 let rate = match si.dl_limit.filter(|&l| l > 0) {
-                    Some(lim) => autopt_core::bandwidth::effective_dl_rate(lim, ema1h, committed_backlog),
+                    Some(lim) => {
+                        autopt_core::bandwidth::effective_dl_rate(lim, ema1h, committed_backlog)
+                    }
                     None => ema1h.map(|e| e.max(0.0) as u64).unwrap_or(si.dl_speed),
                 };
                 if rate > 0 {
                     let horizon = (tuning.inflight_horizon_hours * 3600.0) as i64;
-                    let capacity = autopt_core::bandwidth::byte_budget(rate, deadline_secs, horizon);
+                    let capacity =
+                        autopt_core::bandwidth::byte_budget(rate, deadline_secs, horizon);
                     let committed = committed_backlog as u128 + added_bytes[di] as u128;
                     let available = capacity.saturating_sub(committed);
                     if c.size_bytes as u128 > available {
@@ -979,10 +1233,21 @@ impl Orchestrator {
                 // 大种等 1~2 轮扫描（15~30min）确认真实做种者再收，热种跑不掉、代价 <5%（实证）。
                 const BIG_BYTES: u64 = 20 * 1024 * 1024 * 1024;
                 if c.size_bytes > BIG_BYTES && c.seeders < 5 {
-                    self.state.log("info", format!(
-                        "账号 {} 跳过 {}（{:.1}GiB）：做种人数仅 {}、大种限期内下不快{}",
-                        acct.id, c.name, c.size_gb, c.seeders,
-                        if c.age_secs <= 1800 { "（新发布，待下轮确认真实源后再收）" } else { "，优先挑高做种数能快下完的" }));
+                    self.state.log(
+                        "info",
+                        format!(
+                            "账号 {} 跳过 {}（{:.1}GiB）：做种人数仅 {}、大种限期内下不快{}",
+                            acct.id,
+                            c.name,
+                            c.size_gb,
+                            c.seeders,
+                            if c.age_secs <= 1800 {
+                                "（新发布，待下轮确认真实源后再收）"
+                            } else {
+                                "，优先挑高做种数能快下完的"
+                            }
+                        ),
+                    );
                     continue;
                 }
             }
@@ -991,7 +1256,10 @@ impl Orchestrator {
             if !victims.is_empty() && evicted_total + victims.len() > evict_cap {
                 self.state.log(
                     "info",
-                    format!("账号 {} 跳过 {}：本轮滚动替换已达上限 {} 个，留待下轮", acct.id, c.name, evict_cap),
+                    format!(
+                        "账号 {} 跳过 {}：本轮滚动替换已达上限 {} 个，留待下轮",
+                        acct.id, c.name, evict_cap
+                    ),
                 );
                 continue;
             }
@@ -1005,20 +1273,34 @@ impl Orchestrator {
                         "info",
                         format!(
                             "[模拟] 账号 {} 被动回收：为换入 {} 将删 {} 个旧种（腾 {:.2}GiB）",
-                            acct.id, c.name, victims.len(), freed as f64 / 1_073_741_824.0
+                            acct.id,
+                            c.name,
+                            victims.len(),
+                            freed as f64 / 1_073_741_824.0
                         ),
                     );
                 } else {
                     for v in &victims {
                         if let Err(e) = client.delete(&v.info_hash, true).await {
-                            self.state.log("error", format!("被动回收删除失败 {}: {e}", v.name));
-                        } else {
-                            self.state.log("warn", format!("已被动回收(真删) {}", v.name));
                             self.state
-                                .audit("delete", format!("{}:{}:{}", acct.id, dl_cfg.id, v.torrent_id))
+                                .log("error", format!("被动回收删除失败 {}: {e}", v.name));
+                        } else {
+                            self.state
+                                .log("warn", format!("已被动回收(真删) {}", v.name));
+                            self.state
+                                .audit(
+                                    "delete",
+                                    format!("{}:{}:{}", acct.id, dl_cfg.id, v.torrent_id),
+                                )
                                 .await;
                             // 冷却：刚被判低价值换出的种 24h 内不重新准入（防「删了下轮又加回」振荡）。
-                            self.state.mark_recent(&acct.id, &v.torrent_id, crate::state::RecentKind::EvictDeleted).await;
+                            self.state
+                                .mark_recent(
+                                    &acct.id,
+                                    &v.torrent_id,
+                                    crate::state::RecentKind::EvictDeleted,
+                                )
+                                .await;
                         }
                     }
                     self.state.notify(
@@ -1041,13 +1323,22 @@ impl Orchestrator {
             if dry_run {
                 self.state.log(
                     "info",
-                    format!("[模拟] 账号 {} 将加种 [{}] {} @ {}", acct.id, c.torrent_id, c.name, dl_cfg.id),
+                    format!(
+                        "[模拟] 账号 {} 将加种 [{}] {} @ {}",
+                        acct.id, c.torrent_id, c.name, dl_cfg.id
+                    ),
                 );
                 added += 1;
-                if matches!(kind, CandKind::Upload) { added_up += 1; } else { added_bn += 1; }
+                if matches!(kind, CandKind::Upload) {
+                    added_up += 1;
+                } else {
+                    added_bn += 1;
+                }
                 added_to[di] += 1;
                 added_bytes[di] += c.size_bytes;
-                if !c.is_free { running_paid_remaining = running_paid_remaining.saturating_add(c.size_bytes); }
+                if !c.is_free {
+                    running_paid_remaining = running_paid_remaining.saturating_add(c.size_bytes);
+                }
                 if let Some(u) = dl_used.get_mut(di) {
                     *u += c.size_bytes;
                 }
@@ -1058,15 +1349,36 @@ impl Orchestrator {
                 } else {
                     None
                 };
-                match self.download_one(site.as_ref(), &c.torrent_id, &acct, dl_cfg, client.as_ref(), free_until, c.discount.clone(), kind).await {
+                match self
+                    .download_one(
+                        site.as_ref(),
+                        &c.torrent_id,
+                        &acct,
+                        dl_cfg,
+                        client.as_ref(),
+                        free_until,
+                        c.discount.clone(),
+                        kind,
+                    )
+                    .await
+                {
                     Ok(_) => {
                         // 已加台账：tid 解析不出的种（空 comment）不会进 existing，靠台账挡后续轮重复加种。
-                        self.state.mark_recent(&acct.id, &c.torrent_id, crate::state::RecentKind::Added).await;
+                        self.state
+                            .mark_recent(&acct.id, &c.torrent_id, crate::state::RecentKind::Added)
+                            .await;
                         added += 1;
-                        if matches!(kind, CandKind::Upload) { added_up += 1; } else { added_bn += 1; }
+                        if matches!(kind, CandKind::Upload) {
+                            added_up += 1;
+                        } else {
+                            added_bn += 1;
+                        }
                         added_to[di] += 1;
                         added_bytes[di] += c.size_bytes;
-                        if !c.is_free { running_paid_remaining = running_paid_remaining.saturating_add(c.size_bytes); }
+                        if !c.is_free {
+                            running_paid_remaining =
+                                running_paid_remaining.saturating_add(c.size_bytes);
+                        }
                         if let Some(u) = dl_used.get_mut(di) {
                             *u += c.size_bytes;
                         }
@@ -1084,11 +1396,18 @@ impl Orchestrator {
                         if es.contains("Fails.") {
                             // qBit 明确拒绝（通常=种子已存在，tid 解析不出才没进 existing）：
                             // 记入已加台账，后续轮不再白耗站点下载令牌重复尝试。
-                            self.state.mark_recent(&acct.id, &c.torrent_id, crate::state::RecentKind::Added).await;
+                            self.state
+                                .mark_recent(
+                                    &acct.id,
+                                    &c.torrent_id,
+                                    crate::state::RecentKind::Added,
+                                )
+                                .await;
                             self.state.log("warn", format!(
                                 "加种被拒 [{}]（qBit 返回 Fails.，通常=已存在）：记入台账，48h 内不再重试", c.torrent_id));
                         } else {
-                            self.state.log("error", format!("加种失败 [{}]: {e}", c.torrent_id));
+                            self.state
+                                .log("error", format!("加种失败 [{}]: {e}", c.torrent_id));
                         }
                     }
                 }
@@ -1122,11 +1441,7 @@ impl Orchestrator {
         };
         // torrent_id 不再单独打 `tid:` 标签——由种子文件自带的 comment 派生（见 tags::resolve_tid）。
         // 也不再打来源标签（src:scan/adopt）——托管即一视同仁，ROOT 标签已标识 autopt 托管。
-        let mut tag_list = vec![
-            tags::ROOT.to_string(),
-            tags::site(&acct.kind),
-            acct.tag(),
-        ];
+        let mut tag_list = vec![tags::ROOT.to_string(), tags::site(&acct.kind), acct.tag()];
         // 加种目的持久化(upload/bonus):monitor 据此仅对刷上行种做文件优化,魔力种绝不关文件。
         tag_list.push(match kind {
             CandKind::Upload => tags::UPLOAD.to_string(),
@@ -1142,7 +1457,10 @@ impl Orchestrator {
             paused: dl.paused_on_add,
         };
         client.add(src, &opts).await?;
-        self.state.log("info", format!("账号 {} 已加种 [{}] @ {}", acct.id, torrent_id, dl.id));
+        self.state.log(
+            "info",
+            format!("账号 {} 已加种 [{}] @ {}", acct.id, torrent_id, dl.id),
+        );
         self.state
             .audit("add", format!("{}:{}:{}", acct.id, dl.id, torrent_id))
             .await;
@@ -1170,14 +1488,20 @@ impl Orchestrator {
         // 「冷种换热种」种子数上限贴边 buffer：种子总数 + 此值 ≥ 下载器 active 上限 即视为接近装满（留 2 个身位换种）。
         const COLD_ROTATE_COUNT_BUFFER: usize = 2;
 
-        let (site, dl_clients): (Arc<dyn autopt_site::SiteAdapter>, Vec<(String, Arc<dyn Downloader>)>) = {
+        let (site, dl_clients): (
+            Arc<dyn autopt_site::SiteAdapter>,
+            Vec<(String, Arc<dyn Downloader>)>,
+        ) = {
             let accounts = self.state.accounts.read().await;
             let Some(rt) = accounts.iter().find(|a| a.id == account_id) else {
                 return Ok(());
             };
             (
                 rt.site.clone(),
-                rt.downloaders.iter().map(|d| (d.id.clone(), d.client.clone())).collect(),
+                rt.downloaders
+                    .iter()
+                    .map(|d| (d.id.clone(), d.client.clone()))
+                    .collect(),
             )
         };
         let tracker_hosts = site.tracker_hosts();
@@ -1193,7 +1517,9 @@ impl Orchestrator {
         // 接近装满判定：autopt 按字节管理，但若下载器种子数逼近其 active 上限，也算需腾位（否则新种只排队不做种）。
         let mut dl_total_count: Vec<usize> = vec![];
         for (dl_id, client) in &dl_clients {
-            let Some(dl) = acct.downloader(dl_id) else { continue };
+            let Some(dl) = acct.downloader(dl_id) else {
+                continue;
+            };
             let list = match client.list().await {
                 Ok(l) => l,
                 Err(e) => {
@@ -1201,11 +1527,26 @@ impl Orchestrator {
                     continue;
                 }
             };
-            let mut managed = assemble::assemble(&list, &acct.kind, &Self::assemble_params(&acct, dl, &st), site.as_ref());
+            let idx = self
+                .state
+                .dl_cache
+                .update_tracker_index(account_id, dl_id, &list, tracker_hosts)
+                .await;
+            let mut managed = assemble::assemble(
+                &list,
+                &acct.kind,
+                &Self::assemble_params(&acct, dl, &st, idx.same_site.clone()),
+                site.as_ref(),
+            );
             // 用站点缓存补全 seeders/leechers/official/age（下载器不提供），让魔力/槽感知算准。
             for m in &mut managed {
                 if !m.torrent_id.is_empty() {
-                    if let Some(si) = self.state.dl_cache.get_site(account_id, &m.torrent_id).await {
+                    if let Some(si) = self
+                        .state
+                        .dl_cache
+                        .get_site(account_id, &m.torrent_id)
+                        .await
+                    {
                         m.seeders = si.seeders;
                         m.leechers = si.leechers;
                         m.official = si.official;
@@ -1217,7 +1558,7 @@ impl Orchestrator {
             }
             // 回收保留规则：命中者标记受保护、不被回收。
             apply_retention(&mut managed, &acct.retention_rules);
-            nonmanaged_seeds += assemble::nonmanaged_same_site(&list, tracker_hosts).0;
+            nonmanaged_seeds += assemble::nonmanaged_same_site(&list, &idx.same_site).0;
             dl_total_count.push(list.len());
             per_dl.push((dl_id.clone(), client.clone(), managed));
         }
@@ -1227,11 +1568,15 @@ impl Orchestrator {
         // 多挂不增魔力、只多占一份磁盘。保留最优一份（受保护 > 累计上传多 > 做种久），删掉多余份。
         // 删任一多余份后账号仍在做该种，H&R 天然满足（另一份还在做种），安全。
         {
-            let mut by_hash: std::collections::HashMap<String, Vec<(usize, usize)>> = std::collections::HashMap::new();
+            let mut by_hash: std::collections::HashMap<String, Vec<(usize, usize)>> =
+                std::collections::HashMap::new();
             for (di, (_, _, mvs)) in per_dl.iter().enumerate() {
                 for (mi, m) in mvs.iter().enumerate() {
                     if !m.info_hash.is_empty() {
-                        by_hash.entry(m.info_hash.clone()).or_default().push((di, mi));
+                        by_hash
+                            .entry(m.info_hash.clone())
+                            .or_default()
+                            .push((di, mi));
                     }
                 }
             }
@@ -1245,8 +1590,11 @@ impl Orchestrator {
                     .max_by(|a, b| {
                         let ma = &per_dl[a.0].2[a.1];
                         let mb = &per_dl[b.0].2[b.1];
-                        (ma.protected, ma.uploaded_bytes, ma.seeding_secs)
-                            .cmp(&(mb.protected, mb.uploaded_bytes, mb.seeding_secs))
+                        (ma.protected, ma.uploaded_bytes, ma.seeding_secs).cmp(&(
+                            mb.protected,
+                            mb.uploaded_bytes,
+                            mb.seeding_secs,
+                        ))
                     })
                     .unwrap();
                 for &c in copies {
@@ -1271,7 +1619,12 @@ impl Orchestrator {
                     self.state.log("warn", format!(
                         "账号 {account_id} 跨下载器去重：删除多余副本 {} @ {}（{:.1}GiB，同种另一份保留，释放空间）",
                         m.name, dl_id, m.size_bytes as f64 / 1_073_741_824.0));
-                    self.state.audit("delete", format!("{account_id}:{dl_id}:dup_across_downloaders:{}", m.name)).await;
+                    self.state
+                        .audit(
+                            "delete",
+                            format!("{account_id}:{dl_id}:dup_across_downloaders:{}", m.name),
+                        )
+                        .await;
                 }
             }
             // 从在管视图剔除已删副本，避免后续回收/cutoff 对已删项操作。
@@ -1297,20 +1650,32 @@ impl Orchestrator {
                 .filter(|m| m.info_hash.is_empty() || seen.insert(m.info_hash.clone()))
                 .collect()
         };
-        let bonus_cutoff =
-            scoring::regular_slot_cutoff(&all_managed, magic.regular_slot_cap, nonmanaged_seeds, &magic);
+        let bonus_cutoff = scoring::regular_slot_cutoff(
+            &all_managed,
+            magic.regular_slot_cap,
+            nonmanaged_seeds,
+            &magic,
+        );
 
         // —— Pass 2：逐下载器删除集 = 空间压力(仅 active) ∪ 槽外零魔力零上传僵尸清理(含 passive,封顶) ——
         let mut preview: Vec<ReclaimItem> = vec![];
         for (di, (dl_id, client, managed)) in per_dl.iter().enumerate() {
-            let Some(dl) = acct.downloader(dl_id) else { continue };
+            let Some(dl) = acct.downloader(dl_id) else {
+                continue;
+            };
             let is_upload_box = dl.preference == crate::config::DownloaderPreference::PreferUpload;
             // ① 空间压力：仅 active 下载器，压回 cap 内(槽感知双排行,槽外僵尸魔力归零→更先删)。
             let space_del: Vec<usize> = if dl.does_active_reclaim() {
                 let managed_used: u64 = managed.iter().map(|m| m.size_bytes).sum();
                 let need = compute_need_bytes(dl, managed_used);
                 scoring::select_reclaim(
-                    managed, need, acct.allow_break_hnr, use_upload, use_bonus, bonus_cutoff, &magic,
+                    managed,
+                    need,
+                    acct.allow_break_hnr,
+                    use_upload,
+                    use_bonus,
+                    bonus_cutoff,
+                    &magic,
                 )
             } else {
                 vec![]
@@ -1349,7 +1714,8 @@ impl Orchestrator {
             let count_full = if is_upload_box {
                 match client.active_torrent_limit().await {
                     Ok(Some(lim)) if lim > 0 => {
-                        dl_total_count.get(di).copied().unwrap_or(0) + COLD_ROTATE_COUNT_BUFFER >= lim
+                        dl_total_count.get(di).copied().unwrap_or(0) + COLD_ROTATE_COUNT_BUFFER
+                            >= lim
                     }
                     _ => false,
                 }
@@ -1357,20 +1723,20 @@ impl Orchestrator {
                 false
             };
             let near_full = byte_full || count_full;
-            let cold_set: HashSet<usize> = space_set.iter().chain(zombie_del.iter()).copied().collect();
-            let mut cold_del: Vec<usize> =
-                if near_full && is_upload_box {
-                    scoring::select_cold_rotation(
-                        managed,
-                        scoring::FORCE_SEED_IDLE_BPS,
-                        scoring::ZOMBIE_UPLOAD_KEEP,
-                        scoring::COLD_ROTATE_PROTECT_RECENT_SECS,
-                        acct.allow_break_hnr,
-                        COLD_ROTATE_CAP_PER_CYCLE,
-                    )
-                } else {
-                    vec![]
-                };
+            let cold_set: HashSet<usize> =
+                space_set.iter().chain(zombie_del.iter()).copied().collect();
+            let mut cold_del: Vec<usize> = if near_full && is_upload_box {
+                scoring::select_cold_rotation(
+                    managed,
+                    scoring::FORCE_SEED_IDLE_BPS,
+                    scoring::ZOMBIE_UPLOAD_KEEP,
+                    scoring::COLD_ROTATE_PROTECT_RECENT_SECS,
+                    acct.allow_break_hnr,
+                    COLD_ROTATE_CAP_PER_CYCLE,
+                )
+            } else {
+                vec![]
+            };
             cold_del.retain(|i| !cold_set.contains(i));
 
             // 删除清单：空间压力在前、僵尸、冷种换热种在后,各带原因。
@@ -1417,14 +1783,21 @@ impl Orchestrator {
                     if let Err(e) = client.delete(&m.info_hash, true).await {
                         self.state.log("error", format!("删除失败 {}: {e}", m.name));
                     } else {
-                        self.state.log("warn", format!("已回收(真删) {}（{reason}）", m.name));
+                        self.state
+                            .log("warn", format!("已回收(真删) {}（{reason}）", m.name));
                         freed += m.size_bytes;
                         done += 1;
                         self.state
                             .audit("delete", format!("{}:{}:{}", acct.id, dl_id, m.torrent_id))
                             .await;
                         // 冷却：被回收删掉的种 24h 内不重新准入。
-                        self.state.mark_recent(&acct.id, &m.torrent_id, crate::state::RecentKind::EvictDeleted).await;
+                        self.state
+                            .mark_recent(
+                                &acct.id,
+                                &m.torrent_id,
+                                crate::state::RecentKind::EvictDeleted,
+                            )
+                            .await;
                         self.state.notify(
                             Notification::new(NotifKind::TorrentDeleted, now)
                                 .var("name", &m.name)
@@ -1459,13 +1832,19 @@ impl Orchestrator {
         /// 提前停下载的余量（秒）：须 ≥ 监控周期，确保到期前必停。默认监控每分钟，留 2 分钟。
         const MONITOR_GRACE: i64 = 120;
         let now = crate::util::now_secs();
-        let (dl_clients, site_adapter): (Vec<(String, Arc<dyn Downloader>)>, Arc<dyn autopt_site::SiteAdapter>) = {
+        let (dl_clients, site_adapter): (
+            Vec<(String, Arc<dyn Downloader>)>,
+            Arc<dyn autopt_site::SiteAdapter>,
+        ) = {
             let accounts = self.state.accounts.read().await;
             let Some(rt) = accounts.iter().find(|a| a.id == account_id) else {
                 return Ok(());
             };
             (
-                rt.downloaders.iter().map(|d| (d.id.clone(), d.client.clone())).collect(),
+                rt.downloaders
+                    .iter()
+                    .map(|d| (d.id.clone(), d.client.clone()))
+                    .collect(),
                 rt.site.clone(),
             )
         };
@@ -1483,27 +1862,52 @@ impl Orchestrator {
         let fopt_now_bucket = (now as u64 / 60) % fopt_buckets;
         // 全站限免窗口是否生效（本站点类型）：窗口内**一切皆免费**——不得把个体 free_until 已过期的种当"免费到期"
         // 停载或转付费(那是全站免费下的误判)；应视为免费、强制下载（规则4）。
-        let fw_active = site_cfg.as_ref().map(|s| s.free_window.clamped().active_at(now)).unwrap_or(false);
+        let fw_active = site_cfg
+            .as_ref()
+            .map(|s| s.free_window.clamped().active_at(now))
+            .unwrap_or(false);
         // 距限免窗口结束剩余秒数（不在窗口内=None）——用于「临期停载下不完的在下种、腾带宽给下得完的」。
-        let fw_remaining = site_cfg.as_ref().and_then(|s| s.free_window.clamped().remaining_at(now));
+        let fw_remaining = site_cfg
+            .as_ref()
+            .and_then(|s| s.free_window.clamped().remaining_at(now));
         // 分享率保护 + 付费下载门控：非免费种仅当 allow_paid_download 且分享率达标且上传冗余达标
         // 才允许继续下载（同 scan 口径，含规则1.5 冗余门）。
         // 生效下限（软件地板 2.0）：无账号配置时也按地板算（保守——没有配置就没有付费下载的理由）。
-        let min_ratio = acct_cfg.as_ref().map(|a| a.paid_min_ratio_eff())
+        let min_ratio = acct_cfg
+            .as_ref()
+            .map(|a| a.paid_min_ratio_eff())
             .unwrap_or(autopt_core::paid_protection::PAID_MIN_RATIO_FLOOR);
-        let allow_paid = acct_cfg.as_ref().map(|a| a.allow_paid_download).unwrap_or(false);
-        let cur_ratio = self.state.account_ratio.read().await.get(account_id).copied();
+        let allow_paid = acct_cfg
+            .as_ref()
+            .map(|a| a.allow_paid_download)
+            .unwrap_or(false);
+        let cur_ratio = self
+            .state
+            .account_ratio
+            .read()
+            .await
+            .get(account_id)
+            .copied();
         // 规则2 用账号累计上传/下载（读后台 5min 缓存；冷启动为 (0,0)→ U=0 恒不误判可续下，保守）。
-        let (acct_up, acct_dl) = self.state.account_profile.read().await.get(account_id)
-            .map(|p| (p.uploaded, p.downloaded)).unwrap_or((0, 0));
+        let (acct_up, acct_dl) = self
+            .state
+            .account_profile
+            .read()
+            .await
+            .get(account_id)
+            .map(|p| (p.uploaded, p.downloaded))
+            .unwrap_or((0, 0));
         // 冗余门（规则1.5）：profile 缓存冷（U=D=0）时不据此误停在下种——只有拿到真实数据且冗余不足才收紧。
-        let surplus_bytes =
-            (acct_cfg.as_ref().map(|a| a.paid_min_surplus_gb).unwrap_or(100.0).max(0.0) * 1_073_741_824.0) as u64;
+        let surplus_bytes = (acct_cfg
+            .as_ref()
+            .map(|a| a.paid_min_surplus_gb)
+            .unwrap_or(100.0)
+            .max(0.0)
+            * 1_073_741_824.0) as u64;
         let surplus_ok = (acct_up == 0 && acct_dl == 0)
             || autopt_core::paid_protection::paid_surplus_ok(acct_up, acct_dl, surplus_bytes);
-        let paid_ok = allow_paid
-            && cur_ratio.map(|r| r >= min_ratio).unwrap_or(false)
-            && surplus_ok;
+        let paid_ok =
+            allow_paid && cur_ratio.map(|r| r >= min_ratio).unwrap_or(false) && surplus_ok;
         // 被移除检测的轮转基准：非可疑做种种按此每分钟抽查 1/N，~N 分钟遍历一遍（有界，不给下载器造成风暴）。
         const REMOVED_SWEEP_BUCKETS: u64 = 15;
         let sweep_now = (now / 60).rem_euclid(REMOVED_SWEEP_BUCKETS as i64) as u64;
@@ -1514,32 +1918,71 @@ impl Orchestrator {
         // 预先按**账号级**(全下载器在管 + 非托管做种一起排名)算 50 魔力槽 cutoff,并组装 hash→在管视图,
         // 供文件优化用 scoring::magic_retainable(下满后是否仍值得作魔力种)判定能否关文件——替代写死的
         // 「官方||≥30GiB」阈值。冷启动(<50 非官方,cutoff=0)→ 恒判可留 → 不关任何文件。仅开启时才付出这次组装。
-        let deselect_any = acct_cfg.as_ref().map(|a|
-            dl_clients.iter().any(|(id, _)| a.downloader(id).map(|d| d.file_optimize.deselect_enabled()).unwrap_or(false))
-        ).unwrap_or(false);
+        let deselect_any = acct_cfg
+            .as_ref()
+            .map(|a| {
+                dl_clients.iter().any(|(id, _)| {
+                    a.downloader(id)
+                        .map(|d| d.file_optimize.deselect_enabled())
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
         let (mv_by_hash, bonus_cutoff): (HashMap<String, ManagedView>, f64) =
-            if let (true, Some(acct), Some(st)) = (deselect_any, acct_cfg.as_ref(), site_cfg.as_ref()) {
+            if let (true, Some(acct), Some(st)) =
+                (deselect_any, acct_cfg.as_ref(), site_cfg.as_ref())
+            {
                 let tracker_hosts = site_adapter.tracker_hosts();
                 let mut all_managed: Vec<ManagedView> = vec![];
                 let mut nonmanaged = 0usize;
                 let mut map: HashMap<String, ManagedView> = HashMap::new();
                 for (dl_id, client) in &dl_clients {
-                    let Some(dl) = acct.downloader(dl_id) else { continue };
-                    let Ok(list) = client.list().await else { continue };
-                    let mut managed = assemble::assemble(&list, &acct.kind, &Self::assemble_params(acct, dl, st), site_adapter.as_ref());
+                    let Some(dl) = acct.downloader(dl_id) else {
+                        continue;
+                    };
+                    let Ok(list) = client.list().await else {
+                        continue;
+                    };
+                    let idx = self
+                        .state
+                        .dl_cache
+                        .update_tracker_index(account_id, dl_id, &list, tracker_hosts)
+                        .await;
+                    let mut managed = assemble::assemble(
+                        &list,
+                        &acct.kind,
+                        &Self::assemble_params(acct, dl, st, idx.same_site.clone()),
+                        site_adapter.as_ref(),
+                    );
                     for m in &mut managed {
                         if !m.torrent_id.is_empty() {
-                            if let Some(si) = self.state.dl_cache.get_site(account_id, &m.torrent_id).await {
-                                m.seeders = si.seeders; m.leechers = si.leechers; m.official = si.official;
-                                if si.created_at > 0 { m.age_secs = (now - si.created_at).max(0); }
+                            if let Some(si) = self
+                                .state
+                                .dl_cache
+                                .get_site(account_id, &m.torrent_id)
+                                .await
+                            {
+                                m.seeders = si.seeders;
+                                m.leechers = si.leechers;
+                                m.official = si.official;
+                                if si.created_at > 0 {
+                                    m.age_secs = (now - si.created_at).max(0);
+                                }
                             }
                         }
                     }
-                    nonmanaged += assemble::nonmanaged_same_site(&list, tracker_hosts).0;
-                    for m in &managed { map.insert(m.info_hash.clone(), m.clone()); }
+                    nonmanaged += assemble::nonmanaged_same_site(&list, &idx.same_site).0;
+                    for m in &managed {
+                        map.insert(m.info_hash.clone(), m.clone());
+                    }
                     all_managed.extend(managed);
                 }
-                let cutoff = scoring::regular_slot_cutoff(&all_managed, magic.regular_slot_cap, nonmanaged, &magic);
+                let cutoff = scoring::regular_slot_cutoff(
+                    &all_managed,
+                    magic.regular_slot_cap,
+                    nonmanaged,
+                    &magic,
+                );
                 (map, cutoff)
             } else {
                 (HashMap::new(), 0.0)
@@ -1549,15 +1992,26 @@ impl Orchestrator {
             let list = match client.list().await {
                 Ok(l) => l,
                 Err(e) => {
-                    self.state.log("warn", format!("账号 {account_id} 下载器 {dl_id} 列表获取失败，跳过本轮监控: {e}"));
+                    self.state.log(
+                        "warn",
+                        format!("账号 {account_id} 下载器 {dl_id} 列表获取失败，跳过本轮监控: {e}"),
+                    );
                     continue;
                 }
             };
+            let idx = self
+                .state
+                .dl_cache
+                .update_tracker_index(account_id, dl_id, &list, site_adapter.tracker_hosts())
+                .await;
             // 死种检测所需:下载器公平份额速度 = 下载限速/(在下数+1)(复刻 free_window_fits 的 comp+1 均分);
             // 全局健康门:本下载器当前有下载速率才做死种删除,防我方网络/下载器故障致全体零速时误删。
             let dl_spd = client.speed_info().await.ok().flatten();
             let active_dl = list.iter().filter(|t| is_actively_downloading(t)).count() as u64;
-            let fair_bps: Option<u64> = dl_spd.as_ref().and_then(|s| s.dl_limit).map(|lim| lim / (active_dl + 1));
+            let fair_bps: Option<u64> = dl_spd
+                .as_ref()
+                .and_then(|s| s.dl_limit)
+                .map(|lim| lim / (active_dl + 1));
             let dl_healthy = dl_spd.as_ref().map(|s| s.dl_speed > 0).unwrap_or(false);
             // 当前仍贴在某个种子上的标签集合（清理孤儿定义时据此判断是否还在用）。
             let mut in_use: HashSet<String> = HashSet::new();
@@ -1568,8 +2022,8 @@ impl Orchestrator {
                 for tg in &t.tags {
                     in_use.insert(tg.clone());
                 }
-                // 仅处理 autopt 托管种。
-                if !t.tags.iter().any(|x| x == tags::ROOT) {
+                // 仅处理本站 autopt 托管种；混挂下载器里的其他站点种子只计入全局带宽/标签占用，不改不删。
+                if !idx.same_site.contains(&t.hash) || !t.tags.iter().any(|x| x == tags::ROOT) {
                     continue;
                 }
                 let tid = tags::resolve_tid(&t.comment, &t.tags);
@@ -1578,16 +2032,21 @@ impl Orchestrator {
                 // 查 tracker 的条件：可疑状态(出错/缺文件/停滞下载) 或 轮转抽查命中（覆盖被移除的**已完成做种**种，
                 // ~15 分钟遍历一遍，有界不风暴）。每轮删除封顶，防站点抽风误删。tracker 判定保守(仅明确未注册)。
                 let suspect = matches!(t.state.as_str(), "error" | "missingFiles" | "stalledDL");
-                let sweep_hit = t.hash.bytes().fold(0u64, |a, b| a.wrapping_add(b as u64)) % REMOVED_SWEEP_BUCKETS == sweep_now;
+                let sweep_hit = t.hash.bytes().fold(0u64, |a, b| a.wrapping_add(b as u64))
+                    % REMOVED_SWEEP_BUCKETS
+                    == sweep_now;
                 if (suspect || sweep_hit) && deletes_this_cycle < MAX_AUTO_DELETE_PER_CYCLE {
                     if let Ok(true) = client.is_unregistered(&t.hash).await {
                         self.state.log("warn", format!(
                             "账号 {account_id} 种子被站点移除(tracker 未注册)，自动删除释放空间：{}", t.name));
                         if let Err(e) = client.delete(&t.hash, true).await {
-                            self.state.log("error", format!("删除被移除种失败 {}: {e}", t.name));
+                            self.state
+                                .log("error", format!("删除被移除种失败 {}: {e}", t.name));
                         } else {
                             deletes_this_cycle += 1;
-                            self.state.audit("delete", format!("{account_id}:{dl_id}:removed:{}", t.name)).await;
+                            self.state
+                                .audit("delete", format!("{account_id}:{dl_id}:removed:{}", t.name))
+                                .await;
                         }
                         continue;
                     }
@@ -1600,36 +2059,50 @@ impl Orchestrator {
                 } else {
                     None
                 };
-                let cache_dlrate = si.as_ref()
+                let cache_dlrate = si
+                    .as_ref()
                     .filter(|s| s.seen_at > 0 && now - s.seen_at < 3 * 3600 && !s.dlrate.is_empty())
                     .map(|s| s.dlrate.clone());
                 let cur_dlrate = tags::parse_dlrate(&t.tags).map(|s| s.to_string());
                 // 新鲜站点缓存优先；否则沿用当前档，但**已到期的免费**(dlrate_free_<过期ts>)在
                 // 无缓存确认时保守改判为 dlrate_full——免费已结束、再下载即消耗下载量，须转付费档以进入付费生命周期(规则2)，
                 // 否则会永久卡在"过期免费·停载"既不删也不续（Motown 类）。若种子实际被续免费，扫描/限免搜索会刷新缓存改回。
-                let desired_dlrate = cache_dlrate.clone().or_else(|| match cur_dlrate.as_deref() {
-                    // 限免窗口内不转 full（全站免费，个体到期无意义）；仅窗口外的已到期免费才保守转 full。
-                    Some(d)
-                        if !fw_active
-                            && tags::dlrate_is_free(d)
-                            && tags::dlrate_expiry(d).map(|ts| now >= ts).unwrap_or(false) =>
-                    {
-                        Some("dlrate_full".to_string())
-                    }
-                    other => other.map(|s| s.to_string()),
-                });
+                let desired_dlrate = cache_dlrate
+                    .clone()
+                    .or_else(|| match cur_dlrate.as_deref() {
+                        // 限免窗口内不转 full（全站免费，个体到期无意义）；仅窗口外的已到期免费才保守转 full。
+                        Some(d)
+                            if !fw_active
+                                && tags::dlrate_is_free(d)
+                                && tags::dlrate_expiry(d).map(|ts| now >= ts).unwrap_or(false) =>
+                        {
+                            Some("dlrate_full".to_string())
+                        }
+                        other => other.map(|s| s.to_string()),
+                    });
                 if let Some(desired) = &desired_dlrate {
                     if cur_dlrate.as_deref() != Some(desired.as_str()) {
                         // 换档：移除旧 dlrate_* 档标签，加新 dlrate。
-                        let rm: Vec<String> = t.tags.iter()
+                        let rm: Vec<String> = t
+                            .tags
+                            .iter()
                             .filter(|x| x.starts_with(tags::DLRATE_PREFIX))
-                            .cloned().collect();
+                            .cloned()
+                            .collect();
                         if !rm.is_empty() {
                             let _ = client.remove_tags(std::slice::from_ref(&t.hash), &rm).await;
                         }
-                        let _ = client.add_tags(std::slice::from_ref(&t.hash), std::slice::from_ref(desired)).await;
-                        self.state.log("info", format!("账号 {account_id} 折扣档更新 {}：{} → {desired}",
-                            t.name, cur_dlrate.as_deref().unwrap_or("无")));
+                        let _ = client
+                            .add_tags(std::slice::from_ref(&t.hash), std::slice::from_ref(desired))
+                            .await;
+                        self.state.log(
+                            "info",
+                            format!(
+                                "账号 {account_id} 折扣档更新 {}：{} → {desired}",
+                                t.name,
+                                cur_dlrate.as_deref().unwrap_or("无")
+                            ),
+                        );
                     }
                     in_use.insert(desired.clone());
                 }
@@ -1638,7 +2111,9 @@ impl Orchestrator {
                 let is_free_tag = eff.map(tags::dlrate_is_free).unwrap_or(false);
                 // 免费到期(留 grace 提前)且未下完 → 停下载保上传，待缓存/扫描核验改档（既有方案的通用化）。
                 // 限免窗口内**永不判到期**（全站免费，个体 free_until 无意义）→ 免费种照常强制下载（规则4）。
-                let free_expired = !fw_active && is_free_tag && free_ts.map(|ts| now >= ts - MONITOR_GRACE).unwrap_or(false);
+                let free_expired = !fw_active
+                    && is_free_tag
+                    && free_ts.map(|ts| now >= ts - MONITOR_GRACE).unwrap_or(false);
                 // 付费(消耗下载量)=有明确**非免费**档标签(half/full/pct30)。缺标签 / 未过期免费 → 绝不当付费、
                 // 绝不盲目限速（正是之前把免费种误当非免费限速的根因所在）。
                 let is_paid = eff.map(|d| !tags::dlrate_is_free(d)).unwrap_or(false);
@@ -1647,12 +2122,19 @@ impl Orchestrator {
                 // 稳健性：付费(有非免费档) **或** 已被 autopt 限速但档位标签丢失、且非确认免费(异常滞留种)——都按付费暂停处理，
                 // 否则档位丢失的付费种会永久卡在 THROTTLED 既不删也不续（Motown 类边角）。免费种因 !is_free_tag 排除。
                 let throttled_now = t.tags.iter().any(|x| x == tags::THROTTLED);
-                let treat_paused_paid = t.progress < 1.0 && !paid_ok && !free_expired
+                let treat_paused_paid = t.progress < 1.0
+                    && !paid_ok
+                    && !free_expired
                     && (is_paid || (throttled_now && !is_free_tag));
                 let mut paid_resume = false;
                 if treat_paused_paid {
                     use autopt_core::paid_protection::PaidPausedDecision as D;
-                    match autopt_core::paid_protection::decide_paused_paid(t.progress, t.remaining_bytes(), acct_up, acct_dl) {
+                    match autopt_core::paid_protection::decide_paused_paid(
+                        t.progress,
+                        t.remaining_bytes(),
+                        acct_up,
+                        acct_dl,
+                    ) {
                         D::DeleteLowProgress => {
                             if deletes_this_cycle < MAX_AUTO_DELETE_PER_CYCLE
                                 && client.delete(&t.hash, true).await.is_ok()
@@ -1660,15 +2142,31 @@ impl Orchestrator {
                                 deletes_this_cycle += 1;
                                 self.state.log("warn", format!(
                                     "账号 {account_id} 删除低进度付费暂停种 {}（进度 {:.0}% < 50%，规则2止损）", t.name, t.progress * 100.0));
-                                self.state.audit("delete", format!("{account_id}:{dl_id}:paused_paid_low_progress")).await;
+                                self.state
+                                    .audit(
+                                        "delete",
+                                        format!("{account_id}:{dl_id}:paused_paid_low_progress"),
+                                    )
+                                    .await;
                                 // 冷却：止损删掉的付费种 24h 内不重新准入（重加=再白耗一次下载量）。
                                 if let Some(tid) = &tid {
-                                    self.state.mark_recent(account_id, tid, crate::state::RecentKind::StopLossDeleted).await;
+                                    self.state
+                                        .mark_recent(
+                                            account_id,
+                                            tid,
+                                            crate::state::RecentKind::StopLossDeleted,
+                                        )
+                                        .await;
                                 }
-                                self.state.notify(Notification::new(NotifKind::TorrentDeleted, now)
-                                    .var("name", &t.name)
-                                    .var("size_gb", format!("{:.2}", t.size as f64 / 1_073_741_824.0))
-                                    .var("reason", "付费暂停·低进度止损"));
+                                self.state.notify(
+                                    Notification::new(NotifKind::TorrentDeleted, now)
+                                        .var("name", &t.name)
+                                        .var(
+                                            "size_gb",
+                                            format!("{:.2}", t.size as f64 / 1_073_741_824.0),
+                                        )
+                                        .var("reason", "付费暂停·低进度止损"),
+                                );
                             }
                             continue; // 已删（或达删除封顶留待下轮）→ 跳过该种其余处理
                         }
@@ -1685,15 +2183,24 @@ impl Orchestrator {
                 // —— 限免临期收尾：正在下但**明显下不完**（剩余/下速 > 窗口剩余×1.5、进度<90%）的种 → 停载腾带宽给下得完的。
                 // 本地数据、每 tick、**停载可逆**（≠删除，不丢已下字节、不被 scan 重新加回）。**sticky**：一旦因窗口停载，
                 // 窗口内保持（否则限速使下速→0→判定翻转 flip-flop）；起始判定要求实测下速>0，避免 piece 边界瞬时零速误杀。
-                let window_wont_finish = fw_remaining.map(|rem| {
-                    if t.progress >= 0.9 || rem <= 0 { return false; }
-                    if was_throttled { return true; }
-                    t.dlspeed > 0 && (t.remaining_bytes() as f64 / t.dlspeed as f64) > rem as f64 * 1.5
-                }).unwrap_or(false);
+                let window_wont_finish = fw_remaining
+                    .map(|rem| {
+                        if t.progress >= 0.9 || rem <= 0 {
+                            return false;
+                        }
+                        if was_throttled {
+                            return true;
+                        }
+                        t.dlspeed > 0
+                            && (t.remaining_bytes() as f64 / t.dlspeed as f64) > rem as f64 * 1.5
+                    })
+                    .unwrap_or(false);
                 // 需停载：① 免费到期未下完(停载保上传待核验)；② 非免费未下完但不允许付费下载 / 分享率不达标
                 //（含 min_ratio=0 且 allow_paid_download=false 的默认场景——绝不擅自替用户产生付费下载量）；
                 // ③ 限免临期明显下不完（腾带宽）。规则2 续下(paid_resume)覆盖付费种。
-                let need_pause = (need_download_pause(is_paid, free_expired, t.progress, paid_ok) || window_wont_finish) && !paid_resume;
+                let need_pause = (need_download_pause(is_paid, free_expired, t.progress, paid_ok)
+                    || window_wont_finish)
+                    && !paid_resume;
                 if need_pause {
                     // 转变式(仅未限速→需限速时动作+记日志)，避免每轮重复限速刷屏。
                     if !was_throttled {
@@ -1702,21 +2209,43 @@ impl Orchestrator {
                         } else if free_expired {
                             "免费到期未下完，停载保上传待核验".to_string()
                         } else {
-                            format!("分享率 {} 跌破下限 {:.2}，暂停非免费种下载",
-                                cur_ratio.map(|r| format!("{r:.2}")).unwrap_or_else(|| "未知".into()), min_ratio)
+                            format!(
+                                "分享率 {} 跌破下限 {:.2}，暂停非免费种下载",
+                                cur_ratio
+                                    .map(|r| format!("{r:.2}"))
+                                    .unwrap_or_else(|| "未知".into()),
+                                min_ratio
+                            )
                         };
-                        self.state.log("warn", format!("账号 {account_id} {reason}：{}（已下 {:.0}%，保留上传）",
-                            t.name, t.progress * 100.0));
+                        self.state.log(
+                            "warn",
+                            format!(
+                                "账号 {account_id} {reason}：{}（已下 {:.0}%，保留上传）",
+                                t.name,
+                                t.progress * 100.0
+                            ),
+                        );
                         if client.set_download_limit(&t.hash, 1).await.is_ok() {
-                            let _ = client.add_tags(std::slice::from_ref(&t.hash), &[tags::THROTTLED.to_string()]).await;
+                            let _ = client
+                                .add_tags(
+                                    std::slice::from_ref(&t.hash),
+                                    &[tags::THROTTLED.to_string()],
+                                )
+                                .await;
                         }
                     }
                     in_use.insert(tags::THROTTLED.to_string());
                 } else if was_throttled {
                     // 不再需要限速(免费/分享率恢复/已下完) → 解除限速清标记（否则永久卡 1B/s）。
                     if client.set_download_limit(&t.hash, 0).await.is_ok() {
-                        let _ = client.remove_tags(std::slice::from_ref(&t.hash), &[tags::THROTTLED.to_string()]).await;
-                        self.state.log("info", format!("账号 {account_id} 解除下载限速 {}", t.name));
+                        let _ = client
+                            .remove_tags(
+                                std::slice::from_ref(&t.hash),
+                                &[tags::THROTTLED.to_string()],
+                            )
+                            .await;
+                        self.state
+                            .log("info", format!("账号 {account_id} 解除下载限速 {}", t.name));
                     }
                 }
 
@@ -1725,38 +2254,82 @@ impl Orchestrator {
                 // **未完成种的上传量不作保留理由**(未下完=0魔力,魔力种不追求上传,途中零星上传无意义)。
                 // 计时用**种子加种时刻 added_on**(下载器持久值,重启后照样能算龄,绝不用内存计数);健康门 dl_healthy 防我方故障误删。
                 let dead_excluded = t.progress >= 1.0
-                    || need_pause || paid_resume || throttled_now || free_expired
+                    || need_pause
+                    || paid_resume
+                    || throttled_now
+                    || free_expired
                     || t.tags.iter().any(|x| x == tags::PROTECTED)
-                    || matches!(t.state.as_str(),
-                        "queuedDL" | "checkingDL" | "checkingUP" | "checkingResumeData" | "moving" | "allocating" | "pausedDL" | "stoppedDL");
+                    || matches!(
+                        t.state.as_str(),
+                        "queuedDL"
+                            | "checkingDL"
+                            | "checkingUP"
+                            | "checkingResumeData"
+                            | "moving"
+                            | "allocating"
+                            | "pausedDL"
+                            | "stoppedDL"
+                    );
                 if dl_healthy && !dead_excluded && deletes_this_cycle < MAX_AUTO_DELETE_PER_CYCLE {
-                    let age_secs = if t.added_on > 0 { (now - t.added_on).max(0) } else { 0 };
-                    let seen_age = if t.seen_complete > 0 { Some((now - t.seen_complete).max(0)) } else { None };
+                    let age_secs = if t.added_on > 0 {
+                        (now - t.added_on).max(0)
+                    } else {
+                        0
+                    };
+                    let seen_age = if t.seen_complete > 0 {
+                        Some((now - t.seen_complete).max(0))
+                    } else {
+                        None
+                    };
                     let swarm = autopt_core::deadseed::SwarmInfo {
-                        seeders: t.seeders, availability: t.availability, seen_complete_age_secs: seen_age };
+                        seeders: t.seeders,
+                        availability: t.availability,
+                        seen_complete_age_secs: seen_age,
+                    };
                     let verdict = autopt_core::deadseed::verdict(
-                        t.size, t.downloaded, t.uploaded, t.progress, age_secs, t.dlspeed, t.upspeed, &t.state, fair_bps, swarm, &dead_cfg);
+                        t.size,
+                        t.downloaded,
+                        t.uploaded,
+                        t.progress,
+                        age_secs,
+                        t.dlspeed,
+                        t.upspeed,
+                        &t.state,
+                        fair_bps,
+                        swarm,
+                        &dead_cfg,
+                    );
                     // autopt:partial 种是**故意保留低可用文件**的部分下载种,只豁免「可用性类」死因(无源 C / 低可用闲置 D)——
                     // 那正是它主动保留稀缺文件的形态;但仍受「零下载 A / 过慢 B」约束(已选文件也下不动=真僵尸,不能永久免死)。
                     use autopt_core::deadseed::Verdict as DV;
                     let is_partial = t.tags.iter().any(|x| x == tags::PARTIAL);
                     let dead = verdict.is_dead()
-                        && !(is_partial && matches!(verdict, DV::DeadNoSource | DV::DeadIdleLowAvail));
+                        && !(is_partial
+                            && matches!(verdict, DV::DeadNoSource | DV::DeadIdleLowAvail));
                     if dead && client.delete(&t.hash, true).await.is_ok() {
                         deletes_this_cycle += 1;
                         self.state.log("warn", format!(
                             "账号 {account_id} 删除死种 {}（{:.1}GiB，加种 {:.1}h、已下 {:.1}%、做种 {}、完整度 {:.2}、{}）",
                             t.name, t.size as f64 / 1_073_741_824.0, age_secs as f64 / 3600.0,
                             t.progress * 100.0, t.seeders, t.availability, verdict.reason()));
-                        self.state.audit("delete", format!("{account_id}:{dl_id}:{}:{}", verdict.reason(), t.name)).await;
+                        self.state
+                            .audit(
+                                "delete",
+                                format!("{account_id}:{dl_id}:{}:{}", verdict.reason(), t.name),
+                            )
+                            .await;
                         // 短冷却（6h）：死种删除后别立刻重加；源恢复后（隔天）仍允许再试（实证有成功先例）。
                         if let Some(tid) = &tid {
-                            self.state.mark_recent(account_id, tid, crate::state::RecentKind::DeadDeleted).await;
+                            self.state
+                                .mark_recent(account_id, tid, crate::state::RecentKind::DeadDeleted)
+                                .await;
                         }
-                        self.state.notify(Notification::new(NotifKind::TorrentDeleted, now)
-                            .var("name", &t.name)
-                            .var("size_gb", format!("{:.2}", t.size as f64 / 1_073_741_824.0))
-                            .var("reason", "死种·下不动占坑"));
+                        self.state.notify(
+                            Notification::new(NotifKind::TorrentDeleted, now)
+                                .var("name", &t.name)
+                                .var("size_gb", format!("{:.2}", t.size as f64 / 1_073_741_824.0))
+                                .var("reason", "死种·下不动占坑"),
+                        );
                         continue; // 已删 → 跳过该种其余处理
                     }
                 }
@@ -1767,13 +2340,21 @@ impl Orchestrator {
                 let should_download = t.progress < 1.0 && !need_pause;
                 if should_download {
                     if !has_dlforce {
-                        let _ = client.set_force_start(std::slice::from_ref(&t.hash), true).await;
-                        let _ = client.add_tags(std::slice::from_ref(&t.hash), &[tags::DLFORCE.to_string()]).await;
+                        let _ = client
+                            .set_force_start(std::slice::from_ref(&t.hash), true)
+                            .await;
+                        let _ = client
+                            .add_tags(std::slice::from_ref(&t.hash), &[tags::DLFORCE.to_string()])
+                            .await;
                     }
                     in_use.insert(tags::DLFORCE.to_string());
                 } else if has_dlforce {
-                    let _ = client.set_force_start(std::slice::from_ref(&t.hash), false).await;
-                    let _ = client.remove_tags(std::slice::from_ref(&t.hash), &[tags::DLFORCE.to_string()]).await;
+                    let _ = client
+                        .set_force_start(std::slice::from_ref(&t.hash), false)
+                        .await;
+                    let _ = client
+                        .remove_tags(std::slice::from_ref(&t.hash), &[tags::DLFORCE.to_string()])
+                        .await;
                 }
 
                 // —— 文件级下载优化(按可用性;仅 qBit + 无 H&R 站 + 未完成;~T3 频率按 hash 轮转分摊)——
@@ -1782,13 +2363,19 @@ impl Orchestrator {
                 if let (Some(acct), Some(st)) = (acct_cfg.as_ref(), site_cfg.as_ref()) {
                     let dlc = acct.downloader(dl_id);
                     let fopt = dlc.map(|d| (d.file_optimize, d.kind == "qbittorrent"));
-                    let hash_bucket = t.hash.bytes().fold(0u64, |a, b| a.wrapping_add(b as u64)) % fopt_buckets;
+                    let hash_bucket =
+                        t.hash.bytes().fold(0u64, |a, b| a.wrapping_add(b as u64)) % fopt_buckets;
                     // 重排门:仅 qBit + 未完成 + 轮转命中 + 非protected + 下载态。重排绝不关文件,H&R 站也安全,故不设 min_seed_secs 门。
-                    let fopt_gate = fopt.map(|(m, is_qbit)| m.reorder_enabled() && is_qbit).unwrap_or(false)
+                    let fopt_gate = fopt
+                        .map(|(m, is_qbit)| m.reorder_enabled() && is_qbit)
+                        .unwrap_or(false)
                         && t.progress < 1.0
                         && hash_bucket == fopt_now_bucket
                         && !t.tags.iter().any(|x| x == tags::PROTECTED)
-                        && matches!(t.state.as_str(), "downloading" | "stalledDL" | "metaDL" | "forcedDL");
+                        && matches!(
+                            t.state.as_str(),
+                            "downloading" | "stalledDL" | "metaDL" | "forcedDL"
+                        );
                     if fopt_gate {
                         let is_upload = t.tags.iter().any(|x| x == tags::UPLOAD);
                         // 关文件仅在:该下载器开 ReorderAndDeselect + **该下载器不是"仅魔力种"下载器**
@@ -1796,41 +2383,79 @@ impl Orchestrator {
                         // + 无 H&R 站(关文件=永不 100% 完整,H&R 会重罚) + 该种是刷上行
                         // + 「下满后也无魔力前途」(magic_retainable=false,复用账号级 50 槽,替代写死阈值)。
                         // 拿不到在管视图 → fail-closed 不关(偏保魔力)。
-                        let allow_deselect = fopt.map(|(m, _)| m.deselect_enabled()).unwrap_or(false)
-                            && dlc.map(|d| d.accepts != crate::config::Accepts::BonusOnly).unwrap_or(false)
-                            && acct.min_seed_secs(st) == 0
-                            && is_upload
-                            && mv_by_hash.get(&t.hash).map(|mv| !scoring::magic_retainable(mv, bonus_cutoff, &magic)).unwrap_or(false);
+                        let allow_deselect =
+                            fopt.map(|(m, _)| m.deselect_enabled()).unwrap_or(false)
+                                && dlc
+                                    .map(|d| d.accepts != crate::config::Accepts::BonusOnly)
+                                    .unwrap_or(false)
+                                && acct.min_seed_secs(st) == 0
+                                && is_upload
+                                && mv_by_hash
+                                    .get(&t.hash)
+                                    .map(|mv| !scoring::magic_retainable(mv, bonus_cutoff, &magic))
+                                    .unwrap_or(false);
                         if let Ok(entries) = client.files(&t.hash).await {
                             if !entries.is_empty() {
                                 let states: Vec<autopt_core::file_opt::FileState> = entries
                                     .iter()
                                     .map(|f| autopt_core::file_opt::FileState {
-                                        index: f.index, availability: f.availability, progress: f.progress, size: f.size, priority: f.priority,
+                                        index: f.index,
+                                        availability: f.availability,
+                                        progress: f.progress,
+                                        size: f.size,
+                                        priority: f.priority,
                                     })
                                     .collect();
-                                let changes = autopt_core::file_opt::plan_file_priorities(&states, &fopt_params, allow_deselect);
+                                let changes = autopt_core::file_opt::plan_file_priorities(
+                                    &states,
+                                    &fopt_params,
+                                    allow_deselect,
+                                );
                                 if !changes.is_empty() {
-                                    let mut by_prio: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+                                    let mut by_prio: std::collections::BTreeMap<u32, Vec<u32>> =
+                                        std::collections::BTreeMap::new();
                                     for c in &changes {
                                         by_prio.entry(c.priority).or_default().push(c.index);
                                     }
                                     for (prio, idxs) in &by_prio {
-                                        let _ = client.set_file_priorities(&t.hash, idxs, *prio).await;
+                                        let _ =
+                                            client.set_file_priorities(&t.hash, idxs, *prio).await;
                                     }
-                                    self.state.log("info", format!(
-                                        "账号 {account_id} 文件优化 {} @ {}: {} 项(关文件={})", t.name, dl_id, changes.len(), allow_deselect));
+                                    self.state.log(
+                                        "info",
+                                        format!(
+                                            "账号 {account_id} 文件优化 {} @ {}: {} 项(关文件={})",
+                                            t.name,
+                                            dl_id,
+                                            changes.len(),
+                                            allow_deselect
+                                        ),
+                                    );
                                 }
                                 // PARTIAL:最终是否仍有被关闭(priority 0)的未完成文件 → 据此打/撤标签(死种检测据此豁免)。
                                 let has_off = entries.iter().any(|f| {
-                                    let fp = changes.iter().find(|c| c.index == f.index).map(|c| c.priority).unwrap_or(f.priority);
+                                    let fp = changes
+                                        .iter()
+                                        .find(|c| c.index == f.index)
+                                        .map(|c| c.priority)
+                                        .unwrap_or(f.priority);
                                     f.progress < 1.0 && fp == 0
                                 });
                                 let had_partial = t.tags.iter().any(|x| x == tags::PARTIAL);
                                 if has_off && !had_partial {
-                                    let _ = client.add_tags(std::slice::from_ref(&t.hash), &[tags::PARTIAL.to_string()]).await;
+                                    let _ = client
+                                        .add_tags(
+                                            std::slice::from_ref(&t.hash),
+                                            &[tags::PARTIAL.to_string()],
+                                        )
+                                        .await;
                                 } else if !has_off && had_partial {
-                                    let _ = client.remove_tags(std::slice::from_ref(&t.hash), &[tags::PARTIAL.to_string()]).await;
+                                    let _ = client
+                                        .remove_tags(
+                                            std::slice::from_ref(&t.hash),
+                                            &[tags::PARTIAL.to_string()],
+                                        )
+                                        .await;
                                 }
                                 if has_off {
                                     in_use.insert(tags::PARTIAL.to_string());
@@ -1849,49 +2474,83 @@ impl Orchestrator {
                     // 已完成种子的 info_hash 集合（assemble 不带 progress，从 list 取）。
                     // **排除 autopt:partial 种**:它关掉了部分文件,即便 qBit progress=1.0,站点眼中并非 100% 完整种、
                     // 恒产 0 魔力——不该占用「魔力保活」名额(它的做种理由是上传,不是魔力)。
-                    let complete: HashSet<String> = list.iter()
+                    let complete: HashSet<String> = list
+                        .iter()
                         .filter(|t| t.progress >= 1.0 && !t.tags.iter().any(|x| x == tags::PARTIAL))
                         .map(|t| t.hash.clone())
                         .collect();
                     // 在管视图 + 站点缓存补全 seeders/official（魔力算准）。
-                    let mut managed = assemble::assemble(&list, &acct.kind, &Self::assemble_params(acct, dlc, st), site_adapter.as_ref());
+                    let mut managed = assemble::assemble(
+                        &list,
+                        &acct.kind,
+                        &Self::assemble_params(acct, dlc, st, idx.same_site.clone()),
+                        site_adapter.as_ref(),
+                    );
                     for m in &mut managed {
-                        if let Some(si) = self.state.dl_cache.get_site(account_id, &m.torrent_id).await {
-                            m.seeders = si.seeders; m.leechers = si.leechers; m.official = si.official;
-                            if si.created_at > 0 { m.age_secs = (crate::util::now_secs() - si.created_at).max(0); }
+                        if let Some(si) = self
+                            .state
+                            .dl_cache
+                            .get_site(account_id, &m.torrent_id)
+                            .await
+                        {
+                            m.seeders = si.seeders;
+                            m.leechers = si.leechers;
+                            m.official = si.official;
+                            if si.created_at > 0 {
+                                m.age_secs = (crate::util::now_secs() - si.created_at).max(0);
+                            }
                         }
                     }
                     managed.retain(|m| complete.contains(&m.info_hash));
                     let desired: HashSet<String> = scoring::select_force_seed(&managed, n, &magic)
-                        .into_iter().map(|i| managed[i].info_hash.clone()).collect();
+                        .into_iter()
+                        .map(|i| managed[i].info_hash.clone())
+                        .collect();
                     // 当前被我们标记为强制做种的（autopt:forced）。
-                    let forced_now: HashSet<String> = list.iter()
+                    let forced_now: HashSet<String> = list
+                        .iter()
+                        .filter(|t| idx.same_site.contains(&t.hash))
                         .filter(|t| t.tags.iter().any(|x| x == tags::FORCED))
-                        .map(|t| t.hash.clone()).collect();
+                        .map(|t| t.hash.clone())
+                        .collect();
                     // 需新强制：在 desired、尚未标记。
                     for h in desired.difference(&forced_now) {
                         let _ = client.set_force_start(std::slice::from_ref(h), true).await;
-                        let _ = client.set_share_limits(std::slice::from_ref(h), -1.0, -1, -1).await; // 不被分享限制停种
+                        let _ = client
+                            .set_share_limits(std::slice::from_ref(h), -1.0, -1, -1)
+                            .await; // 不被分享限制停种
                         if dlc.force_seed_upload_limit_bps > 0 {
-                            let _ = client.set_upload_limit(h, dlc.force_seed_upload_limit_bps as i64).await;
+                            let _ = client
+                                .set_upload_limit(h, dlc.force_seed_upload_limit_bps as i64)
+                                .await;
                         }
-                        let _ = client.add_tags(std::slice::from_ref(h), &[tags::FORCED.to_string()]).await;
+                        let _ = client
+                            .add_tags(std::slice::from_ref(h), &[tags::FORCED.to_string()])
+                            .await;
                     }
                     // 需解除：已标记、但不再 desired（含 N=0/关闭→desired 空）。
-                    let to_unforce: Vec<String> = forced_now.difference(&desired).cloned().collect();
+                    let to_unforce: Vec<String> =
+                        forced_now.difference(&desired).cloned().collect();
                     for h in &to_unforce {
                         let _ = client.set_force_start(std::slice::from_ref(h), false).await;
-                        let _ = client.set_share_limits(std::slice::from_ref(h), -2.0, -2, -2).await; // 恢复全局
+                        let _ = client
+                            .set_share_limits(std::slice::from_ref(h), -2.0, -2, -2)
+                            .await; // 恢复全局
                         if dlc.force_seed_upload_limit_bps > 0 {
                             let _ = client.set_upload_limit(h, 0).await; // 解除限速
                         }
-                        let _ = client.remove_tags(std::slice::from_ref(h), &[tags::FORCED.to_string()]).await;
+                        let _ = client
+                            .remove_tags(std::slice::from_ref(h), &[tags::FORCED.to_string()])
+                            .await;
                     }
                     let newly = desired.difference(&forced_now).count();
                     if newly > 0 || !to_unforce.is_empty() {
-                        self.state.log("info", format!(
+                        self.state.log(
+                            "info",
+                            format!(
                             "账号 {account_id} 魔力保活：强制做种 {} 个高魔力低上传种(+{} / -{})",
-                            desired.len(), newly, to_unforce.len()));
+                            desired.len(), newly, to_unforce.len()),
+                        );
                     }
                     // 强制做种标签可能新增 → 计入 in_use，避免被随后的孤儿清理误删。
                     if !desired.is_empty() {
@@ -1914,7 +2573,10 @@ impl Orchestrator {
                     if let Err(e) = client.delete_tags(&orphans).await {
                         self.state.log("error", format!("清理残留标签失败: {e}"));
                     } else {
-                        self.state.log("info", format!("账号 {account_id} 已清理 {n} 个无用残留标签"));
+                        self.state.log(
+                            "info",
+                            format!("账号 {account_id} 已清理 {n} 个无用残留标签"),
+                        );
                     }
                 }
             }
@@ -1956,26 +2618,33 @@ impl Orchestrator {
                 let mut sched = self.state.schedule.write().await;
                 let entry = sched.entry(key.clone()).or_default();
                 let due = entry.last == 0
-                    || crate::cronutil::next_after(&cron, entry.last).map(|n| n <= now).unwrap_or(false);
+                    || crate::cronutil::next_after(&cron, entry.last)
+                        .map(|n| n <= now)
+                        .unwrap_or(false);
                 if due {
                     entry.last = now;
                     entry.next = crate::cronutil::next_after(&cron, now).unwrap_or(0);
                     drop(sched);
                     use autopt_core::free_window::ScanDepth;
                     if job == "scan" {
-                        if let Err(e) = self.scan_account(&acct.id, false, ScanDepth::Shallow).await {
-                            self.state.log("error", format!("账号 {} 扫描出错: {e}", acct.id));
+                        if let Err(e) = self.scan_account(&acct.id, false, ScanDepth::Shallow).await
+                        {
+                            self.state
+                                .log("error", format!("账号 {} 扫描出错: {e}", acct.id));
                         }
                     } else if job == "deep_scan" {
                         if let Err(e) = self.scan_account(&acct.id, false, ScanDepth::Deep).await {
-                            self.state.log("error", format!("账号 {} 深挖扫描出错: {e}", acct.id));
+                            self.state
+                                .log("error", format!("账号 {} 深挖扫描出错: {e}", acct.id));
                         }
                     } else if job == "monitor" {
                         if let Err(e) = self.monitor_account(&acct.id).await {
-                            self.state.log("error", format!("账号 {} 观察监控出错: {e}", acct.id));
+                            self.state
+                                .log("error", format!("账号 {} 观察监控出错: {e}", acct.id));
                         }
                     } else if let Err(e) = self.reclaim_account(&acct.id, false).await {
-                        self.state.log("error", format!("账号 {} 回收出错: {e}", acct.id));
+                        self.state
+                            .log("error", format!("账号 {} 回收出错: {e}", acct.id));
                     }
                 } else {
                     entry.next = crate::cronutil::next_after(&cron, entry.last).unwrap_or(0);
@@ -2136,7 +2805,11 @@ pub fn plan_placement(
 ) -> Option<(usize, Vec<ManagedView>)> {
     let mut best: Option<(usize, Vec<ManagedView>, f64)> = None; // (idx, victims, score)
     for cand in cands {
-        let ceiling = if allow_buffer { cand.cap.saturating_add(cand.extra_buffer) } else { cand.cap };
+        let ceiling = if allow_buffer {
+            cand.cap.saturating_add(cand.extra_buffer)
+        } else {
+            cand.cap
+        };
         // 压回 cap 内需腾出的字节（始终以 cap 为删种目标，缓存容量仅兜底超出量）。
         let deficit_to_cap = cand.used.saturating_add(c_size).saturating_sub(cand.cap);
         if deficit_to_cap == 0 {
@@ -2155,7 +2828,12 @@ pub fn plan_placement(
                 }
                 let eligible = if v.official && !guard.challenger_official {
                     scoring::reclaim_eligible_guarded(
-                        v, allow_break_hnr, guard.challenger_steady_vpg, guard.regular_count, guard.slot_cap, m,
+                        v,
+                        allow_break_hnr,
+                        guard.challenger_steady_vpg,
+                        guard.regular_count,
+                        guard.slot_cap,
+                        m,
                     )
                 } else {
                     scoring::reclaim_eligible(v, allow_break_hnr)
@@ -2186,7 +2864,11 @@ pub fn plan_placement(
         if used_after.saturating_add(c_size) > ceiling {
             continue;
         }
-        let fill = if cand.cap > 0 { used_after as f64 / cand.cap as f64 } else { 0.0 };
+        let fill = if cand.cap > 0 {
+            used_after as f64 / cand.cap as f64
+        } else {
+            0.0
+        };
         let score = cand.weight - fill;
         if best.as_ref().map(|(_, _, s)| score > *s).unwrap_or(true) {
             best = Some((cand.idx, victims, score));
@@ -2208,7 +2890,9 @@ fn evict_cands<'a>(
         .enumerate()
         // 同 bindings：仅运行态已连接的下载器(allowed 本就来自已过滤的 bindings，这里再兜一层防御)。
         .filter(|(_, d)| dl_clients.iter().any(|(id, _)| id == &d.id))
-        .filter(|(i, d)| allowed.contains(i) && d.enabled && d.does_passive_reclaim() && d.capacity_cap.is_some())
+        .filter(|(i, d)| {
+            allowed.contains(i) && d.enabled && d.does_passive_reclaim() && d.capacity_cap.is_some()
+        })
         .map(|(i, d)| {
             let di = idx_of(dl_clients, &d.id);
             EvictCand {
@@ -2224,7 +2908,12 @@ fn evict_cands<'a>(
 }
 
 /// 由候选种 + 普通在管数 + 账号级槽 cutoff 构造官方保护 + 槽感知上下文。
-fn evict_guard(c: &TorrentView, regular_count: usize, bonus_cutoff: f64, m: &MagicModel) -> EvictGuard {
+fn evict_guard(
+    c: &TorrentView,
+    regular_count: usize,
+    bonus_cutoff: f64,
+    m: &MagicModel,
+) -> EvictGuard {
     EvictGuard {
         challenger_official: c.official,
         challenger_steady_vpg: if c.official {
@@ -2255,7 +2944,16 @@ fn try_passive_evict(
 ) -> Option<(usize, Vec<ManagedView>)> {
     let c_val = scoring::value_per_gb_slotted(&candidate_view(c), w, bonus_cutoff, m);
     let cands = evict_cands(acct, dl_clients, dl_used, dl_views, allowed);
-    plan_placement(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w, false, &evict_guard(c, regular_count, bonus_cutoff, m), m)
+    plan_placement(
+        &cands,
+        c.size_bytes,
+        c_val,
+        acct.allow_break_hnr,
+        w,
+        false,
+        &evict_guard(c, regular_count, bonus_cutoff, m),
+        m,
+    )
 }
 
 /// 突发收种：删尽更劣旧种后仍超 cap 的部分借用额外缓存容量（每轮仅给最优的那一个新种）。
@@ -2274,7 +2972,16 @@ fn try_burst_evict(
 ) -> Option<(usize, Vec<ManagedView>)> {
     let c_val = scoring::value_per_gb_slotted(&candidate_view(c), w, bonus_cutoff, m);
     let cands = evict_cands(acct, dl_clients, dl_used, dl_views, allowed);
-    plan_placement(&cands, c.size_bytes, c_val, acct.allow_break_hnr, w, true, &evict_guard(c, regular_count, bonus_cutoff, m), m)
+    plan_placement(
+        &cands,
+        c.size_bytes,
+        c_val,
+        acct.allow_break_hnr,
+        w,
+        true,
+        &evict_guard(c, regular_count, bonus_cutoff, m),
+        m,
+    )
 }
 
 #[cfg(test)]
@@ -2329,13 +3036,25 @@ mod tests {
         // 限免期官方(准入两侧都过)→ 强制 Bonus(即便命中上行规则)。
         assert_eq!(classify_kind(true, true, true, true), Some(CandKind::Bonus));
         // 限免期非官方 → 仍上行优先。
-        assert_eq!(classify_kind(true, false, true, true), Some(CandKind::Upload));
+        assert_eq!(
+            classify_kind(true, false, true, true),
+            Some(CandKind::Upload)
+        );
         // 限免期官方但魔力准入不过 → 退回上行。
-        assert_eq!(classify_kind(true, true, true, false), Some(CandKind::Upload));
+        assert_eq!(
+            classify_kind(true, true, true, false),
+            Some(CandKind::Upload)
+        );
         // 非限免期官方 → 上行优先(旧行为)。
-        assert_eq!(classify_kind(false, true, true, true), Some(CandKind::Upload));
+        assert_eq!(
+            classify_kind(false, true, true, true),
+            Some(CandKind::Upload)
+        );
         // 仅魔力准入 → Bonus。
-        assert_eq!(classify_kind(false, false, false, true), Some(CandKind::Bonus));
+        assert_eq!(
+            classify_kind(false, false, false, true),
+            Some(CandKind::Bonus)
+        );
         // 两侧都不过 → None。
         assert_eq!(classify_kind(true, true, false, false), None);
     }
@@ -2359,7 +3078,10 @@ mod tests {
     fn next_free_deadline_picks_earliest() {
         let now = 1000;
         // 触发时刻 = free_until − grace；取最早的延迟。500 那个最早：(1000+500)−120−1000 = 380。
-        assert_eq!(next_free_deadline(&[now + 1000, now + 500, now + 3000], now, 120), Some(380));
+        assert_eq!(
+            next_free_deadline(&[now + 1000, now + 500, now + 3000], now, 120),
+            Some(380)
+        );
     }
 
     #[test]
@@ -2373,7 +3095,10 @@ mod tests {
     fn next_free_deadline_ignores_expired() {
         let now = 1000;
         // 已到期(≤now)的不计；只剩 now+500 → 380。
-        assert_eq!(next_free_deadline(&[now - 10, now, now + 500], now, 120), Some(380));
+        assert_eq!(
+            next_free_deadline(&[now - 10, now, now + 500], now, 120),
+            Some(380)
+        );
         // 全部已到期 → None。
         assert_eq!(next_free_deadline(&[now - 100, now - 5], now, 120), None);
     }
@@ -2464,7 +3189,8 @@ mod tests {
         let views = vec![mview("a", 6.0, 100, false), mview("b", 6.0, 100, false)];
         let cands = vec![cand(100, 100, 0, &views)];
         // 缺口到 cap = 100+10-100 = 10GB；c_val 极大 → 旧种都更劣
-        let (idx, victims) = plan_placement(&cands, 10 * GB, 1e9, false, &w, false, &ng(), &mm()).expect("应可腾位");
+        let (idx, victims) =
+            plan_placement(&cands, 10 * GB, 1e9, false, &w, false, &ng(), &mm()).expect("应可腾位");
         assert_eq!(idx, 0);
         assert_eq!(victims.len(), 2); // 两个 6GB 凑够 10GB
     }
@@ -2505,7 +3231,8 @@ mod tests {
         // 被动（不超额）：腾不出、压不回 cap → None
         assert!(plan_placement(&cands, 250 * GB, 1e9, false, &w, false, &ng(), &mm()).is_none());
         // 突发（借缓存）：950+250=1200 ≤ 1000+300 → 可收下，且无可删 victim
-        let (idx, victims) = plan_placement(&cands, 250 * GB, 1e9, false, &w, true, &ng(), &mm()).expect("应借缓存收下");
+        let (idx, victims) = plan_placement(&cands, 250 * GB, 1e9, false, &w, true, &ng(), &mm())
+            .expect("应借缓存收下");
         assert_eq!(idx, 0);
         assert!(victims.is_empty());
     }
@@ -2518,7 +3245,8 @@ mod tests {
         let evictable = mview("cheap", 100.0, 100, false); // hnr_satisfied=true 默认 → 可回收
         let views = vec![evictable];
         let cands = vec![cand(950, 1000, 300, &views)];
-        let (idx, victims) = plan_placement(&cands, 250 * GB, 1e9, false, &w, true, &ng(), &mm()).expect("应可收下");
+        let (idx, victims) =
+            plan_placement(&cands, 250 * GB, 1e9, false, &w, true, &ng(), &mm()).expect("应可收下");
         assert_eq!(idx, 0);
         assert_eq!(victims.len(), 1); // 删掉那 100G 低价值旧种
     }

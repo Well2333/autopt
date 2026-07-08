@@ -142,8 +142,8 @@ w_idle·闲置惩罚`。`value_per_gb = value / size_gb` 用于以旧换新的�
 三处都按账号所属站点类型 `cfg.site_type(&acct.kind).free_window` 独立取窗口。窗口内：搜索发现更激进
 （多翻 `discover_pages` 页大体积 + 一页最冷门）；策略叠加 `apply_override`（权重向 MaxBonus 拉 `bonus_pull`、
 放宽严格度、压低上行配额 `share_cap` 把名额让给魔力、加大 `add_mult/add_cap`、放宽 free 下载门控 `relax_fit`）。
-配合 §5.2 的官方→Bonus 路由，实现「限免囤官方大种」。**向后兼容**：旧配置里的 `global.free_window` 在
-`load_config` 里由 `migrate_legacy_free_window` 抢救、复制到全部站点类型并告警（否则 serde 会静默丢弃）。
+配合 §5.2 的官方→Bonus 路由，实现「限免囤官方大种」。旧配置若曾把 `free_window` 放在 `global` 根，
+当前版本不再做一次性迁移，需在 WebUI 的站点类型设置中重新配置。
 限免期下载可行性统一走 §5.5 的全局字节预算 + 需求感知实测吞吐（`apply_override` 传剩余秒 `deadline_secs`，
 临期 taper 加大 free 放行同时不超预算）。
 
