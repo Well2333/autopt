@@ -1,0 +1,170 @@
+name: CI
+
+# In-branch validation workflow. The maintainer runs this manually from the
+# Actions tab to confirm that all 5 single-file targets build before tagging a
+# release. It only uploads GitHub Actions artifacts: NO signing, NO release,
+# NO push to asset-mirror.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit SHA to build"
+        required: true
+        default: "main"
+  # OPTIONAL: also build automatically on pushes to feature branches.
+  # Comment this block out if you only want manual runs.
+  push:
+    branches:
+      - "feat/**"
+      - "fix/**"
+      - "chore/**"
+
+# Cancel superseded runs of the same ref to save minutes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) Build the Svelte frontend ONCE. The Rust binary embeds web/dist via
+  #    rust-embed, so every target build needs this artifact first.
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Build frontend (web/dist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      # Cache bun's global install cache, keyed on the lockfile.
+      - name: Cache bun
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Install & build frontend
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Upload web/dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 2) Build all 5 single-file targets in a matrix. Each job pulls web/dist
+  #    from the frontend job so rust-embed has the assets at compile time.
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.name }}
+    needs: frontend
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # linux x64 -> static musl, native build.
+          - name: linux-x64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: autopt-linux-x64
+            use_cross: true
+          # linux arm64 -> static musl, cross-compiled with `cross`.
+          - name: linux-arm64
+            runner: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            artifact: autopt-linux-arm64
+            use_cross: true
+          # windows x64 -> MSVC, native build.
+          - name: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: autopt-windows-x64.exe
+            use_cross: false
+          # windows arm64 -> MSVC, cross-compiled on the x64 windows runner
+          # via `rustup target add` (linker is in the MSVC toolchain).
+          - name: windows-arm64
+            runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            artifact: autopt-windows-arm64.exe
+            use_cross: false
+          # macos arm64 -> native build on Apple-silicon runner.
+          - name: macos-arm64
+            runner: macos-14
+            target: aarch64-apple-darwin
+            artifact: autopt-macos-arm64
+            use_cross: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      # Restore the prebuilt frontend so rust-embed (folder = ../../web/dist)
+      # finds assets during `cargo build`.
+      - name: Download web/dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # `cross` runs the linux musl builds inside a container that ships the
+      # musl cross-toolchain + linker, so we don't have to install one.
+      - name: Install cross
+        if: matrix.use_cross
+        shell: bash
+        run: cargo install cross --locked
+
+      - name: Build (cross)
+        if: matrix.use_cross
+        shell: bash
+        run: cross build --release --target ${{ matrix.target }} -p autopt
+
+      - name: Build (cargo)
+        if: ${{ !matrix.use_cross }}
+        shell: bash
+        run: cargo build --release --target ${{ matrix.target }} -p autopt
+
+      # Rename the produced executable to the canonical artifact name.
+      - name: Stage binary
+        id: stage
+        shell: bash
+        run: |
+          mkdir -p out
+          if [[ "${{ matrix.artifact }}" == *.exe ]]; then
+            cp "target/${{ matrix.target }}/release/autopt.exe" "out/${{ matrix.artifact }}"
+          else
+            cp "target/${{ matrix.target }}/release/autopt" "out/${{ matrix.artifact }}"
+          fi
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/${{ matrix.artifact }}
+          if-no-files-found: error

@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/site", "crates/downloader", "crates/notify", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["macros"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
+reqwest = { version = "0.12", features = ["json", "cookies", "rustls-tls", "multipart", "socks"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "1"
+async-trait = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rhai = { version = "1.19", features = ["sync"] }
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "macros", "migrate"] }
+rand = "0.8"
+rust-embed = { version = "8", features = ["mime-guess"] }
+serde_yml = "0.0.12"
+mime_guess = "2"
+# 0.1.12 起支持 age-based 轮转的 strftime 模板文件名(#19)，实现「YYYY-MM-DD.log」样式；
+# 本环境 crates.io 索引不可达，故 vendor 0.1.12 源码为本地 path 依赖（依赖集与 0.1.11 完全一致，离线可编）。
+# 网络恢复后可改回 `logroller = { version = "0.1.12", features = ["xz"] }` 并删除 vendor 目录。
+logroller = { path = "vendor/logroller-0.1.12", features = ["xz"] }
+tracing-appender = "0.2"
+semver = "1"
+self-replace = "1"
+
+autopt-core = { path = "crates/core" }
+autopt-site = { path = "crates/site" }
+autopt-downloader = { path = "crates/downloader" }
+autopt-notify = { path = "crates/notify" }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+
+# 瘦身：体积优先（jsDelivr 50M/文件 + 自更新下载更小更快）。
+# 注：不启用 panic="abort" —— 保留 unwind 以维持 tokio 后台任务的 panic 隔离（单任务崩不拖垮全进程）。
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
