@@ -1,7 +1,7 @@
 //! 做种魔力模型（站点标定的注入点，CLAUDE.md §9）。
 //!
-//! 「做种魔力」的三条原语——稀缺因子 `rarity`、时间因子 `time_factor`、官方乘子
-//! `official_multiplier`——以及「50 普通魔力槽」容量，都是**具体站点**（当前 m-team/NexusPHP）
+//! 「做种魔力」的三条原语——稀缺因子 `rarity`、时间因子 `time_factor`、体积贡献
+//! `size_contribution`——以及「基础 A 只取前 50」容量，都是**具体站点**（当前 m-team/NexusPHP）
 //! 的经验标定，**不该写死在站点无关的 `scoring`**。故抽成 `MagicModel`：`scoring` 只认这个抽象、
 //! 由站点适配器（`SiteAdapter::magic_model()`）注入具体标定。默认 = m-team（`MagicModel::mteam()`），
 //! 使未接入自定义标定的调用方行为与历史逐位一致。
@@ -17,20 +17,26 @@ pub struct MagicModel {
     pub rarity_decay: f64,
     /// 时间因子半衰周数 `T0`（周）：`time_factor(age)=1 − 10^(−周/T0)`。m-team=4。
     pub time_half_weeks: f64,
-    /// 官方种魔力溢价 `p`（有界乘子 1+p）。m-team=0.25（+25%）。
-    pub official_premium: f64,
-    /// 非官方「魔力槽」容量：非官方种仅魔力最高的这些个计魔力（官方 bypass、独立无上限）。m-team=50。
+    /// 官方种体积贡献指数。m-team 官方池内层为 S^1.5，故此处为 1.5；普通种仍固定为线性 S。
+    pub official_size_exponent: f64,
+    /// 基础做种魔力每小时上限 B0。m-team=50。
+    pub base_hourly_cap: f64,
+    /// 基础做种值饱和缩放参数 L。m-team=300。
+    pub base_saturation_scale: f64,
+    /// 基础做种值 A 最多计入的种子数。官方种也参与 A 的前 50；其额外 P 池不受此上限。m-team=50。
     pub regular_slot_cap: usize,
 }
 
 impl MagicModel {
-    /// m-team / NexusPHP 精确标定（历史硬编码值，保证行为逐位一致）。
+    /// m-team / NexusPHP 官方公式标定。
     pub fn mteam() -> Self {
         MagicModel {
             rarity_coeff: std::f64::consts::SQRT_2,
             rarity_decay: 6.0,
             time_half_weeks: 4.0,
-            official_premium: 0.25,
+            official_size_exponent: 1.5,
+            base_hourly_cap: 50.0,
+            base_saturation_scale: 300.0,
             regular_slot_cap: 50,
         }
     }
@@ -44,13 +50,17 @@ impl MagicModel {
         1.0 + self.rarity_coeff * 10f64.powf(-(n - 1.0) / self.rarity_decay)
     }
 
-    /// 官方有界乘子 (1+p)：官方种 1+official_premium，普通种 1.0。与体积**无关**（线性）。
+    /// 单种体积内层贡献：普通种为 S，官方种为 S^official_size_exponent。
+    ///
+    /// 这里只返回公式内层项；组合增删必须再按完整公式重算 A、P 与 B，不能把内层项当成最终收益。
+    /// size_gb<=0 时贡献为 0，避免 powf 非法输入。
     #[inline]
-    pub fn official_multiplier(&self, official: bool) -> f64 {
+    pub fn size_contribution(&self, size_gb: f64, official: bool) -> f64 {
+        let size_gb = size_gb.max(0.0);
         if official {
-            1.0 + self.official_premium
+            size_gb.powf(self.official_size_exponent)
         } else {
-            1.0
+            size_gb
         }
     }
 
@@ -97,10 +107,11 @@ mod tests {
     }
 
     #[test]
-    fn mteam_official_multiplier() {
+    fn mteam_official_size_contribution_is_superlinear() {
         let m = MagicModel::mteam();
-        assert!((m.official_multiplier(true) - 1.25).abs() < 1e-9);
-        assert_eq!(m.official_multiplier(false), 1.0);
+        assert_eq!(m.size_contribution(100.0, false), 100.0);
+        assert!((m.size_contribution(100.0, true) - 1000.0).abs() < 1e-9);
+        assert_eq!(m.size_contribution(0.0, true), 0.0);
     }
 
     #[test]

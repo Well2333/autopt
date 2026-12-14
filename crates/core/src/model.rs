@@ -148,6 +148,12 @@ pub struct ManagedView {
     pub ratio: f64,
     pub upload_speed: u64,
     pub seeding_secs: i64,
+    /// 距实际下载完成的墙钟秒数；未知时为 None，完成宽限保守回退累计做种时长。
+    #[serde(default)]
+    pub completed_age_secs: Option<i64>,
+    /// 下载器加种时刻，仅用于识别删除后重加的生命周期代次（与站点发布时间不同）。
+    #[serde(default)]
+    pub added_at: i64,
     pub idle_secs: i64,
     pub min_seed_secs: i64,
     pub target_ratio: f64,
@@ -158,7 +164,15 @@ pub struct ManagedView {
     pub free_remaining_secs: i64,
     pub seeders: u64,
     pub leechers: u64,
+    /// 单位空间累计上传量：uploaded_bytes / size_bytes（GiB/GiB，无量纲）。
     pub upload_per_gb: f64,
+    /// 是否以“刷上行”为主要目的加入。由持久标签 `autopt:up` 恢复；旧数据/接管种缺失时为 false。
+    /// 该字段让上传准入、上传盒冷轮换等策略只与同目标持仓比较，避免魔力种把上传门槛稀释到 0。
+    #[serde(default)]
+    pub upload_intent: bool,
+    /// 明确以魔力为目的收取（autopt:bonus）；缺失目的标签不推断为魔力种。
+    #[serde(default)]
+    pub bonus_intent: bool,
     /// 是否官方种子（魔力加成更高且不受 50 做种上限约束）。
     #[serde(default)]
     pub official: bool,
@@ -217,6 +231,8 @@ pub mod tags {
     /// 下载队列绕过标记：正在下载的托管种 force-start 以绕过下载器队列（大量做种种时新下载会被排队卡住）；
     /// 下完 / 需停载即撤销。与 FORCED（做种保活）分开，避免互相误撤。
     pub const DLFORCE: &str = "autopt:dlforce";
+    /// 槽位调度暂存。只恢复带此标签的自动暂停种；不恢复用户手工暂停种。
+    pub const QUEUE_HELD: &str = "autopt:queue-held";
     /// 加种目的持久标记:刷上行种(CandKind::Upload)。monitor 据此仅对其做文件优化(关高可用文件),魔力种绝不碰。
     pub const UPLOAD: &str = "autopt:up";
     /// 加种目的持久标记:刷魔力种(CandKind::Bonus)。须下满 100% 才有做种魔力,绝不关文件。

@@ -1,6 +1,7 @@
 //! PT 收益经济学价值评分与回收候选选择（spec §18/§19）。纯逻辑。
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 use crate::magic::MagicModel;
 use crate::model::ManagedView;
@@ -76,8 +77,8 @@ fn sat(x: f64, k: f64) -> f64 {
     x / (x + k)
 }
 
-/// candidate_score 中魔力分量的归一参考（校准后官方为 1+p 线性乘子，量级远小于旧 S^1.5），
-/// 使典型高魔力种的魔力分量落在与上传/免费(0..2)可比的尺度。
+/// candidate_score 中单种内层魔力键的归一参考。组合增删决策不得使用该近似，
+/// 必须调用 magic_breakdown 重算完整 M-Team 公式。
 const BONUS_NORM: f64 = 50.0;
 /// 删官方保普通的"苛刻"裕度:普通候选的(稳态)每GB魔力须 ≥ 官方每GB魔力的此倍数才允许牺牲官方。
 /// >1 体现"官方溢价永久、普通稀缺红利会随做种人数增长而蒸发"——默认 1.5 偏保护官方。
@@ -86,10 +87,10 @@ pub const OFFICIAL_SACRIFICE_MARGIN: f64 = 1.5;
 /// 默认 0.5(保守:假设一半稀缺红利会随做种人数增长而消失)。配合上面裕度,使删官方极苛刻。
 pub const STEADY_REGULAR_DECAY: f64 = 0.5;
 
-// ===================== 账号级 50 槽感知(软坍缩回收) =====================
-// 背景:m-team 非官方种仅"魔力最高的 50 个"计魔力(官方 bypass、独立无上限)。排在第 51+ 名的非官方
-// 产**零魔力**;若又不上传即纯占空间的"僵尸"。回收侧原 `bonus_value` 用每GB魔力率、对 50 槽无感知,
-// 于是槽外僵尸每GB分照样高被当高价值保护,非官方无限堆积。以下把"50 槽名次"注入回收价值。
+// ===================== 账号级基础 A 前 50 感知(软坍缩回收) =====================
+// 背景：m-team 的基础 A 对全部完整做种（含官方）按贡献只取前 50。落在第 51+ 名的非官方没有 P，
+// 因而魔力为 0；官方即使不在 A 前 50 仍有额外 P。若槽外非官方又不上传，就是纯占空间的“僵尸”。
+// 以下把 A 的前 50 名次注入回收价值。
 
 /// 槽外非官方魔力坍缩下限:超出 50 魔力槽的非官方种,其"魔力价值"坍缩到此值(0=完全无魔力贡献)。
 pub const OUT_OF_SLOT_BONUS_FLOOR: f64 = 0.0;
@@ -98,6 +99,10 @@ pub const OUT_OF_SLOT_BONUS_FLOOR: f64 = 0.0;
 pub const SLOT_COLLAPSE_RATIO: f64 = 0.7;
 /// 清"僵尸非官方"时的上传价值保留线:`upload_value` ≥ 此值的在传非官方一律保住(保上行),不清。
 pub const ZOMBIE_UPLOAD_KEEP: f64 = 0.10;
+/// 累计上传信用的闲置半衰期：有可信 idle 时，历史成绩逐步让位给近期产出。
+pub const UPLOAD_HISTORY_HALF_LIFE_SECS: i64 = 259_200; // 3 天
+/// 累计上传信用衰减下限；保留少量信誉，但不允许高历史 ratio 永久免于清理。
+pub const UPLOAD_HISTORY_FLOOR: f64 = 0.05;
 /// 新囤**官方**大种的 churn 免死窗(秒):plan_placement 中做种 < 此值的官方 victim 不被更新官方候选换出。
 /// 官方囤起来是供后续长期刷魔力、需时间累积,故给足 3 天保护窗,防限免刚囤就被更新官方短路换掉。
 pub const HOARD_PROTECT_RECENT_SECS: i64 = 259_200; // 3 天
@@ -112,14 +117,14 @@ pub const CONC_HALF_GB: f64 = 40.0;
 /// 集中度在 plan_placement victim 排序里的权重:远小于典型 value_per_gb,仅在近似相等时决定去留、绝不翻转真实价值差。
 pub const CONC_RECLAIM_WEIGHT: f64 = 0.05;
 
-/// 单个种子的「魔力贡献」近似(校准自站点标定,原语由 `MagicModel` 注入):
-/// `体积(线性) × 稀缺度 rarity × 时间因子(种龄) × 官方乘子(1+p)`。
-/// 注:全站 arctan(A/L) 饱和是所有种共同因子、排序中约掉,故略。官方不再是 S^1.5 超线性独立池。
+/// 单个种子的「魔力贡献」内层键(校准自站点标定,原语由 `MagicModel` 注入):
+/// `体积贡献 × 稀缺度 rarity × 时间因子(种龄)`；m-team 普通种体积贡献为 S，官方种为 S^1.5。
+/// 注:该内层键只可作同一持仓下的启发式排序；组合增删必须调用 `magic_breakdown` 重算外层公式。
 pub fn estimate_bonus_rate(mv: &ManagedView, m: &MagicModel) -> f64 {
     if !mv.magic_eligible {
         return 0.0; // 永久不完整种(partial)恒产 0 魔力。
     }
-    mv.size_gb * m.rarity(mv.seeders) * m.time_factor(mv.age_secs) * m.official_multiplier(mv.official)
+    m.size_contribution(mv.size_gb, mv.official) * m.rarity(mv.seeders) * m.time_factor(mv.age_secs)
 }
 
 /// 免费分 [0,1]：免费基础分 0.6，free 窗口越长加成越高（有更多时间产生上传）。
@@ -168,9 +173,9 @@ pub fn value_per_gb(mv: &ManagedView, w: &ScoringWeights, m: &MagicModel) -> f64
 
 /// 候选种子的「优秀度」评分（用于扫描时挑选最值得下的种子）。
 ///
-/// 魔力分量采用校准后的单种贡献（体积线性 × 稀缺 × 官方乘子 1+p），归一后与「上传量预期
+/// 魔力分量采用校准后的单种内层贡献（普通 S、官方 S^1.5 × 稀缺 × 时间），归一后与「上传量预期
 /// （leechers·折扣）」「免费加成」按账号 `objective` 权重综合。越高越值得下载。
-/// 「普通种仅前 50 计魔力」由准入侧 `relative_admission::admit_bonus` 强制（官方 bypass）。
+/// 魔力候选真实排序与替换由 `magic_breakdown` 重算完整组合；本函数只用于上传候选混合评分。
 /// 上传竞争因子 (0,1]：做种人数（竞争对手）越多，你能分到的下载需求越少。
 /// `1/(1+seeders/10)`：独种=1.0、10 人≈0.5、越多越趋 0。是「刷上行」的核心变量之一
 /// （上传量主要取决于下载人数 leechers 与做种人数 seeders 的此消彼长）。
@@ -200,22 +205,98 @@ pub fn predicted_upload_value(mv: &ManagedView) -> f64 {
         * mv.discount.upload_multiplier()
 }
 
-/// 单种「基础魔力贡献」排序键 `a = S · rarity(seeders)`（m-team 官方公式内层项）。
-/// arctan 全局饱和与官方 √ 包络是所有种子的共同因子、在排序里约掉，故准入/排序只用此内层键。
-/// （时间因子 f_time 对长期做种≈1，精确化留后续给 ManagedView 加 age 字段时引入。）
+/// 单种「基础魔力贡献」内层项 `a = time · S · rarity(seeders)`。
+/// 官方种也参与基础 A 的前 50；官方额外 P 池另算且不受 50 上限。
 pub fn base_bonus_contribution(mv: &ManagedView, m: &MagicModel) -> f64 {
     if !mv.magic_eligible {
         return 0.0; // 永久不完整种(partial)不占魔力槽、回收按零魔力排。
     }
-    mv.size_gb * m.rarity(mv.seeders)
+    mv.size_gb * m.rarity(mv.seeders) * m.time_factor(mv.age_secs)
+}
+
+/// 单个官方种对 P 根号内部求和项的贡献；非官方或不完整种为 0。
+pub fn official_bonus_contribution(mv: &ManagedView, m: &MagicModel) -> f64 {
+    if !mv.magic_eligible || !mv.official {
+        return 0.0;
+    }
+    m.size_contribution(mv.size_gb, true)
+        * m.rarity(mv.seeders)
+        * m.time_factor(mv.age_secs)
+}
+
+/// M-Team 完整每小时魔力公式的分解结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MagicBreakdown {
+    /// 基础做种值 A：所有完整做种（含官方）按单项降序只取前 N。
+    pub base_sum: f64,
+    /// 官方池 P 根号内的求和项。
+    pub official_inner_sum: f64,
+    /// 官方加成百分比 P。
+    pub official_percent: f64,
+    /// B0·2/π·atan(A/L)。
+    pub base_hourly: f64,
+    /// B = base_hourly·(1+P/100)。
+    pub hourly: f64,
+}
+
+/// 按 M-Team 官方公式计算一个完整持仓组合的每小时魔力。
+///
+/// 这是组合增删的唯一正确比较口径：每次候选加入、victim 删除后都应重算，而不能把单种
+/// S^1.5 内层项除以体积当成最终单位空间收益。
+pub fn magic_breakdown(views: &[ManagedView], m: &MagicModel) -> MagicBreakdown {
+    // 同一账号在多个下载器重复挂同一种只计一次魔力。
+    let mut seen = HashSet::new();
+    let unique: Vec<&ManagedView> = views
+        .iter()
+        .filter(|v| {
+            let key = if !v.torrent_id.is_empty() {
+                format!("tid:{}:{}", v.site_id, v.torrent_id)
+            } else if !v.info_hash.is_empty() {
+                format!("hash:{}", v.info_hash.to_ascii_lowercase())
+            } else {
+                format!("fallback:{}:{}", v.name, v.size_bytes)
+            };
+            seen.insert(key)
+        })
+        .collect();
+    let mut base_terms: Vec<f64> = unique
+        .iter()
+        .copied()
+        .filter(|v| v.magic_eligible)
+        .map(|v| base_bonus_contribution(v, m))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    base_terms.sort_by(|a, b| b.total_cmp(a));
+    let base_sum: f64 = base_terms.into_iter().take(m.regular_slot_cap).sum();
+    let official_inner_sum: f64 = unique
+        .iter()
+        .copied()
+        .map(|v| official_bonus_contribution(v, m))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    let official_percent = official_inner_sum.sqrt();
+    let base_hourly = if m.base_saturation_scale > 0.0 {
+        m.base_hourly_cap
+            * (2.0 / std::f64::consts::PI)
+            * (base_sum / m.base_saturation_scale).atan()
+    } else {
+        0.0
+    };
+    MagicBreakdown {
+        base_sum,
+        official_inner_sum,
+        official_percent,
+        base_hourly,
+        hourly: base_hourly * (1.0 + official_percent / 100.0),
+    }
 }
 
 pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights, m: &MagicModel) -> f64 {
     // 上传预期 [0,2)：需求(leechers)/竞争(seeders)×折扣（与准入同口径）。
     let upload_expect = predicted_upload_value(mv);
-    // 魔力贡献(校准):体积线性 × 稀缺 × 官方乘子(1+p)。归一到与上传/免费可比尺度。
-    // 注:"普通种仅前 50 计魔力"由准入侧 relative_admission::admit_bonus 强制(官方 bypass)，
-    // 这里不再用旧的全局 SATURATED_BASE_FACTOR 拍平折扣(那是伪 50 建模)。
+    // 魔力贡献(校准):普通 S、官方 S^1.5 × 稀缺 × 时间。归一到与上传/免费可比尺度。
+    // 注：基础 A 对全部完整做种（含官方）只取前 50；魔力候选最终由完整组合公式裁决。
+    // 这里不再用旧的全局 SATURATED_BASE_FACTOR 拍平折扣（那是伪 50 建模）。
     let bonus = estimate_bonus_rate(mv, m) / BONUS_NORM;
     let free = free_credit(mv);
     // 复用 w_sat 抑制「无人下载」的种子（上传预期为 0 时）
@@ -235,8 +316,9 @@ pub fn candidate_score(mv: &ManagedView, w: &ScoringWeights, m: &MagicModel) -> 
 ///
 /// 经济学(两路 subagent 推导收敛):
 /// - **硬条件**:普通在管数 < 50（`slot_cap`）。满槽时边际普通种魔力≈0，删官方保普通永不最优。
-/// - **软条件**:普通候选的(稳态)每GB魔力 > 官方每GB魔力 × 裕度。官方每GB = rarity_O·(1+p)(永久)，
-///   普通每GB稀缺红利会随做种人数增长蒸发，故用裕度(>1)要求普通显著且可持续地胜出。
+/// - **软条件**:普通候选的(稳态)每GB魔力 > 官方每GB魔力 × 裕度。m-team 官方每GB =
+///   sqrt(S_O)·rarity_O·time_O；普通每GB稀缺红利会随做种人数增长蒸发，
+///   故用裕度(>1)要求普通显著且可持续地胜出。
 pub fn should_sacrifice_official(
     o: &ManagedView,
     challenger_regular_vpg: f64,
@@ -247,7 +329,7 @@ pub fn should_sacrifice_official(
     if regular_count >= slot_cap {
         return false; // 硬条件:普通槽已满 → 绝不删官方保普通
     }
-    let o_vpg = m.rarity(o.seeders) * m.official_multiplier(true); // ≈ rarity_O·(1+p)，与体积无关
+    let o_vpg = estimate_bonus_rate(o, m) / o.size_gb.max(1e-6);
     challenger_regular_vpg > o_vpg * OFFICIAL_SACRIFICE_MARGIN
 }
 
@@ -301,10 +383,18 @@ pub const HIGH_UPLOAD_POTENTIAL: f64 = 0.4;
 // ===================== 回收：双维度实时价值 + 双排行取低移除 =====================
 
 /// 上行价值 [0,1)（回收用，实时）：当前上行速率为主 + 单位空间累计上传。
-/// 没人下、长期零上传 → 趋 0。
+/// 有可信闲置时长时，累计上传信用按 3 天半衰并收敛到 5% 下限；`idle_secs<=0` 视为未知，保持旧行为。
+fn upload_history_decay(idle_secs: i64) -> f64 {
+    if idle_secs <= 0 {
+        return 1.0;
+    }
+    let half_lives = idle_secs as f64 / UPLOAD_HISTORY_HALF_LIFE_SECS as f64;
+    UPLOAD_HISTORY_FLOOR + (1.0 - UPLOAD_HISTORY_FLOOR) * 2f64.powf(-half_lives)
+}
+
 pub fn upload_value(mv: &ManagedView) -> f64 {
     let rate = sat(mv.upload_speed as f64 / 1_048_576.0, 1.0); // 当前上行 MB/s 归一
-    let per_gb = sat(mv.upload_per_gb, 1.0); // 单位空间累计上传归一
+    let per_gb = sat(mv.upload_per_gb, 1.0) * upload_history_decay(mv.idle_secs);
     0.6 * rate + 0.4 * per_gb
 }
 
@@ -315,11 +405,11 @@ pub fn bonus_value(mv: &ManagedView, m: &MagicModel) -> f64 {
     sat(per_gb, 2.0)
 }
 
-/// 账号级"非官方 50 魔力槽"的入选门槛值(纯逻辑):对**非官方**在管种按基础魔力贡献
-/// `base_bonus_contribution = S·rarity` 降序,可见槽 `visible = slot_cap − nonmanaged_seeds`,
+/// 账号级基础 A 前 N 的入选门槛值：对全部完整在管种（含官方）按基础魔力贡献
+/// `base_bonus_contribution = time·S·rarity` 降序,可见槽 `visible = slot_cap − nonmanaged_seeds`,
 /// 返回第 `visible` 名(1-based)之值 = "留在槽内的最低魔力贡献"。
-/// - 槽未满(非官方数 < visible)→ `0.0`(cutoff=0 表示"不坍缩任何种",全部视为在槽内);
-/// - 非托管已占满目标名次(visible==0)→ `+∞`(所有非官方都在槽外,全坍缩);
+/// - 槽未满(完整种数 < visible)→ `0.0`(cutoff=0 表示“不坍缩任何种”,全部视为在槽内);
+/// - 非托管已占满目标名次(visible==0)→ `+∞`(所有托管非官方都在槽外,全坍缩);
 /// - 否则 → 第 `visible` 名之值。与准入侧 `admit_bonus` 的 `base_pool_desc[visible-1]` **同源**,
 ///   闭合"准入↔回收"环:能被准入进槽的回收侧就认它有魔力;挤不进的回收侧视其魔力为 0。
 pub fn regular_slot_cutoff(
@@ -332,16 +422,49 @@ pub fn regular_slot_cutoff(
     if visible == 0 {
         return f64::INFINITY;
     }
-    let mut regs: Vec<f64> = views
+    let mut terms: Vec<f64> = views
         .iter()
-        .filter(|v| !v.official)
+        .filter(|v| v.magic_eligible)
         .map(|v| base_bonus_contribution(v, m))
         .collect();
-    if regs.len() < visible {
+    if terms.len() < visible {
         return 0.0;
     }
-    regs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    regs[visible - 1]
+    terms.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    terms[visible - 1]
+}
+
+/// 账号级基础 A 前 N 的确定性成员表。完整官方种同样参与基础 A；同贡献按稳定键打破平局。
+pub fn regular_slot_members(
+    views: &[ManagedView],
+    slot_cap: usize,
+    nonmanaged_seeds: usize,
+    m: &MagicModel,
+) -> Vec<bool> {
+    let mut members = vec![false; views.len()];
+    let visible = slot_cap.saturating_sub(nonmanaged_seeds);
+    if visible == 0 {
+        return members;
+    }
+    let mut idx: Vec<usize> = views
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.magic_eligible)
+        .map(|(i, _)| i)
+        .collect();
+    idx.sort_by(|&a, &b| {
+        base_bonus_contribution(&views[b], m)
+            .partial_cmp(&base_bonus_contribution(&views[a], m))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| views[a].info_hash.cmp(&views[b].info_hash))
+            .then_with(|| views[a].torrent_id.cmp(&views[b].torrent_id))
+            .then_with(|| views[a].name.cmp(&views[b].name))
+            .then_with(|| a.cmp(&b))
+    });
+    for i in idx.into_iter().take(visible) {
+        members[i] = true;
+    }
+    members
 }
 
 /// 槽感知魔力乘子 [floor,1](纯逻辑):
@@ -350,6 +473,9 @@ pub fn regular_slot_cutoff(
 /// - 否则按 `ratio = base_bonus_contribution / cutoff` 软过渡:ratio≥1(在槽内)→1、
 ///   ratio≤SLOT_COLLAPSE_RATIO(明显槽外)→floor、之间线性(抗边界抖动)。
 pub fn slot_bonus_multiplier(mv: &ManagedView, cutoff: f64, m: &MagicModel) -> f64 {
+    if !mv.magic_eligible {
+        return OUT_OF_SLOT_BONUS_FLOOR;
+    }
     if mv.official || cutoff <= 0.0 {
         return 1.0;
     }
@@ -366,6 +492,21 @@ pub fn slot_bonus_multiplier(mv: &ManagedView, cutoff: f64, m: &MagicModel) -> f
         OUT_OF_SLOT_BONUS_FLOOR + t * (1.0 - OUT_OF_SLOT_BONUS_FLOOR)
     }
 }
+/// 候选与持仓同尺度的放置价值：上传取蜂群预测与实测成绩较大者；其余分量沿用槽感知价值。
+pub fn placement_value(mv: &ManagedView, w: &ScoringWeights, cutoff: f64, m: &MagicModel) -> f64 {
+    let upload = predicted_upload_value(mv).max(upload_value(mv));
+    w.w_up * upload
+        + w.w_bonus * estimate_bonus_rate(mv, m) * slot_bonus_multiplier(mv, cutoff, m)
+        + w.w_free * free_credit(mv)
+        - w.w_sat * saturation_penalty(mv)
+        - w.w_idle * idle_penalty(mv)
+}
+
+/// 候选与持仓同尺度的单位空间放置价值。
+pub fn placement_value_per_gb(mv: &ManagedView, w: &ScoringWeights, cutoff: f64, m: &MagicModel) -> f64 {
+    placement_value(mv, w, cutoff, m) / mv.size_gb.max(1e-6)
+}
+
 
 /// 槽感知的回收魔力价值:`bonus_value × slot_bonus_multiplier`。槽外非官方 → 趋 0。
 pub fn bonus_value_slotted(mv: &ManagedView, cutoff: f64, m: &MagicModel) -> f64 {
@@ -375,7 +516,7 @@ pub fn bonus_value_slotted(mv: &ManagedView, cutoff: f64, m: &MagicModel) -> f64
 /// 「下满后是否仍值得作为魔力种保留」判定(纯逻辑)——用于文件级优化决定能否对某上行种关闭高可用文件。
 ///
 /// **不引入任何写死体积阈值**:复用既有账号级 50 槽机制(与准入/回收侧同源、同尺度),
-/// 判据即「官方(做种槽无限,恒可留) 或 落在非官方 50 魔力槽内(`slot_bonus_multiplier > floor`)」。
+/// 判据即「官方（即使不在 A 前 50 仍有 P）或落在基础 A 前 50 内(`slot_bonus_multiplier > floor`)」。
 /// - `cutoff` 由调用方按全账号在管 + 非托管做种一起排名算出(`regular_slot_cutoff`);
 /// - 槽未满(cutoff≤0)→ 恒 true(冷启动:每个下满的种都能吃魔力,不该关文件);
 /// - 明显槽外(`base_bonus_contribution ≤ cutoff×SLOT_COLLAPSE_RATIO`)→ false,`SLOT_COLLAPSE_RATIO`
@@ -431,7 +572,38 @@ pub fn select_slot_prune(
                 && reclaim_eligible(mv, allow_break_hnr)
                 && slot_bonus_multiplier(mv, cutoff, m) <= OUT_OF_SLOT_BONUS_FLOOR + 1e-9
                 && upload_value(mv) < keep_upload
-                && mv.seeding_secs >= protect_recent_secs
+                && !completed_recent(mv, protect_recent_secs)
+        })
+        .collect();
+    elig.sort_by(|&a, &b| {
+        upload_value(&views[a])
+            .partial_cmp(&upload_value(&views[b]))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(views[b].size_bytes.cmp(&views[a].size_bytes))
+    });
+    elig.truncate(max_prune);
+    elig
+}
+/// 使用精确槽成员清理；长度不匹配时 fail-closed，避免残缺快照导致批量误删。
+pub fn select_slot_prune_exact(
+    views: &[ManagedView],
+    slot_members: &[bool],
+    keep_upload: f64,
+    protect_recent_secs: i64,
+    allow_break_hnr: bool,
+    max_prune: usize,
+) -> Vec<usize> {
+    if max_prune == 0 || slot_members.len() != views.len() {
+        return vec![];
+    }
+    let mut elig: Vec<usize> = (0..views.len())
+        .filter(|&i| {
+            let mv = &views[i];
+            !mv.official
+                && !slot_members[i]
+                && reclaim_eligible(mv, allow_break_hnr)
+                && upload_value(mv) < keep_upload
+                && !completed_recent(mv, protect_recent_secs)
         })
         .collect();
     elig.sort_by(|&a, &b| {
@@ -444,12 +616,14 @@ pub fn select_slot_prune(
     elig
 }
 
+
 /// 选「冷种换热种」清理(纯逻辑,**仅上传导向下载器**用):把**当前无人下载(leechers==0)、
 /// 历史几乎不产上传(upload_value < keep)、已做种够久(≥ protect_recent)**的冷种腾出,让位给
 /// 正在被抢的热种。与 [`select_slot_prune`] 的区别:**不要求"槽外"**——即便种仍在 50 魔力槽内,
 /// 只要它当前没人下、也不产上传,在**偏好上传**的盒上就该换掉(上传盒目标是喂满上行,而非死抱
 /// "有魔力却没人下"的种);但改为要求 `leechers==0` 作为**更强的"无需求"证据**,避免误删仍有人下的种。
-/// 官方、受保护、H&R 未满足、刚囤新种一律排除;按(`upload_value` 升, `size` 降)排序=最不产上传、
+/// 非上传意图的官方种、受保护、H&R 未满足、刚囤新种一律排除；上传意图官方种允许参与轮换。
+/// 按(`upload_value` 升, `size` 降)排序=最不产上传、
 /// 最大者先删(腾位最快),截断 `max_prune`。**不依赖容量压力**(冷种即便未撑破 cap 也占着做种位/带宽)。
 pub fn select_cold_rotation(
     views: &[ManagedView],
@@ -465,12 +639,12 @@ pub fn select_cold_rotation(
     let mut elig: Vec<usize> = (0..views.len())
         .filter(|&i| {
             let mv = &views[i];
-            !mv.official
+            (!mv.official || mv.upload_intent)
                 && reclaim_eligible(mv, allow_break_hnr)
                 && mv.leechers == 0
                 && mv.upload_speed <= idle_bps
                 && upload_value(mv) < keep_upload
-                && mv.seeding_secs >= protect_recent_secs
+                && !completed_recent(mv, protect_recent_secs)
         })
         .collect();
     elig.sort_by(|&a, &b| {
@@ -498,23 +672,32 @@ fn rank_by(views: &[ManagedView], key: impl Fn(&ManagedView) -> f64) -> Vec<usiz
 /// 取 4 KiB/s 而非 0：滴流式上传（几百 B/s）实质仍是闲置，按 0 严格相等会漏掉它们。
 pub const FORCE_SEED_IDLE_BPS: u64 = 4096;
 
+fn has_force_seed_tag(v: &ManagedView) -> bool {
+    v.site_extra.get("tags").and_then(|v| v.as_array())
+        .map(|ts| ts.iter().any(|t| t.as_str() == Some(crate::model::tags::FORCED)))
+        .unwrap_or(false)
+}
+
 /// 选「魔力保活」目标（纯逻辑）：在**低上传**(upload_speed ≤ idle)的在管做种里，按**单种绝对魔力贡献**
 /// `estimate_bonus_rate` 降序取前 `n` 个，返回原始下标（保持名次序）。
 /// 用绝对魔力（非每 GB）：force-start 槽位是**按种子**消耗的资源，目标是「每个槽位保住最多魔力」，
-/// 故大/冷/官方（绝对魔力最高）优先——`estimate_bonus_rate` 已含体积、rarity(冷门)、官方加值(有界 +25%)。
+/// 故大/冷/官方（绝对魔力最高）优先。已有保活种不会因为保活成功带来上传而马上被踢掉。
 /// 调用方须已过滤为「已完成 + autopt 托管 + 不该暂停」的种子。
 pub fn select_force_seed(views: &[ManagedView], n: usize, m: &MagicModel) -> Vec<usize> {
     if n == 0 {
         return vec![];
     }
     let mut elig: Vec<usize> = (0..views.len())
-        .filter(|&i| views[i].upload_speed <= FORCE_SEED_IDLE_BPS)
+        .filter(|&i| views[i].upload_speed <= FORCE_SEED_IDLE_BPS
+            || has_force_seed_tag(&views[i]))
         .collect();
+    let keep_value = |v: &ManagedView| estimate_bonus_rate(v, m) * if has_force_seed_tag(v) { 1.2 } else { 1.0 };
     elig.sort_by(|&a, &b| {
-        estimate_bonus_rate(&views[b], m)
-            .partial_cmp(&estimate_bonus_rate(&views[a], m))
+        keep_value(&views[b])
+            .partial_cmp(&keep_value(&views[a]))
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(views[b].size_bytes.cmp(&views[a].size_bytes))
+            .then(views[a].info_hash.cmp(&views[b].info_hash))
     });
     elig.truncate(n);
     elig
@@ -556,7 +739,7 @@ pub fn select_reclaim(
                 .then(views[b].size_bytes.cmp(&views[a].size_bytes))
         });
     };
-    // **官方种保护(主动回收)**:官方不占 50 普通槽、永久产魔力,更值得保留 → **先只删普通(非官方)种**,
+    // **官方种保护(主动回收)**:官方额外 P 池不受 50 上限、永久产魔力,更值得保留 → **先只删普通(非官方)种**,
     // 仅当删尽合格普通种仍腾不够 `need` 时,才把官方种作为**最后手段**并入继续删(保持同样排序)。
     let eligible = |i: &usize| reclaim_eligible(&views[*i], allow_break_hnr);
     let mut regulars: Vec<usize> = (0..views.len()).filter(|i| eligible(i) && !views[*i].official).collect();
@@ -580,6 +763,11 @@ pub fn select_reclaim(
 /// 与 `ZOMBIE_PROTECT_RECENT_SECS` 同族；官方囤种另有 3 天 `HOARD_PROTECT_RECENT_SECS`。
 pub const EVICT_PROTECT_RECENT_SECS: i64 = 21_600; // 6 小时
 
+/// 完成宽限用完成后的墙钟年龄；H&R 仍独立使用实际累计做种秒数。
+pub fn completed_recent(mv: &ManagedView, window: i64) -> bool {
+    mv.completed_age_secs.unwrap_or(mv.seeding_secs) < window
+}
+
 /// 是否可作为回收候选（保护 / HnR / 下载中 / 新完成 守卫）。所有回收路径（主动回收、清僵尸、
 /// 冷种轮替、被动以旧换新）的共同咽喉。
 ///
@@ -593,10 +781,14 @@ pub fn reclaim_eligible(mv: &ManagedView, allow_break_hnr: bool) -> bool {
     if mv.protected {
         return false;
     }
+    let state = mv.state.to_ascii_lowercase();
+    if state.starts_with("checking") || state.starts_with("moving") || state == "allocating" {
+        return false;
+    }
     if mv.progress < 1.0 && !mv.download_halted {
         return false; // 活跃下载中：绝不删半成品
     }
-    if mv.progress >= 1.0 && mv.seeding_secs < EVICT_PROTECT_RECENT_SECS {
+    if mv.progress >= 1.0 && completed_recent(mv, EVICT_PROTECT_RECENT_SECS) {
         return false; // 刚下完：完成宽限
     }
     mv.hnr_satisfied || allow_break_hnr
@@ -627,6 +819,8 @@ mod tests {
             ratio: 1.0,
             upload_speed: up_speed,
             seeding_secs: 100_000,
+            completed_age_secs: None,
+        added_at: 0,
             idle_secs: 0,
             min_seed_secs: 0,
             target_ratio: 0.0,
@@ -638,6 +832,8 @@ mod tests {
             seeders,
             leechers,
             upload_per_gb: 0.0,
+            upload_intent: false,
+            bonus_intent: false,
             official: false,
             age_secs: 0,
             magic_eligible: true,
@@ -775,20 +971,61 @@ mod tests {
     }
 
     #[test]
-    fn official_boosts_but_is_linear_per_gb() {
-        // 校准后:官方种魔力更高(乘子 1+p)，但**每 GB 与体积无关**(线性,非 S^1.5)。
+    fn official_bonus_is_superlinear_in_size() {
+        // m-team 官方池使用 S^1.5：同体积官方种的内层贡献高于线性的普通种。
         let mut off = mv(100.0, 0, 5, 0, false);
         off.official = true;
         let plain = mv(100.0, 0, 5, 0, false);
         assert!(estimate_bonus_rate(&off, &mm()) > estimate_bonus_rate(&plain, &mm()));
-        // 官方乘子恰为 1+official_premium。
-        assert!((estimate_bonus_rate(&off, &mm()) / estimate_bonus_rate(&plain, &mm()) - (1.0 + mm().official_premium)).abs() < 1e-9);
-        // 官方 1TB / 官方 100GB 的「单位体积」收益**相等**(线性，已去 S^1.5 超线性)。
+        // 100GB 时 S^1.5 / S = sqrt(100) = 10。
+        assert!(
+            (estimate_bonus_rate(&off, &mm()) / estimate_bonus_rate(&plain, &mm()) - 10.0).abs()
+                < 1e-9
+        );
+        // 官方 1TB 的每 GB 内层贡献高于官方 100GB，驱动容量满时自然以大换小。
         let mut big = mv(1024.0, 0, 5, 0, false);
         big.official = true;
         let per_gb_big = estimate_bonus_rate(&big, &mm()) / big.size_gb;
         let per_gb_small = estimate_bonus_rate(&off, &mm()) / off.size_gb;
-        assert!((per_gb_big - per_gb_small).abs() < 1e-9);
+        assert!(per_gb_big > per_gb_small);
+    }
+
+    #[test]
+    fn full_formula_matches_official_portfolio_examples() {
+        let mut one_big = mv(100.0, 0, 1_000, 0, false);
+        one_big.official = true;
+        let big = magic_breakdown(&[one_big], &mm());
+        assert!((big.official_percent - 1000.0_f64.sqrt()).abs() < 1e-6);
+
+        let mut one_small = mv(1.0, 0, 1_000, 0, false);
+        one_small.official = true;
+        let hundred_small: Vec<ManagedView> = (0..100)
+            .map(|i| {
+                let mut v = one_small.clone();
+                v.torrent_id = format!("small-{i}");
+                v.info_hash = format!("hash-{i}");
+                v
+            })
+            .collect();
+        let small = magic_breakdown(&hundred_small, &mm());
+        assert!((small.official_percent - 10.0).abs() < 1e-6);
+        assert!(big.official_percent > small.official_percent);
+        assert!(big.hourly > small.hourly);
+    }
+
+    #[test]
+    fn full_formula_counts_the_same_account_torrent_once() {
+        let mut original = mv(100.0, 0, 5, 0, false);
+        original.official = true;
+        original.site_id = "mteam".into();
+        original.torrent_id = "42".into();
+        let mut duplicate = original.clone();
+        duplicate.info_hash = "another-client-copy".into();
+        assert_eq!(
+            magic_breakdown(std::slice::from_ref(&original), &mm()),
+            magic_breakdown(&[original, duplicate], &mm()),
+            "同账号同 tid 在多个下载器做种不能重复计魔力"
+        );
     }
 
     #[test]
@@ -814,7 +1051,7 @@ mod tests {
         // 删官方保普通:硬条件普通槽未满 + 普通稳态每GB > 官方每GB×裕度。
         let mut o = mv(20.0, 0, 30, 0, false); // 老官方,做种多→rarity≈1
         o.official = true;
-        let o_vpg = mm().rarity(o.seeders) * mm().official_multiplier(true); // ≈1.25
+        let o_vpg = estimate_bonus_rate(&o, &mm()) / o.size_gb;
         // 槽满 → 永不删官方(即便普通价值极高)。
         assert!(!should_sacrifice_official(&o, 999.0, 50, 50, &mm()));
         // 槽未满 + 普通稳态每GB 未达官方×1.5 → 不删。
@@ -830,7 +1067,7 @@ mod tests {
     fn reclaim_guard_protects_official_unless_strict() {
         let mut o = mv(20.0, 0, 30, 0, false);
         o.official = true;
-        let o_vpg = mm().rarity(o.seeders) * mm().official_multiplier(true);
+        let o_vpg = estimate_bonus_rate(&o, &mm()) / o.size_gb;
         // 默认(普通价值不够/槽满)官方受保护、不可回收。
         assert!(!reclaim_eligible_guarded(&o, false, o_vpg, 50, 50, &mm())); // 槽满
         assert!(!reclaim_eligible_guarded(&o, false, o_vpg * 1.2, 10, 50, &mm())); // 不够苛刻
@@ -952,6 +1189,16 @@ mod tests {
     }
 
     #[test]
+    fn force_seed_keeps_existing_producer_and_requires_clear_improvement() {
+        let mut existing = mv(100.0, 100_000, 5, 10, true);
+        existing.site_extra.insert("tags".into(), serde_json::json!([crate::model::tags::FORCED]));
+        let newcomer = mv(110.0, 0, 5, 10, true);
+        assert_eq!(select_force_seed(&[existing.clone(), newcomer], 1, &mm()), vec![0]);
+        let much_better = mv(150.0, 0, 5, 10, true);
+        assert_eq!(select_force_seed(&[existing, much_better], 1, &mm()), vec![1]);
+    }
+
+    #[test]
     fn force_seed_prefers_official_and_colder() {
         let mut off = mv(20.0, 0, 5, 0, false); off.official = true;
         let plain = mv(20.0, 0, 5, 0, false);
@@ -995,13 +1242,16 @@ mod tests {
         assert!(regular_slot_cutoff(&views, 50, 50, &mm()).is_infinite(), "非托管占满→+∞ 全坍缩");
         assert!((slot_bonus_multiplier(&views[0], 0.0, &mm()) - 1.0).abs() < 1e-9, "cutoff=0 恒1");
         assert_eq!(slot_bonus_multiplier(&views[0], f64::INFINITY, &mm()), OUT_OF_SLOT_BONUS_FLOOR, "cutoff=∞→floor");
-        // 官方不计入非官方池:1 官方 + 1 非官方,visible=1 → cutoff=该非官方之值。
+        // 官方也参与基础 A 前 50：visible=1 时应由贡献更高的官方占据基础名额。
         let mut o = mv(999.0, 0, 1, 0, false);
         o.official = true;
         let reg = mv(10.0, 0, 30, 0, false);
-        let mixed = vec![o, reg.clone()];
+        let mixed = vec![o.clone(), reg];
         let c = regular_slot_cutoff(&mixed, 1, 0, &mm());
-        assert!((c - base_bonus_contribution(&reg, &mm())).abs() < 1e-6, "官方不入非官方池");
+        assert!(
+            (c - base_bonus_contribution(&o, &mm())).abs() < 1e-6,
+            "官方应参与基础 A 的前 50"
+        );
     }
 
     #[test]
@@ -1118,4 +1368,115 @@ mod tests {
         assert!(concentration_value(&mv(100.0, 0, 5, 0, false)) > concentration_value(&mv(10.0, 0, 5, 0, false)));
         assert!((concentration_value(&mv(40.0, 0, 5, 0, false)) - 0.5).abs() < 0.01);
     }
+    #[test]
+    fn exact_slot_members_enforce_cardinality_and_stable_ties() {
+        let mut views: Vec<ManagedView> = ["d", "a", "c", "b"].iter().map(|hash| {
+            let mut v = mv(10.0, 0, 30, 0, false);
+            v.info_hash = (*hash).into();
+            v.seeding_secs = 400_000;
+            v
+        }).collect();
+        let members = regular_slot_members(&views, 2, 0, &mm());
+        assert_eq!(members.iter().filter(|&&x| x).count(), 2);
+        assert!(!members[0] && members[1] && !members[2] && members[3], "同值时稳定保留 hash a/b");
+        let picked = select_slot_prune_exact(&views, &members, ZOMBIE_UPLOAD_KEEP, ZOMBIE_PROTECT_RECENT_SECS, false, 10);
+        assert_eq!(picked.len(), 2);
+        assert!(picked.iter().all(|&i| !members[i]));
+
+        views.reverse();
+        let reversed = regular_slot_members(&views, 2, 0, &mm());
+        let kept: Vec<&str> = views.iter().zip(reversed.iter())
+            .filter_map(|(v, &keep)| keep.then_some(v.info_hash.as_str())).collect();
+        assert_eq!(kept, vec!["b", "a"], "输入顺序变化不改变成员集合");
+    }
+
+    #[test]
+    fn partial_is_never_a_magic_slot_member_even_when_cutoff_is_zero() {
+        let full = mv(10.0, 0, 30, 0, false);
+        let mut partial = mv(100.0, 0, 1, 0, false);
+        partial.magic_eligible = false;
+        partial.official = true;
+        partial.seeding_secs = 400_000;
+        assert_eq!(slot_bonus_multiplier(&partial, 0.0, &mm()), OUT_OF_SLOT_BONUS_FLOOR);
+        assert_eq!(regular_slot_members(&[full, partial.clone()], 50, 0, &mm()), vec![true, false]);
+
+        partial.official = false;
+        let views = vec![partial];
+        let members = regular_slot_members(&views, 50, 0, &mm());
+        assert_eq!(
+            select_slot_prune_exact(&views, &members, ZOMBIE_UPLOAD_KEEP, ZOMBIE_PROTECT_RECENT_SECS, false, 10),
+            vec![0],
+            "零魔力 partial 即使普通槽未满也应可清"
+        );
+    }
+
+    #[test]
+    fn upload_history_credit_decays_only_when_idle_is_known() {
+        let mut historical = mv(10.0, 0, 30, 0, false);
+        historical.upload_per_gb = 1.0 / 3.0;
+        let compatible = upload_value(&historical);
+        assert!((compatible - 0.1).abs() < 1e-9, "idle=0 保持旧口径");
+        historical.idle_secs = UPLOAD_HISTORY_HALF_LIFE_SECS;
+        assert!(upload_value(&historical) < compatible * 0.6);
+        historical.upload_per_gb = 100.0;
+        historical.idle_secs = 365 * 86_400;
+        assert!(upload_value(&historical) < ZOMBIE_UPLOAD_KEEP, "高历史 ratio 不能永久免清");
+    }
+
+    #[test]
+    fn placement_value_uses_prediction_and_observation_on_same_scale() {
+        let w = Objective::MaxUpload.weights();
+        let hot = mv(20.0, 0, 5, 40, true);
+        let cold = mv(20.0, 0, 30, 0, true);
+        assert!(placement_value_per_gb(&hot, &w, 0.0, &mm()) > placement_value_per_gb(&cold, &w, 0.0, &mm()));
+
+        let observed = mv(20.0, 5 * 1_048_576, 30, 0, false);
+        let idle = mv(20.0, 0, 30, 0, false);
+        assert!(placement_value_per_gb(&observed, &w, 0.0, &mm()) > placement_value_per_gb(&idle, &w, 0.0, &mm()));
+    }
+
+    #[test]
+    fn cold_rotation_allows_only_upload_intent_officials() {
+        let mut bonus_official = mv(10.0, 0, 30, 0, false);
+        bonus_official.official = true;
+        let mut upload_official = bonus_official.clone();
+        upload_official.upload_intent = true;
+        assert_eq!(
+            select_cold_rotation(
+                &[bonus_official, upload_official],
+                FORCE_SEED_IDLE_BPS,
+                ZOMBIE_UPLOAD_KEEP,
+                COLD_ROTATE_PROTECT_RECENT_SECS,
+                false,
+                10,
+            ),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn portfolio_prefers_upload_intent_and_excludes_partial() {
+        let bonus = mv(50.0, 0, 30, 0, false);
+        let mut upload = mv(50.0, 0, 5, 40, false);
+        upload.upload_intent = true;
+        let mut partial = mv(100.0, 0, 1, 0, false);
+        partial.magic_eligible = false;
+        let p = crate::relative_admission::Portfolio::from_views(&[bonus.clone(), upload.clone(), partial], 0, &mm());
+        assert_eq!(p.up_predicted.len(), 1);
+        assert_eq!(p.base_pool_desc.len(), 2);
+
+        upload.upload_intent = false;
+        let fallback = crate::relative_admission::Portfolio::from_views(&[bonus, upload], 0, &mm());
+        assert_eq!(fallback.up_predicted.len(), 2, "全无角色标签时兼容回退全体");
+    }
+
+    #[test]
+    fn upload_intent_deserializes_false_for_old_payloads() {
+        let v = mv(10.0, 0, 5, 1, false);
+        let mut json = serde_json::to_value(&v).unwrap();
+        json.as_object_mut().unwrap().remove("upload_intent");
+        let restored: ManagedView = serde_json::from_value(json).unwrap();
+        assert!(!restored.upload_intent);
+    }
+
 }

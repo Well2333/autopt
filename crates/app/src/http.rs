@@ -149,8 +149,8 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
         let acct_cfg = cfg.account(&rt.id);
         // profile：读后台低频刷新的缓存（不再每次请求实时调站点 profile → 快、且不触发限频）。
         let profile = match st.account_profile.read().await.get(&rt.id) {
-            Some(p) => {
-                json!({"uploaded":p.uploaded,"downloaded":p.downloaded,"ratio":p.ratio,"bonus":p.bonus})
+            Some((p, seen_at)) => {
+                json!({"seen_at":seen_at,"uploaded":p.uploaded,"downloaded":p.downloaded,"ratio":p.ratio,"bonus":p.bonus})
             }
             None => Value::Null,
         };
@@ -220,6 +220,14 @@ async fn dashboard(State(st): State<AppState>) -> R<Json<Value>> {
                 "capacity_cap": dcfg.and_then(|d| d.capacity_cap),
                 "weight": dcfg.map(|d| d.weight).unwrap_or(1.0),
                 "reclaim_strategy": dcfg.map(|d| d.reclaim_strategy).unwrap_or_default(),
+                "queue": dc.as_ref().and_then(|c| c.queue.clone()),
+                "managed_budget": dcfg.map(|d| d.resource_budget(dc.as_ref().filter(|c| !c.queue_error).and_then(|c| c.queue.as_ref()))),
+                "managed_budget_source": dcfg.map(|d| if d.max_managed_torrents.is_some() { "manual" } else { "downloader_settings" }),
+                "upload_max_idle_secs": dcfg.filter(|d| d.preference == crate::config::DownloaderPreference::UploadOnly).map(|d| d.upload_max_idle_window()),
+                "queue_checked_at": dc.as_ref().map(|c| c.queue_at).unwrap_or(0),
+                "queue_error": dc.as_ref().map(|c| c.queue_error).unwrap_or(false),
+                "tracker_health": dc.as_ref().and_then(|c| c.tracker_health.as_ref()),
+                "queue_held": dc.as_ref().map(|c| c.full_list.iter().filter(|t| t.tags.iter().any(|x| x == tags::QUEUE_HELD)).count()).unwrap_or(0),
                 // 多档(dashboard_speed_windows_secs)平滑均速数组（字节/秒），与窗口一一对应。无缓存=空。
                 "avg_dl": dc.as_ref().map(|c| c.dl_ema_disp.clone()).unwrap_or_default(),
                 "avg_up": dc.as_ref().map(|c| c.up_ema_disp.clone()).unwrap_or_default(),

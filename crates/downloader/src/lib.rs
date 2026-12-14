@@ -6,6 +6,35 @@ pub mod qbittorrent;
 
 use async_trait::async_trait;
 
+/// 只保留 tracker 故障类别，不向上层传递含 passkey 的 URL 或原始错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerStatus {
+    Working,
+    DnsError,
+    NetworkError,
+    Unknown,
+}
+
+impl TrackerStatus {
+    pub fn unreachable(self) -> bool {
+        matches!(self, Self::DnsError | Self::NetworkError)
+    }
+}
+
+/// 下载器权威队列设置。None 表示无限；Some(0) 表示该方向禁止活动。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct QueueSettings {
+    pub enabled: bool,
+    pub max_downloads: Option<usize>,
+    pub max_uploads: Option<usize>,
+    pub max_active: Option<usize>,
+    pub ignore_slow: bool,
+    /// 全局及每种连接上限，None=未提供或未限量；关闭队列时仍有效。
+    pub max_connections: Option<usize>,
+    pub max_connections_per_torrent: Option<usize>,
+}
+
 /// 加种来源（与 core::DownloadSource 等价，避免下载器 crate 依赖 core）。
 #[derive(Debug, Clone)]
 pub enum Source {
@@ -26,6 +55,8 @@ pub struct DlTorrent {
     pub upspeed: u64,
     /// 已做种秒数。
     pub seeding_time: i64,
+    /// 下载完成时刻（unix 秒）；<=0=未知。不能用活跃做种计时替代完成后的墙钟年龄。
+    pub completed_at: i64,
     pub tags: Vec<String>,
     pub category: String,
     /// 完成进度 0.0~1.0。
@@ -48,10 +79,15 @@ pub struct DlTorrent {
     pub time_active: i64,
     /// 已下载字节（精确判「零下载」，优于 size×progress 浮点反推）。
     pub downloaded: u64,
+    /// 仅迁移旧版保护限速时使用。
+    pub download_limit: Option<i64>,
     /// 完整度：连接到的 swarm 能拼出的完整副本比例（qBit availability）。<1.0=拼不出完整副本；<0=无读数。
     pub availability: f64,
     /// 最后见到完整副本的时刻（unix 秒，qBit seen_complete）。<=0=从未见过/无读数。
     pub seen_complete: i64,
+    /// 最近一次有上传/下载活动的时刻（unix 秒，qBit last_activity）。<=0=未知。
+    /// 与瞬时速率互补，用于识别“当前零速但刚有传输”与“长期完全冷却”。
+    pub last_activity: i64,
 }
 
 impl DlTorrent {
@@ -69,6 +105,8 @@ pub struct AddOpts {
     pub category: Option<String>,
     pub tags: Vec<String>,
     pub paused: bool,
+    /// 已校验种子文件的预期 hash；提供时必须确认进入下载器，才算加种成功。
+    pub expected_hashes: Vec<String>,
 }
 
 /// 下载器全局速率与限速快照（字节/秒）。`*_limit` 为 None 表示该方向未设全局限速。
@@ -123,6 +161,10 @@ pub trait Downloader: Send + Sync {
     async fn is_unregistered(&self, _hash: &str) -> anyhow::Result<bool> {
         Ok(false)
     }
+    /// 查询指定站点真实 tracker 的连通性；None=后端不支持。无连接/零速本身不是网络故障证据。
+    async fn tracker_status(&self, _hash: &str, _hosts: &[&str]) -> anyhow::Result<Option<TrackerStatus>> {
+        Ok(None)
+    }
     /// 删除种子；`delete_files` 同时移除源文件。
     async fn delete(&self, hash: &str, delete_files: bool) -> anyhow::Result<()>;
     /// 可用空间（字节）；None 表示该下载器不支持上报。
@@ -136,6 +178,14 @@ pub trait Downloader: Send + Sync {
     /// 「接近装满」信号——上传盒据此冷种换热种，避免种子加进去只排队不做种（既不上传也不产魔力）。默认 None。
     async fn active_torrent_limit(&self) -> anyhow::Result<Option<usize>> {
         Ok(None)
+    }
+    /// 完整队列能力；不支持时不启用自动槽位调度。
+    async fn queue_settings(&self) -> anyhow::Result<Option<QueueSettings>> {
+        Ok(None)
+    }
+    /// 暂停/恢复指定种子（不删除、不改分享限制）。
+    async fn set_paused(&self, _hashes: &[String], _paused: bool) -> anyhow::Result<()> {
+        anyhow::bail!("下载器不支持队列暂停/恢复")
     }
     /// 设置某个种子的下载限速（字节/秒）。用于「停止下载但保留上传」：传一个接近 0 的值
     /// 即可基本停掉下载、同时该种子继续做种上传已有分块。默认 no-op。

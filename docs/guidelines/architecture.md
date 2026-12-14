@@ -24,7 +24,7 @@ autopt 是**近乎无状态**的编排器，不持久化会过时的运行态：
   的内存分级缓存降频，缓存冷或写操作后由事实源重建。
 - **元数据寄存于下载器**：用下载器自身的 tag/label 携带管理元数据，从下载器即可重建「我管了哪些种、
   对应站点哪个种」，**无需本地台账**。
-- **仅持久化配置（明文 `config.yaml`）+ 可选观测库**；运行态一律不落盘，进程随时可重启/迁移。
+- **持久化配置（明文 `config.yaml`）+ 可选观测库 + 上传生命周期小型台账**；速度/列表/站点事实缓存不落盘。`upload-lifecycle.json` 只保留实际上传差分基线和退出时钟（账号/下载器/hash 隔离），否则周期性重启会无限重置硬期限；不作为管理范围或站点事实源。文件缺失/损坏安全重建观察基线。
   凭据以明文存于 `config.yaml`（由数据目录权限保护，不再加密、无 master.key）；审计走内存。
 - **可丢弃瞬态**：限频令牌、上行 EMA、单轮工作集只在进程内存（重启重建）。分级刷新缓存（见
   `refresh-tiers.md`）也仅内存，其中站点种子信息缓存按账号做估算容量裁剪，默认每账号 200MiB；
@@ -66,6 +66,7 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
    downloaders: [ DownloaderConfig ]   // ← 下设下载器（嵌套，1:1）
       id、kind(qbit/tr)、url/user/pass(明文)、capacity_cap、save_path、category、
       management_scope（隔离护栏）、weight（账号内加权分配）、extra_buffer_bytes、
+      preference(五档收种偏好)、max_managed_torrents、upload_idle_secs、upload_max_idle_secs、upload_probe_secs、bonus_min_gain_hourly、
       reclaim_strategy(Passive/Active)、paused_on_add、enabled
 ```
 
@@ -80,12 +81,20 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
 
 > 配额/评分/规则**绑定账号**（每账号一种养种风格）；空间/路径/容量**绑定下载器**（账号下每个 IP 各自管）。
 
-### 3.1 模拟运行与回收策略
+### 3.1 收种偏好（下载器级）
+
+`preference` 唯一控制新种硬过滤、路由权重及队列目标，五档为 `upload_only / prefer_upload / balanced /
+prefer_bonus / bonus_only`。仅类拒收另一类新种；仅上行还清理明确魔力目的的旧种和连续无上传的冷种。偏好类软加权，均衡按账号配额。强度 `仅 > 偏好 > 均衡`。
+旧 `accepts` 在下载器反序列化时合并，强度相等保留 `preference`；新序列化不输出旧字段。
+`load_config` 只在发现旧字段时验证并原子落盘迁移，保留未知字段及凭据，备份原文件，后续读取幂等。
+兼容 YAML 与旧 API 输入；不可识别的偏好报错，不静默降级。
+
+### 3.2 模拟运行与回收策略
 - **模拟运行（dry_run）**：scan/reclaim 入口的运行参数，开=只预览（既不加种也不删种）、关=实际执行。
   WebUI 测试用，dry_run 下不发任何通知。
 - **回收策略 `reclaim_strategy`（下载器级，二选一，回收始终启用其一）**：
-  - `Passive`（默认）：**被动回收**——仅在加种空间不足时「以旧换新」，删单位空间收益更低的旧种腾位
-    （滚动更新核心，不下新种不触发）。
+  - `Passive`（默认）：**被动回收**——加种空间或持仓槽位不足时「以旧换新」，删单位空间收益更低的旧种腾位
+    （滚动更新核心）；数量超限和仅上行生命周期清理独立执行。
   - `Active`（含被动）：额外按 `reclaim_cron` 定时触发，把托管总量压回 `capacity_cap` 以内维持预留。
 
 ## 4. 数据模型（`crates/core/src/model.rs`，全项目唯一事实源）
@@ -127,13 +136,21 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
    或空串则不排班、回退全量），两档走同一 job 函数体、仅搜索面不同。算法细节见
    [`selection-algorithm.md`](./selection-algorithm.md)（扫描两档见其 §5.8）。
 2. **MonitorJob (`monitor_account`)**：处理折扣档、付费下载保护、免费到期/限免临期停载、死种清理、
-   下载队列绕过、文件优化与魔力保活。有限期 free 主要由 `dlrate_free_<ts>` / `dlrate_2xfree_<ts>` 标签驱动，
+   队列感知择优、文件优化与魔力保活。读取下载/做种/总活动三种上限，队列开启时停止强制绕过，
+   用 `autopt:queue-held` 暂存低优先级种、维持有限候选池，活动上限由原生队列仲裁；保护/手工强制/校验任务固定预留，普通非托管任务不当作永久预留；未开启时保留原行为。
+   队列写入按下载器 URL 串行化，失败不启动替补。有限期 free 主要由 `dlrate_free_<ts>` / `dlrate_2xfree_<ts>` 标签驱动，
    旧 `free_until:<ts>` 仅作兼容。
 3. **ReclaimJob (`reclaim_account`)**：仅对 `reclaim_strategy=Active` 的下载器执行定时主动回收，按双维度
    实时价值双排行选删（见 selection-algorithm）。被动回收在 ScanJob 内即时触发。
 
 **账号内多下载器加权分配**：各下载器有 `weight`（目标填充率）与 `capacity_cap`。加种时在「不删旧种即可
 放下」者中选 `weight − 填充率` 最大者（最欠填）；放不下再走被动回收/突发缓存（`plan_placement`）。
+
+**下载器故障域**：单个下载器快照失败时只把该实例从本轮放置集合隔离，绝不把未知用量当 0；同账号其余取得
+完整快照的健康下载器必须继续扫描，避免一个离线大盘拖停全部滚动策略。qBittorrent 返回 403（常见于实例重启后
+SID 失效）时，客户端串行重新登录并重试原请求一次，避免必须重启 autopt 才能恢复。
+
+下载器 Web API 可达不代表 tracker 可达。编排从下载器 API 有界抽查本站 tracker 的明确 DNS/网络错误，按账号/下载器隔离，复用 T3 缓存；故障实例停止新增和低收益回收，清除仅上行旧观察时钟，连通恢复后重新观察。其他实例继续工作。仪表盘显示故障类型，不记录原始 tracker URL/passkey；具体规则见选种算法 §6。
 
 数据分级刷新由 `cache.rs` 后台轮询维护，仅一行指针：详见 [`refresh-tiers.md`](./refresh-tiers.md)。
 
@@ -195,8 +212,7 @@ accounts: [ AccountConfig ]        // 账号实例 = 养号核心单元
 - **`config.yaml`**（明文 YAML，`config/mod.rs`）：整份 `Config`（含明文凭据 + `api_token`），经 `/api/config`
   读写、原子写（temp+rename，旧文件备份为 `config.yaml.bak`）。**选种调参 `tuning` 与刷新 `refresh` 都在此文件内，
   改即生效、无需重编译**。
-- **`observations.db`**（SQLite，`obs.rs`，**默认关、关时不建库**）：仅 `obs_torrent`（逐种上传需求快照，无隐私字段），
-  供未来本机自适应分析。**纯本地，绝不外发**（云端遥测已拆除，见 §10；账号级魔力快照已验证后移除）。
+- **`observations.db`**（SQLite，`obs.rs`，**默认关、关时不建库**）：`obs_torrent` 记录按下载器和加种批次区分的实际传输，`obs_transfer_account` 复用站点统计快照。上行预算合并近三天记录和现存任务，按批次去重。**纯本地，绝不外发**（云端遥测已拆除，见 §10；账号级魔力快照已验证后移除）。
 - **文件日志**（`data/logs/`，logroller：本地时区日切 + xz 压缩 + 留存 N 份）。
 - 审计事件（add/delete 等）仅存**内存**，供仪表盘计数/溯源，不落盘。
 
@@ -221,3 +237,17 @@ Docker 镜像（只需挂数据卷）。
 纯逻辑单测集中在 `core`（评分/动态准入/空间准入/规则求值/隔离护栏/折扣解析）与 `app/orchestrator`
 （加权分配、回收放置规划、free 窗口可行性、ManagedView 拼装、配额拆分、cron、同 IP 校验、EMA 平滑）。
 外部耦合（站点 API、下载器、SSE）靠编译期检查 + 真实环境手测（CLAUDE.md §7）。
+
+### 持仓资源约束（2026-10）
+
+下载器 `max_managed_torrents`（null=根据有限活动队列/连接设置推导；0=明确不限）、`upload_idle_secs`（默认 21600 秒，夹 300..604800）、`upload_max_idle_secs`（默认 172800 秒，夹 900..2592000 且不小于轮换周期）、`upload_probe_secs`（默认 900 秒，夹 300..86400）、`bonus_min_gain_hourly`（默认 0.02 B/h，夹 0..10）。纯逻辑在 `core::holdings`，观察台账以 0600 原子持久化，按账号/下载器/hash 隔离；切出仅上行清空对应记录，恢复偏好重新观察，跨进程重启继续计时。所有使用处钳制，不改写旧显式用户值。
+
+仅上行监控复用已有全量快照，明确魔力标签且无上行目的/当前上传的种在保护/H&R 允许后每轮最多清理 15 个，包含明确取消的魔力在途；正上传魔力种改标为上传目的。上行生命周期使用实际累计上传差分，无完成进度或完成后 6h 的前置条件。软退出累计可服务时间，按空间/槽位/库存/上行利用率动态调整，并给实际贡献额度；无有效贡献硬期限包含自动暂存/原生排队的墙钟时间。手停/保护/H&R/校验/错误/搬移仍保护；失联不补服务时间，删除必须有当轮新鲜样本。台账写失败停止该批生命周期删除。切换偏好无需等待容量不足或新候选。删除后失效全量与空间缓存、记录审计/通知及删除冷却。
+
+持仓数量独立于活跃队列及 Active/Passive 回收模式；reclaim 包含相同的仅上行生命周期预览及资源清理。全账号完整公式（含只读非托管）计算数量槽位的魔力机会损失，每次删除后更新，分批向上限收敛。活动上限继续交给原生队列，非托管种不进入删除集合。候选加入/成功删除同步投影本轮持仓、数量和收益，失败删除不得释放数量槽位或改变后续收益基线。
+
+完成宽限及新囤保护使用 `completed_age_secs`（下载器 `completion_on` 派生的墙钟年龄），未知时才回退 `seeding_secs`。排队暂停不再延长“刚完成”免死期；H&R 满足判定仍用真实累计做种时长，不被完成年龄替代。
+
+### 加种落地确认（2026-10-31）
+
+站点适配器取得临时签名链接后，在 autopt 进程取回并校验种子元数据，向下载器传 Bytes；下载客户端与站点 API 使用相同代理规则，但不向签名链接附 API key。core::metainfo 提供有界 bencode 扫描与原始 info 字节散列；下载器通过 AddOpts.expected_hashes 接收确认标识，无需依赖 core。qBit 加种后做定向 hash/标签确认，未实际载入时不计成功；避免异步 URL DNS 失败产生幽灵持仓和已加冷却。原生队列仍生效，4/5 兼容 paused/stopped，非托管种不凭重复 hash 接管。

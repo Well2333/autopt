@@ -196,8 +196,12 @@ async fn bootstrap_from_env(st: &AppState) -> anyhow::Result<()> {
         force_seed_top_n: 0,
         force_seed_upload_limit_bps: 0,
         prune_out_of_slot_regulars: true,
+        max_managed_torrents: None,
+        upload_idle_secs: 21600,
+        upload_max_idle_secs: 172800,
+        upload_probe_secs: 900,
+        bonus_min_gain_hourly: 0.02,
         file_optimize: FileOptimize::default(),
-        accepts: Default::default(),
         enabled: true,
     });
     cfg.accounts.push(acct);

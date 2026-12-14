@@ -2,7 +2,7 @@
 
 > 一句话：**开启后，autopt 每小时把你在管种子与账号的「数值快照」存进本机一个独立的小型数据库，
 > 全程留在本地、绝不外发，供你日后用数据（含 AI）复盘「什么样的种子真正涨得快」。**
-> 实验性、**默认关闭**、**不保证有效**，关掉即可，开了也不影响日常养号。
+> 实验性、**默认关闭**、**不保证有效**，开启后，已采样的历史任务也参与新增预算。
 
 ## 这个功能是干什么的
 
@@ -17,7 +17,7 @@
 
 ## 记录了什么数据
 
-每小时采样一次，写入两张表。**只记录数值与类别特征，不含任何隐私信息**——
+按采样 cron 写入两张表，默认每小时一次。**只记录数值与类别特征，不含任何隐私信息**——
 没有站点用户名、没有 IP、没有 API Key / 密码、没有种子名称。
 
 ### `obs_torrent`（逐个在管种的快照）
@@ -28,20 +28,21 @@
 | `account` | 账号 ID（你自己起的标识，如 `mteam-main`） |
 | `tid` | 站点内的种子 ID（数字/字符串，非种子名） |
 | `size_bytes` | 种子体积 |
-| `seeders` / `leechers` | 当时的做种 / 下载人数（取自扫描顺带缓存，缺失记 0） |
+| `seeders` / `leechers` | 当时的做种 / 下载人数（优先取站点缓存，缺失时取下载器） |
 | `discount` | 折扣类别：`free` / `normal` |
 | `free_remaining` | free 剩余秒数（粗略，由标签推断） |
 | `official` | 是否官方种（0/1） |
+| `downloader` / `added_on` | 下载器 ID 和加种时间，区分同一种的不同批次 |
+| `downloaded` / `upload_intent` | 实际累计下载字节与上行目的标记，旧记录留空 |
+| `site_data_known` | 是否命中站点特征缓存 |
 | `uploaded` | 该种**累计**上传字节（来自下载器） |
 | `seeding_secs` | 该种已做种时长（秒） |
 
 > 已移除瞬时上行 `upspeed`：单点采样噪声大、信息量低；真实吞吐看相邻快照 `uploaded` 的**增量**即可。
 
-> **范围收敛（2026-06-30）：账号级 `obs_account` 表已移除。**
-> 它原本用来反推「魔力是否随时间线性累积、淘汰低值种是否伤魔力」。首批 ~21h 数据已把这两点
-> **验证为真**（魔力增速稳定在约 37/h、变异系数仅 0.17；中途回收 ~19 个低值种后增速不变）。
-> 既然结论已成立，就**没必要再让所有人重复采集**——也顺带省掉了每小时一次的站点 profile 调用。
-> 现在观测**只采逐种上传需求**这一仍未验证、仍值得积累的信号。
+### `obs_transfer_account`（站点流量快照）
+
+复用后台账号资料，按账号与资料获取时间去重，记录站点累计上传和下载。没有额外站点请求。站点可能对免费或半价流量折算，核对账号分享率用这张表。下载器实际硬件负担用逐种表，各批次先取累计值再汇总，不能直接累加所有采样点。
 
 ## 数据存在哪、留多久
 
@@ -71,7 +72,7 @@
 
 2. **先做一层聚合**（同一 `tid` 在不同时间点是多行快照，分析「产出」要看增量），例如每个种子的上传增量：
    ```sql
-   SELECT account, tid,
+   SELECT account, downloader, tid, added_on,
           MAX(size_bytes)                AS size_bytes,
           MAX(seeders)                   AS seeders,
           MAX(leechers)                  AS leechers,
@@ -80,7 +81,7 @@
           MAX(uploaded) - MIN(uploaded)  AS uploaded_gain,
           MAX(seeding_secs)- MIN(seeding_secs) AS seeding_gain
    FROM obs_torrent
-   GROUP BY account, tid;
+   GROUP BY account, downloader, tid, added_on;
    ```
 
 3. **把聚合结果 + 字段说明一起交给 AI**。可直接套用下面的提示词模板：
