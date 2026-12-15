@@ -1,7 +1,7 @@
 ---
 date: 2026-12-15
 branch: fix/ratio-upload-efficiency
-merge_commit: pending-squash-merge
+source_commit: 6edb86d
 type: fix
 scope: repository
 guideline_changed: true
@@ -28,3 +28,7 @@ guideline_changed: true
 ## 验证与注意事项
 
 工作区测试、两项本地脱敏快照重放、发布版隔离验证、前端检查与构建通过。部署后复核账号保护和实际下载任务。旧库无实下字节，不能用于精确回测。确认长期收益需要部署后积累的新观测。
+
+## 规范同步
+
+`CLAUDE.md` 和 `docs/guidelines/contributing.md` 明确禁止直接写入 `main`，所有变更均通过 Pull Request 以 squash 方式合入。
