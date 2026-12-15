@@ -470,6 +470,7 @@ impl AccountConfig {
 // ===================== 下载器（账号下设） =====================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct DownloaderConfig {
     pub id: String,
     pub kind: String, // qbittorrent(唯一受支持后端;transmission 已移除,见 state.rs 弃用分支)
@@ -505,6 +506,21 @@ pub struct DownloaderConfig {
     /// 种子偏好：均衡(默认)/偏好上行/仅上行/偏好魔力/仅魔力。「仅」类硬性拒收另一类型新种。
     #[serde(default)]
     pub preference: DownloaderPreference,
+    /// 托管持仓总数上限。None=按队列/连接设置和观察周期推导；Some(0)=明确不限。
+    #[serde(default)]
+    pub max_managed_torrents: Option<usize>,
+    /// 仅上行基础观察期（默认 6 小时），实际窗口受空间/队列/上行压力与贡献调整。
+    #[serde(default = "default_upload_idle_secs")]
+    pub upload_idle_secs: u64,
+    /// 无有效上传的最终退出期限，默认 48 小时；含策略暂存/原生排队，人工暂停仍保护。
+    #[serde(default = "default_upload_max_idle_secs")]
+    pub upload_max_idle_secs: u64,
+    /// 上传候选池轮换周期，默认 15 分钟；同样用于自动持仓预算。
+    #[serde(default = "default_upload_probe_secs")]
+    pub upload_probe_secs: u64,
+    /// 每新增一个魔力种所需的最小组合边际 B/h，同时作为持仓资源成本。默认 0.02。
+    #[serde(default = "default_bonus_gain")]
+    pub bonus_min_gain_hourly: f64,
     #[serde(default = "yes")]
     pub paused_on_add: bool,
     /// 「魔力保活」：强制做种(绕过队列)魔力最高的 N 个**低上传**在管做种，防其被下载器排队停种丢魔力。
@@ -522,9 +538,6 @@ pub struct DownloaderConfig {
     /// 按文件可用性优化下载(仅 qBit)。见 [`FileOptimize`]。默认 `Reorder`(rarest-first 重排,对魔力种也安全)。
     #[serde(default)]
     pub file_optimize: FileOptimize,
-    /// 收种硬过滤（与 `preference` 路由正交）：该下载器只收哪类新种。默认两类都收。
-    #[serde(default)]
-    pub accepts: Accepts,
     #[serde(default = "yes")]
     pub enabled: bool,
 }
@@ -566,71 +579,109 @@ pub enum ReclaimStrategy {
     Active,
 }
 
-/// 下载器**路由偏好**（纯路由）：多下载器时把某类候选优先路由到谁。不再承担「硬拒收」职责——
-/// 那已拆到 [`Accepts`]。仅影响**添加新种**的路由权重；不影响回收。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+/// 五档收种偏好：统一新种硬过滤、路由权重及有限队列的目标。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloaderPreference {
-    /// 均衡（默认）：路由不偏向。
+    UploadOnly,
+    PreferUpload,
     #[default]
     Balanced,
-    /// 偏好上行：刷上行种路由权重×2。适合带宽高的机器。
-    PreferUpload,
-    /// 偏好魔力：刷魔力种路由权重×2。适合容量大、带宽低的机器。
     PreferBonus,
-}
-
-// 旧配置兼容:曾有 upload_only/bonus_only 两变体（兼含硬拒收）。硬拒收已迁到 `accepts`,
-// 路由部分回落均衡;旧值仍能无损反序列化（不 crash）。**非一次性迁移代码**（每次 load 都跑的容错反序列化）。
-impl<'de> Deserialize<'de> for DownloaderPreference {
-    fn deserialize<D>(d: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Ok(match String::deserialize(d)?.as_str() {
-            "prefer_upload" => Self::PreferUpload,
-            "prefer_bonus" | "bonus_only" => Self::PreferBonus,
-            _ => Self::Balanced, // balanced / upload_only / 未知
-        })
-    }
+    BonusOnly,
 }
 
 impl DownloaderPreference {
-    /// 多下载器路由软加权：偏好该类型→×2，反向→×0.5，均衡→×1。
-    pub fn weight_bias(&self, is_upload: bool) -> f64 {
+    pub fn allows_upload(self) -> bool {
+        self != Self::BonusOnly
+    }
+    pub fn allows_bonus(self) -> bool {
+        self != Self::UploadOnly
+    }
+    pub fn weight_bias(self, is_upload: bool) -> f64 {
         match (self, is_upload) {
-            (Self::PreferUpload, true) | (Self::PreferBonus, false) => 2.0,
-            (Self::PreferUpload, false) | (Self::PreferBonus, true) => 0.5,
+            (Self::UploadOnly | Self::PreferUpload, true)
+            | (Self::BonusOnly | Self::PreferBonus, false) => 2.0,
+            (Self::UploadOnly | Self::PreferUpload, false)
+            | (Self::BonusOnly | Self::PreferBonus, true) => 0.5,
             _ => 1.0,
+        }
+    }
+    pub fn queue_upload_share(self, account_share: u8) -> u8 {
+        match self {
+            Self::UploadOnly | Self::PreferUpload => 100,
+            Self::BonusOnly | Self::PreferBonus => 0,
+            Self::Balanced => account_share.min(100),
+        }
+    }
+    fn strength(self) -> u8 {
+        match self {
+            Self::UploadOnly | Self::BonusOnly => 2,
+            Self::PreferUpload | Self::PreferBonus => 1,
+            Self::Balanced => 0,
         }
     }
 }
 
-/// 下载器**收种硬过滤**：该下载器物理上只收哪类新种（与路由偏好正交）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Accepts {
-    /// 两类都收（默认）。
-    #[default]
-    Both,
-    /// 仅上行：硬拒收刷魔力种。
-    UploadOnly,
-    /// 仅魔力：硬拒收刷上行种。
-    BonusOnly,
+/// 同时兼容 YAML 文件及旧 API 请求。旧 accepts 只在比 preference 更强时覆盖；
+/// 同级冲突保留 preference（新配置的唯一权威字段）。序列化不再写 accepts。
+fn migrate_downloader_preference(value: &mut serde_json::Value) -> bool {
+    let Some(map) = value.as_object_mut() else { return false; };
+    let Some(old) = map.remove("accepts") else { return false; };
+    let legacy = match old.as_str() {
+        Some("upload_only") => DownloaderPreference::UploadOnly,
+        Some("bonus_only") => DownloaderPreference::BonusOnly,
+        _ => DownloaderPreference::Balanced,
+    };
+    // 无值或 null 与缺省相同；未知 preference 仍交给正常枚举反序列化报错。
+    if map.get("preference").is_none_or(serde_json::Value::is_null) {
+        map.insert("preference".into(), serde_json::json!(legacy));
+    } else if let Ok(current) = serde_json::from_value::<DownloaderPreference>(map["preference"].clone()) {
+        if legacy.strength() > current.strength() {
+            map.insert("preference".into(), serde_json::json!(legacy));
+        }
+    }
+    true
 }
 
-impl Accepts {
-    /// 是否接受「刷上行」类新种。
-    pub fn allows_upload(&self) -> bool {
-        !matches!(self, Self::BonusOnly)
+// remote=Self 让字段及缺省值只有一份定义，custom Deserialize 在进入生成的方法前迁移旧字段。
+impl Serialize for DownloaderConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
     }
-    /// 是否接受「刷魔力」类新种。
-    pub fn allows_bonus(&self) -> bool {
-        !matches!(self, Self::UploadOnly)
+}
+impl<'de> Deserialize<'de> for DownloaderConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        migrate_downloader_preference(&mut value);
+        Self::deserialize(value).map_err(serde::de::Error::custom)
     }
 }
 
 impl DownloaderConfig {
+    pub fn managed_limit(&self) -> usize {
+        self.max_managed_torrents.unwrap_or(0)
+    }
+    pub fn resource_budget(&self, settings: Option<&autopt_downloader::QueueSettings>) -> autopt_core::holdings::ResourceBudget {
+        let pool = settings.filter(|q| q.enabled).and_then(|q| match (q.max_active, q.max_uploads) {
+            (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b),
+        });
+        let mut budget = autopt_core::holdings::resource_budget(pool,
+            settings.and_then(|q| q.max_connections), settings.and_then(|q| q.max_connections_per_torrent),
+            self.upload_idle_window(), self.upload_probe_window());
+        if let Some(explicit) = self.max_managed_torrents { budget.limit = (explicit > 0).then_some(explicit); }
+        budget
+    }
+    pub fn upload_max_idle_window(&self) -> i64 {
+        (self.upload_max_idle_secs.clamp(900, 30 * 86400) as i64).max(self.upload_probe_window())
+    }
+    pub fn upload_probe_window(&self) -> i64 { self.upload_probe_secs.clamp(300, 86400) as i64 }
+    pub fn upload_idle_window(&self) -> i64 {
+        self.upload_idle_secs.clamp(300, 7 * 86_400) as i64
+    }
+    pub fn bonus_resource_cost(&self) -> f64 {
+        if self.bonus_min_gain_hourly.is_finite() { self.bonus_min_gain_hourly.clamp(0.0, 10.0) } else { default_bonus_gain() }
+    }
     /// 是否执行主动（定时）回收。
     pub fn does_active_reclaim(&self) -> bool {
         self.reclaim_strategy == ReclaimStrategy::Active
@@ -640,6 +691,11 @@ impl DownloaderConfig {
         true
     }
 }
+
+fn default_upload_idle_secs() -> u64 { 21600 }
+fn default_upload_max_idle_secs() -> u64 { 172800 }
+fn default_upload_probe_secs() -> u64 { 900 }
+fn default_bonus_gain() -> f64 { 0.02 }
 
 // ===================== 网络/代理 =====================
 
@@ -799,7 +855,22 @@ pub fn load_config(data_dir: &Path) -> anyhow::Result<Config> {
     }
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("读取 {}", path.display()))?;
-    let cfg: Config = serde_yml::from_str(&text).context("解析 config.yaml")?;
+    let mut raw: serde_json::Value = serde_yml::from_str(&text).context("解析 config.yaml")?;
+    let mut migrated = false;
+    if let Some(accounts) = raw.get_mut("accounts").and_then(serde_json::Value::as_array_mut) {
+        for account in accounts {
+            if let Some(downloaders) = account.get_mut("downloaders").and_then(serde_json::Value::as_array_mut) {
+                for downloader in downloaders {
+                    migrated |= migrate_downloader_preference(downloader);
+                }
+            }
+        }
+    }
+    let cfg: Config = serde_json::from_value(raw.clone()).context("解析 config.yaml")?;
+    if migrated {
+        let yaml = serde_yml::to_string(&raw).context("序列化收种偏好迁移")?;
+        write_yaml_atomic(data_dir, &yaml)?;
+    }
     Ok(cfg)
 }
 
@@ -817,7 +888,20 @@ fn write_yaml_atomic(data_dir: &Path, yaml: &str) -> anyhow::Result<()> {
         let _ = std::fs::copy(&path, &bak);
     }
     let tmp = path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, yaml.as_bytes()).with_context(|| format!("写入 {}", tmp.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).with_context(|| format!("写入 {}", tmp.display()))?;
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        file.set_permissions(metadata.permissions())?;
+    }
+    use std::io::Write;
+    file.write_all(yaml.as_bytes())?;
+    file.sync_all()?;
     std::fs::rename(&tmp, &path).with_context(|| format!("重命名到 {}", path.display()))?;
     Ok(())
 }
@@ -865,27 +949,95 @@ fn host_of(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_preferences_receive_resource_defaults_and_explicit_overrides_survive() {
+        let d: DownloaderConfig = serde_json::from_value(serde_json::json!({"id":"test","kind":"qbittorrent","url":"http://fixture", "preference":"prefer_bonus","accepts":"upload_only"})).unwrap();
+        assert_eq!(d.managed_limit(), 0);
+        assert_eq!(d.resource_budget(None).limit, None);
+        assert_eq!(d.upload_max_idle_window(), 172800);
+        assert_eq!(d.upload_probe_window(), 900);
+        assert_eq!(d.upload_idle_window(), 21600);
+        assert_eq!(d.bonus_resource_cost(), 0.02);
+        let mut explicit: DownloaderConfig = serde_json::from_value(serde_json::json!({"id":"test","kind":"qbittorrent","url":"http://fixture", "preference":"bonus_only", "max_managed_torrents":0,"upload_idle_secs":0,"bonus_min_gain_hourly":0.0})).unwrap();
+        assert_eq!(explicit.managed_limit(), 0);
+        assert_eq!(explicit.upload_idle_window(), 300);
+        assert_eq!(explicit.bonus_resource_cost(), 0.0);
+        explicit.max_managed_torrents = None;
+        assert_eq!(explicit.managed_limit(), 0);
+    }
+
     use super::*;
 
     #[test]
-    fn preference_routing_and_accepts_filter() {
+    fn five_preferences_unify_filter_weight_and_queue_goal() {
         use DownloaderPreference::*;
-        // 路由偏好（纯路由）：偏好类型加权、反向降权、均衡=1。
         assert_eq!(Balanced.weight_bias(true), 1.0);
         assert_eq!(Balanced.weight_bias(false), 1.0);
-        assert!(PreferUpload.weight_bias(true) > PreferUpload.weight_bias(false));
-        assert!(PreferBonus.weight_bias(false) > PreferBonus.weight_bias(true));
-        assert_eq!(DownloaderPreference::default(), Balanced);
-        // 收种硬过滤（正交）。
-        assert!(Accepts::Both.allows_upload() && Accepts::Both.allows_bonus());
-        assert!(Accepts::UploadOnly.allows_upload() && !Accepts::UploadOnly.allows_bonus());
-        assert!(!Accepts::BonusOnly.allows_upload() && Accepts::BonusOnly.allows_bonus());
-        assert_eq!(Accepts::default(), Accepts::Both);
-        // 旧值兼容：upload_only→路由均衡；bonus_only→偏好魔力（硬拒收迁到 accepts）。
-        let p: DownloaderPreference = serde_yml::from_str("bonus_only").unwrap();
-        assert_eq!(p, PreferBonus);
-        let p2: DownloaderPreference = serde_yml::from_str("upload_only").unwrap();
-        assert_eq!(p2, Balanced);
+        for p in [UploadOnly, PreferUpload] {
+            assert!(p.weight_bias(true) > p.weight_bias(false));
+            assert_eq!(p.queue_upload_share(40), 100);
+        }
+        for p in [BonusOnly, PreferBonus] {
+            assert!(p.weight_bias(false) > p.weight_bias(true));
+            assert_eq!(p.queue_upload_share(40), 0);
+        }
+        assert_eq!(Balanced.queue_upload_share(40), 40);
+        assert!(UploadOnly.allows_upload() && !UploadOnly.allows_bonus());
+        assert!(!BonusOnly.allows_upload() && BonusOnly.allows_bonus());
+        for p in [PreferUpload, Balanced, PreferBonus] {
+            assert!(p.allows_upload() && p.allows_bonus());
+        }
+    }
+
+    #[test]
+    fn migrates_all_legacy_combinations_stronger_wins_and_roundtrips() {
+        use DownloaderPreference::*;
+        for preference in [UploadOnly, PreferUpload, Balanced, PreferBonus, BonusOnly] {
+            for (accepts, restriction) in [("both", Balanced), ("upload_only", UploadOnly), ("bonus_only", BonusOnly)] {
+                let raw = serde_json::json!({"id":"q","kind":"qbittorrent","url":"http://localhost","preference":preference,"accepts":accepts});
+                let expected = if restriction.strength() > preference.strength() { restriction } else { preference };
+                let dl: DownloaderConfig = serde_json::from_value(raw.clone()).unwrap();
+                assert_eq!(dl.preference, expected, "{raw}");
+                let yaml = serde_yml::to_string(&raw).unwrap();
+                let dl: DownloaderConfig = serde_yml::from_str(&yaml).unwrap();
+                assert_eq!(dl.preference, expected);
+                let saved = serde_json::to_value(&dl).unwrap();
+                assert!(saved.get("accepts").is_none());
+                let restored: DownloaderConfig = serde_json::from_value(saved).unwrap();
+                assert_eq!(restored.preference, expected);
+            }
+        }
+        let dl: DownloaderConfig = serde_json::from_value(serde_json::json!({"id":"q","kind":"qbittorrent","url":"http://localhost","accepts":"bonus_only"})).unwrap();
+        assert_eq!(dl.preference, BonusOnly);
+        let dl: DownloaderConfig = serde_json::from_value(serde_json::json!({"id":"q","kind":"qbittorrent","url":"http://localhost"})).unwrap();
+        assert_eq!(dl.preference, Balanced);
+        assert!(serde_json::from_value::<DownloaderConfig>(serde_json::json!({"id":"q","kind":"qbittorrent","url":"http://localhost","preference":"typo"})).is_err());
+    }
+
+    #[test]
+    fn legacy_file_migration_preserves_secrets_other_fields_and_runs_once() {
+        let dir = std::env::temp_dir().join(format!("autopt_pref_migrate_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = "global:\n  api_token: private-test-token\naccounts:\n  - id: a\n    kind: mteam\n    api_key: private-test-api\n    upload_share: 35\n    future_field: retained\n    downloaders:\n      - id: q\n        kind: qbittorrent\n        url: http://localhost\n        password: private-test-pass\n        preference: prefer_upload\n        accepts: bonus_only\n        capacity_cap: 100\n";
+        std::fs::write(config_path(&dir), original).unwrap();
+        let cfg = load_config(&dir).unwrap();
+        assert_eq!(cfg.accounts[0].downloaders[0].preference, DownloaderPreference::BonusOnly);
+        assert_eq!(cfg.accounts[0].downloaders[0].password, "private-test-pass");
+        assert_eq!(cfg.accounts[0].api_key, "private-test-api");
+        assert_eq!(cfg.global.api_token, "private-test-token");
+        assert_eq!(std::fs::read_to_string(dir.join("config.yaml.bak")).unwrap(), original);
+        let saved = std::fs::read_to_string(config_path(&dir)).unwrap();
+        assert!(!saved.contains("accepts:"));
+        assert!(saved.contains("future_field: retained"));
+        load_config(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(config_path(&dir)).unwrap(), saved);
+        assert_eq!(std::fs::read_to_string(dir.join("config.yaml.bak")).unwrap(), original);
+        // Validation fails before persisting an invalid migrated configuration.
+        let invalid = original.replace("prefer_upload", "typo");
+        std::fs::write(config_path(&dir), &invalid).unwrap();
+        assert!(load_config(&dir).is_err());
+        assert_eq!(std::fs::read_to_string(config_path(&dir)).unwrap(), invalid);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1058,8 +1210,12 @@ accounts:
                 force_seed_top_n: 0,
                 force_seed_upload_limit_bps: 0,
                 prune_out_of_slot_regulars: true,
+                max_managed_torrents: None,
+                upload_idle_secs: 21600,
+                upload_max_idle_secs: 172800,
+                upload_probe_secs: 900,
+                bonus_min_gain_hourly: 0.02,
                 file_optimize: FileOptimize::default(),
-                accepts: Default::default(),
                 enabled: true,
             }],
         };

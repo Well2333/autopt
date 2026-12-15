@@ -34,6 +34,11 @@ pub struct DlRuntime {
 }
 
 pub struct Inner {
+    /// Web 手动扫描和定时扫描不能重复使用同一份账号余额。
+    pub scan_locks: tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 同一下载器的队列写入串行化，避免并发监控都认为另一个任务已释放槽位。
+    pub queue_locks: tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub upload_observations: tokio::sync::Mutex<std::collections::HashMap<(String, String, String), autopt_core::holdings::UploadObservation>>,
     /// 数据目录（config.yaml / logs / observations.db 所在）。
     pub data_dir: PathBuf,
     /// 本地观测库（实验性，可运行期开/关）。
@@ -62,11 +67,9 @@ pub struct Inner {
     /// 各账号「浮动自适应」最近一轮快照（仅内存）：κ 用于 EMA 抗抖，有效配额/严格度供 WebUI
     /// 实时回显到两个滑条（「自动换挡」可见档位）。键=account_id。
     pub adaptive_state: RwLock<std::collections::HashMap<String, AdaptiveSnapshot>>,
-    /// 各账号最近一次取到的分享率（scan 时取 profile 写入；monitor 据此暂停非免费下载）。键=account_id。
-    pub account_ratio: RwLock<std::collections::HashMap<String, f64>>,
     /// 各账号最近一次站点统计快照（上传/下载/魔力/分享率）。后台低频刷新；仪表盘直接读缓存，
     /// 避免每次请求都实时调站点 profile（慢且触发限频）。键=account_id。
-    pub account_profile: RwLock<std::collections::HashMap<String, autopt_core::model::UserStats>>,
+    pub account_profile: RwLock<std::collections::HashMap<String, (autopt_core::model::UserStats, i64)>>,
     /// 各下载器「吞吐饥饿」告警去重（仅内存，边沿触发）：键=`account_id:downloader_id`，
     /// 值=上次告警 unix 秒。持续下不动的盒每小时至多告警一次，避免刷屏；重启后重发一次可接受。
     pub stuck_warn_at: RwLock<std::collections::HashMap<String, i64>>,
@@ -105,8 +108,6 @@ pub enum RecentKind {
     DeadDeleted,
     /// 被回收（被动以旧换新/主动回收/冷种轮替/清僵尸）删除：长冷却（刚被判低价值，别马上加回）。
     EvictDeleted,
-    /// 付费止损删除：长冷却（重加会再次白耗下载量）。
-    StopLossDeleted,
 }
 
 impl RecentKind {
@@ -117,7 +118,6 @@ impl RecentKind {
             RecentKind::Added => 48 * 3600,
             RecentKind::DeadDeleted => 6 * 3600,
             RecentKind::EvictDeleted => 24 * 3600,
-            RecentKind::StopLossDeleted => 24 * 3600,
         }
     }
 }
@@ -152,6 +152,9 @@ impl AppState {
         let (tx, _rx) = broadcast::channel(256);
         let (ntx, _nrx) = broadcast::channel(256);
         let st = AppState(Arc::new(Inner {
+            scan_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            queue_locks: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            upload_observations: tokio::sync::Mutex::new(load_upload_observations(&data_dir)),
             data_dir,
             obs: RwLock::new(obs),
             audit: AuditState::default(),
@@ -167,7 +170,6 @@ impl AppState {
             schedule: RwLock::new(std::collections::HashMap::new()),
             dl_cache: crate::cache::CacheStore::default(),
             adaptive_state: RwLock::new(std::collections::HashMap::new()),
-            account_ratio: RwLock::new(std::collections::HashMap::new()),
             account_profile: RwLock::new(std::collections::HashMap::new()),
             stuck_warn_at: RwLock::new(std::collections::HashMap::new()),
             recent_torrents: RwLock::new(std::collections::HashMap::new()),
@@ -393,6 +395,12 @@ impl AppState {
     /// 按当前配置（重新）连接每个账号的站点与其下设下载器。失败的实例跳过并记日志。
     pub async fn rebuild_clients(&self) -> anyhow::Result<()> {
         let cfg = self.config.read().await.clone();
+        self.upload_observations.lock().await.retain(|(a, d, _), _| cfg.accounts.iter().any(|acct|
+            acct.enabled && acct.id == *a && acct.downloaders.iter().any(|dl|
+                dl.enabled && dl.id == *d && dl.preference == crate::config::DownloaderPreference::UploadOnly)));
+        if let Err(e) = self.save_upload_observations().await {
+            self.log("warn", format!("上传生命周期台账保存失败，暂缓生命周期清理: {e}"));
+        }
         let site_proxy = cfg.global.network.proxy_for("site");
         let dl_proxy = cfg.global.network.proxy_for("downloader");
 
@@ -477,5 +485,59 @@ impl AppState {
     pub async fn save_config(&self) -> anyhow::Result<()> {
         let cfg = self.config.read().await.clone();
         crate::config::save_config(&self.data_dir, &cfg)
+    }
+}
+
+pub(crate) type UploadLedger = std::collections::HashMap<(String, String, String), autopt_core::holdings::UploadObservation>;
+fn load_upload_observations(data_dir: &std::path::Path) -> UploadLedger {
+    let path = data_dir.join("upload-lifecycle.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<((String, String, String), autopt_core::holdings::UploadObservation)>>(&bytes) {
+            Ok(records) => records.into_iter().collect(),
+            Err(_) => { tracing::warn!("上传生命周期台账损坏，重新建立观察基线"); UploadLedger::new() }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => UploadLedger::new(),
+        Err(_) => { tracing::warn!("上传生命周期台账不可读，重新建立观察基线"); UploadLedger::new() }
+    }
+}
+impl AppState {
+    /// 持锁完成小型原子写入，避免并行下载器监控把较旧台账覆盖新记录。仅存标识/计数/时钟。
+    pub async fn save_upload_observations(&self) -> anyhow::Result<()> {
+        let records = self.upload_observations.lock().await;
+        let bytes = serde_json::to_vec(&records.iter().collect::<Vec<_>>())?;
+        save_upload_ledger(&self.data_dir, &bytes)
+    }
+}
+fn save_upload_ledger(data_dir: &std::path::Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    let temporary = data_dir.join("upload-lifecycle.json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)] {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&temporary)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&temporary, data_dir.join("upload-lifecycle.json"))?;
+    Ok(())
+}
+#[cfg(test)]
+mod upload_ledger_tests {
+    use super::*;
+    #[test]
+    fn ledger_round_trip_and_corrupt_file_start_new_probation() {
+        let dir = std::env::temp_dir().join(format!("autopt-ledger-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let records = vec![(("acct".to_string(), "dl".to_string(), "hash".to_string()), autopt_core::holdings::UploadObservation::default())];
+        save_upload_ledger(&dir, &serde_json::to_vec(&records).unwrap()).unwrap();
+        assert_eq!(load_upload_observations(&dir).len(), 1);
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(dir.join("upload-lifecycle.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        save_upload_ledger(&dir, b"invalid").unwrap();
+        assert!(load_upload_observations(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

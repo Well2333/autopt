@@ -21,6 +21,8 @@ const TZ_EAST8_SECS: i32 = 8 * 3600;
 
 pub struct MTeamAdapter {
     client: reqwest::Client,
+    /// 下载签名链接不携带 API 密钥，代理与站点请求一致。
+    torrent_client: reqwest::Client,
     base: String,
     search_limiter: Arc<TokenBucket>,
     dl_limiter: Arc<TokenBucket>,
@@ -45,8 +47,14 @@ impl MTeamAdapter {
             }
         }
         let client = builder.build()?;
+        let mut torrent_builder = reqwest::Client::builder().user_agent("autopt/0.1").timeout(Duration::from_secs(30));
+        if let Some(p) = proxy.filter(|s| !s.is_empty()) {
+            if let Ok(px) = reqwest::Proxy::all(p) { torrent_builder = torrent_builder.proxy(px); }
+        }
+        let torrent_client = torrent_builder.build()?;
         Ok(MTeamAdapter {
             client,
+            torrent_client,
             base: base.trim_end_matches('/').to_string(),
             // 保守限频（m-team 硬规则：绝不过量调用）：搜索与下载令牌都用「容量 1（**无突发**）+ 间隔补充」。
             // 容量 1 + 每 2.5s 补 1 → 搜索严格间隔发出，避免一轮十余次搜索瞬时突发触发站点「請求過於頻繁」。
@@ -159,8 +167,20 @@ impl SiteAdapter for MTeamAdapter {
         let dl = resp
             .get("data")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("genDlToken 未返回下载链接: {resp}"))?;
-        Ok(DownloadSource::Url(dl.to_string()))
+            .ok_or_else(|| anyhow::anyhow!("genDlToken 未返回下载链接"))?;
+        // 下载器可能无法解析站点域名；URL 的异步接收成功不等于真正载入。
+        // 在 autopt 侧取回并验证文件，完成后才允许以旧换新删除旧种。
+        let mut response = self.torrent_client.get(dl).send().await
+            .map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?;
+        let max = autopt_core::metainfo::MAX_TORRENT_BYTES;
+        anyhow::ensure!(response.content_length().map(|n| n <= max as u64).unwrap_or(true), "种子文件超过 32MiB");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+            anyhow::ensure!(bytes.len().saturating_add(chunk.len()) <= max, "种子文件超过 32MiB");
+            bytes.extend_from_slice(&chunk);
+        }
+        autopt_core::metainfo::torrent_info_hash(&bytes)?;
+        Ok(DownloadSource::Bytes(bytes))
     }
 
     async fn profile(&self) -> anyhow::Result<Option<UserStats>> {

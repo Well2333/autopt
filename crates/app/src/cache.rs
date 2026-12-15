@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use autopt_downloader::{DlTorrent, SpeedInfo};
+use autopt_downloader::{DlTorrent, QueueSettings, SpeedInfo};
 use tokio::sync::RwLock;
 
 /// 站点数据缓存的默认账号级内存上限（估算值）。
@@ -16,6 +16,11 @@ pub const SITE_CACHE_MAX_EST_BYTES_PER_ACCOUNT: usize = 200 * 1024 * 1024;
 /// 单个下载器的分级缓存。
 #[derive(Default, Clone)]
 pub struct DlCache {
+    /// 本账号站点的 tracker 连通性抽查（无 URL/passkey）；刷新由 scan/monitor/reclaim 共用 T3 周期。
+    pub tracker_health: Option<crate::orchestrator::health::TrackerHealth>,
+    pub queue: Option<QueueSettings>,
+    pub queue_at: i64,
+    pub queue_error: bool,
     /// 最近一次 T1 采到的全局速率/限速。
     pub speed: SpeedInfo,
     /// 平滑后的上行速率（字节/秒，EMA）。用于「上行饱和」判断（窗口 = ema_window_secs）。
@@ -218,7 +223,7 @@ fn estimate_site_entry_bytes(acct: &str, tid: &str, info: &SiteInfo) -> usize {
     160 + acct.len() + tid.len() + info.dlrate.capacity()
 }
 
-/// 启动后台账号 profile 刷新（cron 驱动，默认每 5 分钟）：更新 `account_profile` + `account_ratio` 缓存，
+/// 启动后台账号 profile 刷新（cron 驱动，默认每 5 分钟）：更新 `account_profile` 缓存，
 /// 供仪表盘直接读（不再每次请求实时调站点 profile）。启动后先立即取一次，保证仪表盘早有数据。
 /// （G1：定时任务一律 cron。打站点 API，勿设过频。）
 pub fn spawn_profiles(state: crate::state::AppState) {
@@ -234,12 +239,7 @@ pub fn spawn_profiles(state: crate::state::AppState) {
             };
             for (id, site) in targets {
                 if let Ok(Some(p)) = site.profile().await {
-                    state
-                        .account_ratio
-                        .write()
-                        .await
-                        .insert(id.clone(), p.ratio);
-                    state.account_profile.write().await.insert(id, p);
+                    state.account_profile.write().await.insert(id, (p, crate::util::now_secs()));
                 }
             }
             let cron = state
@@ -337,6 +337,14 @@ pub fn spawn(state: crate::state::AppState) {
                 }
                 // T3：全部种子列表。
                 if now - cache.t3_at >= refresh.t3_secs as i64 {
+                    let queue = client.queue_settings().await;
+                    state.dl_cache.update(acct, dl, |c| {
+                        c.queue_error = queue.is_err();
+                        if let Ok(q) = queue {
+                            c.queue = q;
+                            c.queue_at = now;
+                        }
+                    }).await;
                     if let Ok(list) = client.list().await {
                         state
                             .dl_cache

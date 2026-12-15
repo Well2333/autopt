@@ -46,10 +46,13 @@ pub fn field_reference() -> Vec<Value> {
         f("uploaded_bytes", "int", "[回收] 累计上传", "1073741824", "bytes", &[]),
         f("ratio", "float", "[回收] 分享率", "1.5", "", &[]),
         f("upload_speed", "int", "[回收] 当前上传速率(B/s)", "1048576", "bytes", &[]),
+        f("upload_intent", "bool", "[回收] 明确上行目的", "true", "", &["true", "false"]),
+        f("bonus_intent", "bool", "[回收] 明确魔力目的", "false", "", &["true", "false"]),
+        f("completed_age_secs", "int", "[回收] 距下载完成的墙钟秒数（未知为 null）", "86400", "secs", &[]),
         f("seeding_secs", "int", "[回收] 已做种时长", "259200", "secs", &[]),
         f("hnr_satisfied", "bool", "[回收] 是否已满足 HnR/最小做种", "true", "", bool_opts),
         f("protected", "bool", "[回收] 是否被保护(免回收)", "false", "", bool_opts),
-        f("upload_per_gb", "float", "[回收] 单位空间上传量", "0.5", "", &[]),
+        f("upload_per_gb", "float", "[回收] 累计上传量÷种子体积(GiB/GiB)", "0.5", "ratio", &[]),
     ]
 }
 

@@ -2,8 +2,9 @@
 //!
 //! 候选是否值得收，**相对于「当前持仓」**判断，而非固定阈值（用户要求：不再用固定值条件）。
 //!
-//! 刷魔力：候选基础贡献 `a=S·rarity` 须能挤进在管基础池前 `bonus_rank_target` 名（m-team 只计前 50）；
-//! 未满槽→任何正贡献准入；官方种走独立无上限池、不受 50 限。
+//! 刷魔力：候选基础贡献 `a=time·S·rarity` 须能挤进在管基础池前 `bonus_rank_target` 名
+//! （m-team 的 A 对全部完整做种含官方只取前 50）；未满槽→任何正贡献准入。官方种因额外 P 池
+//! 无 50 上限而通过预筛，但最终放置仍须用完整 A/P/B 公式比较组合收益。
 //! 刷上行：候选**预测口径**上行价值须超过在管种预测价值的 `q` 分位 ×(1+margin)。
 //! 冷启动（持仓样本不足）旁路本判据，退回静态模板裁决。
 //! 详见 `docs/guidelines/selection-algorithm.md`（历史设计见 `docs/design-history/specs/_archive/2026-06-28-adaptive-templates-and-roi.md`）。
@@ -16,7 +17,7 @@ use crate::tuning::RecommendTuning;
 /// 持仓派生的准入上下文（每轮扫描从在管视图算一次）。
 #[derive(Debug, Clone, Default)]
 pub struct Portfolio {
-    /// 在管魔力种的基础贡献 `a=S·rarity`，**降序**。
+    /// 在管魔力种的基础贡献 `a=time·S·rarity`，**降序**。
     pub base_pool_desc: Vec<f64>,
     /// 占 50 槽但拿不到逐种贡献的非托管同站种数（保守占据池底名额）。
     pub nonmanaged_seeds: usize,
@@ -26,17 +27,21 @@ pub struct Portfolio {
 
 impl Portfolio {
     /// 从在管视图构造：拍平所有下载器的 ManagedView。
-    /// **仅非官方**入基础池:官方走独立无上限池(admit_bonus 恒 bypass)、不占 50 普通槽,
-    /// 若把官方也算进 base_pool_desc 会虚抬普通候选的准入门槛。与回收侧 `regular_slot_cutoff`
-    /// 同源(都只看非官方 `base_bonus_contribution`),闭合"准入↔回收"环。
+    /// M-Team 基础 A 对当前全部完整做种取前 50，官方种也参与；官方额外 P 池仍独立且无上限。
+    /// 与回收侧 `regular_slot_cutoff` 同源，闭合"准入↔回收"环。
     pub fn from_views(views: &[ManagedView], nonmanaged_seeds: usize, m: &MagicModel) -> Self {
         let mut base_pool_desc: Vec<f64> = views
             .iter()
-            .filter(|v| !v.official)
+            .filter(|v| v.magic_eligible)
             .map(|v| scoring::base_bonus_contribution(v, m))
             .collect();
         base_pool_desc.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        let up_predicted: Vec<f64> = views.iter().map(scoring::predicted_upload_value).collect();
+        // 有意图标签时只与“刷上行”持仓比较；老版本若全无标签则回退全体。
+        let has_upload_intent = views.iter().any(|v| v.upload_intent);
+        let up_predicted: Vec<f64> = views.iter()
+            .filter(|v| !has_upload_intent || v.upload_intent)
+            .map(scoring::predicted_upload_value)
+            .collect();
         Portfolio { base_pool_desc, nonmanaged_seeds, up_predicted }
     }
 }
@@ -101,10 +106,10 @@ fn quantile_desc(sorted_desc: &[f64], q: f64) -> f64 {
     sorted_desc[from_weak.min(n - 1)]
 }
 
-/// 魔力准入：候选基础贡献能否进前 `rank_target`（官方种走独立池直接放行）。
+/// 魔力预筛：候选基础贡献能否进前 `rank_target`；官方种因额外 P 池直接通过预筛。
 pub fn admit_bonus(cand_base: f64, official: bool, p: &Portfolio, rp: &RelParams) -> RelAdmit {
     if official {
-        return RelAdmit::Admit; // 官方独立无上限池，魔力净贡献恒为正
+        return RelAdmit::Admit; // P 池无 50 上限；组合替换是否增益由完整公式终判
     }
     // 非托管占据池底名额：目标名次内可见的名额数。
     let visible_slots = rp.bonus_rank_target.saturating_sub(p.nonmanaged_seeds);

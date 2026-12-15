@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { DownloaderCfg, DownloaderKind, ScopeMode, DownloaderPreference, Accepts, FileOptimize } from '../lib/types';
+  import type { DownloaderCfg, DownloaderKind, ScopeMode, DownloaderPreference, FileOptimize } from '../lib/types';
   import { toasts } from '../lib/events.svelte';
   import { bytesToBigUnit, bigUnitToBytes, fmtBytes } from '../lib/format';
   import Modal from './Modal.svelte';
@@ -37,7 +37,11 @@
       extra_buffer_bytes: 0,
       reclaim_strategy: 'passive',
       preference: 'balanced',
-      accepts: 'both',
+      max_managed_torrents: null,
+      upload_idle_secs: 21600,
+            upload_max_idle_secs: 172800,
+            upload_probe_secs: 900,
+      bonus_min_gain_hourly: 0.02,
       paused_on_add: true,
       force_seed_top_n: 0,
       force_seed_upload_limit_bps: 0,
@@ -210,47 +214,49 @@
       {/if}
     </div>
 
-    <!-- 路由偏好 + 收种硬过滤：两个独立维度 -->
-    <div class="hairline space-y-4 pt-4">
-      <!-- 路由偏好 preference：仅多下载器时影响新种优先分给谁，不拒收 -->
-      <div class="space-y-2">
-        <div class="lbl">路由偏好 preference<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">仅多下载器时影响新种优先分给谁</span></div>
-        <select class="field" value={d.preference}
-          onchange={(e) => (d = { ...d, preference: (e.currentTarget as HTMLSelectElement).value as DownloaderPreference })}>
-          <option value="balanced">均衡（默认）</option>
-          <option value="prefer_upload">偏好上行</option>
-          <option value="prefer_bonus">偏好魔力</option>
-        </select>
-        <p class="text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
-          {#if d.preference === 'balanced'}
-            <b>均衡</b>：不偏向任何一类，按权重正常分配（推荐）。
-          {:else if d.preference === 'prefer_upload'}
-            <b>偏好上行</b>：有多台下载器时优先把<b>刷上行种</b>路由到这台。适合<b>带宽高</b>的机器。仅影响路由，不拒收魔力种。
-          {:else}
-            <b>偏好魔力</b>：有多台下载器时优先把<b>刷魔力种</b>路由到这台。适合<b>容量大、带宽低</b>的机器。仅影响路由，不拒收上行种。
-          {/if}
-        </p>
-      </div>
-
-      <!-- 收种 accepts：硬过滤，拒收另一类新种 -->
-      <div class="space-y-2">
-        <div class="lbl">收种 accepts<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">该下载器接受哪类新种（硬过滤）</span></div>
-        <select class="field" value={d.accepts}
-          onchange={(e) => (d = { ...d, accepts: (e.currentTarget as HTMLSelectElement).value as Accepts })}>
-          <option value="both">两类都收（默认）</option>
-          <option value="upload_only">仅上行</option>
-          <option value="bonus_only">仅魔力</option>
-        </select>
-        <p class="text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
-          {#if d.accepts === 'both'}
-            <b>两类都收</b>：刷上行、刷魔力两类新种都接受（推荐）。
-          {:else if d.accepts === 'upload_only'}
-            <b>仅上行</b>：只收刷上行种，<b>硬拒收刷魔力种</b>。适合带宽高、专做上行的机器。
-          {:else}
-            <b>仅魔力</b>：只收刷魔力种，<b>硬拒收刷上行种</b>。适合容量大、带宽低、专屯大魔力种的机器。
-          {/if}
-        </p>
-      </div>
+    <div class="hairline space-y-2 pt-4">
+      <div class="lbl">收种偏好<span class="ml-1.5 text-[0.7rem] font-normal text-[var(--color-ink-faint)]">统一收种范围、分配倾向和队列目标</span></div>
+      <select class="field" value={d.preference}
+        onchange={(e) => (d = { ...d, preference: (e.currentTarget as HTMLSelectElement).value as DownloaderPreference })}>
+        <option value="upload_only">仅上行</option>
+        <option value="prefer_upload">偏好上行</option>
+        <option value="balanced">均衡（默认）</option>
+        <option value="prefer_bonus">偏好魔力</option>
+        <option value="bonus_only">仅魔力</option>
+      </select>
+      <p class="text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
+        {#if d.preference === 'upload_only'}
+          <b>仅上行</b>：只收上行新种，并分批删除已有纯魔力种及持续无上传的冷种；有限队列优先上传。正在上传的魔力种转为上行种保留。
+        {:else if d.preference === 'prefer_upload'}
+          <b>偏好上行</b>：两类新种都接受，上行种优先分配到这台；有限队列优先上传。适合带宽高的机器。
+        {:else if d.preference === 'balanced'}
+          <b>均衡</b>：两类新种都接受，按机器权重分配；有限队列按账号的上行与魔力配额择优。
+        {:else if d.preference === 'prefer_bonus'}
+          <b>偏好魔力</b>：两类新种都接受，魔力种优先分配到这台；有限队列优先魔力收益。适合容量大的机器。
+        {:else}
+          <b>仅魔力</b>：只接受魔力类新种，拒收刷上行新种；有限队列优先魔力收益。适合专屯魔力种的机器。
+        {/if}
+        所有自动清理遵守保护标签、保留规则与 H&amp;R。未知目的不会直接认作纯魔力种。
+      </p>
+      <Field label="托管持仓上限" hint="含下载中、做种、排队和暂停种。留空按活动队列、连接上限和轮换周期推导；0 明确不限。超限分批清理低收益旧种，正上传和受保护种暂时保留。">
+        <input class="field" type="number" min="0" step="1" value={d.max_managed_torrents ?? ''} placeholder="自动：依据下载器设置" oninput={(e) => { const v = e.currentTarget.value; d = { ...d, max_managed_torrents: v === '' ? null : Math.max(0, Math.floor(Number(v))) }; }} />
+      </Field>
+        <Field label="基础观察 / 库存周期（分钟）" hint="默认 360 分钟，参与自动库存预算。仅上行时，空间紧张、队列满且上传不足会缩短退出观察期，历史真实贡献可延长；是否下载完成不影响判断。">
+          <input class="field" type="number" min="5" max="10080" value={(d.upload_idle_secs ?? 21600) / 60} oninput={(e) => (d = { ...d, upload_idle_secs: Math.round(Number(e.currentTarget.value) * 60) })} />
+        </Field>
+      {#if d.preference === 'upload_only'}
+        <Field label="无有效上传硬期限（小时）" hint="默认 48 小时。从首次观察或最近有效上传计时，策略暂存、原生排队也计入；人工暂停、保护及 H&amp;R 仍保留。重启继续计时。">
+          <input class="field" type="number" min="0.25" max="720" step="0.25" value={(d.upload_max_idle_secs ?? 172800) / 3600} oninput={(e) => (d = { ...d, upload_max_idle_secs: Math.round(Number(e.currentTarget.value) * 3600) })} />
+        </Field>
+      {/if}
+      <Field label="候选轮换周期（分钟）" hint="默认 15 分钟。自动持种预算依据基础观察期 ÷ 轮换周期计算可保留批次；更长周期减少库存与调度频率。">
+        <input class="field" type="number" min="5" max="1440" value={(d.upload_probe_secs ?? 900) / 60} oninput={(e) => (d = { ...d, upload_probe_secs: Math.round(Number(e.currentTarget.value) * 60) })} />
+      </Field>
+      {#if d.preference !== 'upload_only'}
+        <Field label="单种魔力资源门槛（魔力/小时）" hint="默认 0.02：新增种子须超过该组合边际收益；减少种子数量时可用节省的资源成本抵扣少量魔力损失。0 只追求公式收益。">
+          <input class="field" type="number" min="0" max="10" step="0.01" value={d.bonus_min_gain_hourly ?? 0.02} oninput={(e) => (d = { ...d, bonus_min_gain_hourly: Number(e.currentTarget.value) })} />
+        </Field>
+      {/if}
     </div>
 
     <!-- 回收策略：两种独立的回收 -->
@@ -266,7 +272,7 @@
       </div>
       <p class="text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
         {#if d.reclaim_strategy === 'passive'}
-          <b>仅被动</b>：只在加种时空间不足，才删「单位空间收益更低」的旧种给更优新种腾位（以旧换新，仅当新种严格更优才换）。不下新种就不触发。
+          <b>仅被动</b>：加种空间或数量槽位不足时以旧换新。持仓数量超限、仅上行模式的纯魔力和冷种清理仍会定期执行。
         {:else}
           <b>主动（含被动）</b>：在被动以旧换新之外，还按回收计划<b>定时巡检</b>，只要托管总量超出容量上限（如借用过额外缓存后），就删低价值旧种，把总量压回上限以内。
         {/if}
@@ -297,7 +303,7 @@
           <select class="field !w-56" value={d.file_optimize ?? 'reorder'} onchange={(e) => (d = { ...d, file_optimize: (e.currentTarget as HTMLSelectElement).value as FileOptimize })}>
             <option value="off">关闭</option>
             <option value="reorder">重排（默认）</option>
-            <option value="reorder_and_deselect" disabled={d.accepts === 'bonus_only'}>重排 + 关高可用文件{d.accepts === 'bonus_only' ? '（仅魔力下载器不可用）' : ''}</option>
+            <option value="reorder_and_deselect" disabled={d.preference === 'bonus_only'}>重排 + 关高可用文件{d.preference === 'bonus_only' ? '（仅魔力下载器不可用）' : ''}</option>
           </select>
         </div>
         <div class="text-xs leading-snug text-[var(--color-ink-faint)]">
@@ -305,7 +311,7 @@
           <b>重排 + 关高可用文件</b>：额外对「刷上行且下满后也无魔力前途」的种关掉高可用文件、只下稀缺子集抢上传（可小盘刷超容量大包）。<b>仅无 H&R 站生效</b>；「是否有魔力前途」由账号级 50 魔力槽自动判定（非写死体积）。<b>均仅 qBittorrent。</b><br />
           <b>「仅魔力」收种的下载器不可开启关文件</b>：魔力种要求全部下完，关文件会使其永不 100% 完整、恒产 0 魔力。
         </div>
-        {#if d.accepts === 'bonus_only' && d.file_optimize === 'reorder_and_deselect'}
+        {#if d.preference === 'bonus_only' && d.file_optimize === 'reorder_and_deselect'}
           <div class="mt-2 rounded-md px-2.5 py-1.5 text-[0.72rem]" style="background:rgba(240,86,106,0.08);color:var(--color-danger);">⚠ 该下载器为「仅魔力」，关文件模式不会对其生效，请改回「重排」。</div>
         {/if}
       </div>
@@ -315,7 +321,8 @@
     <div class="hairline space-y-3 pt-4">
       <div class="lbl">魔力保活（强制做种）</div>
       <p class="text-[0.78rem] leading-relaxed text-[var(--color-ink-dim)]">
-        高魔力但低上传的种子常被下载器排进队列而停做种、丢魔力。开启后，autopt 会把魔力最高的 <b>N 个低上传在管种</b>设为「强制继续」（绕过队列），让它们持续做种产魔力。
+        下载器未启用排队时，autopt 会把魔力最高的 <b>N 个低上传在管种</b>设为「强制继续」，维持做种。
+        启用排队后，自动按下载、做种和总活动槽位择优调度；此处的强制数量与单种限速不再启用，避免突破硬盘的活动上限。
       </p>
       <div class="grid gap-3 sm:grid-cols-2">
         <Field label="强制做种数量 N" hint="0=关闭。设为魔力最高的 N 个低上传种强制做种。">

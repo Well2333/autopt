@@ -36,6 +36,15 @@ pub fn assemble(
         .collect()
 }
 
+/// 单位空间累计上传量（GiB/GiB，等价于 uploaded_bytes / size_bytes）。
+/// 两边必须保持同一字节单位；若先只把分母换成 GiB，会把结果放大 2^30 倍并让回收价值永久封顶。
+fn upload_per_gb(uploaded_bytes: u64, size_bytes: u64) -> f64 {
+    if size_bytes == 0 {
+        return 0.0;
+    }
+    uploaded_bytes as f64 / size_bytes as f64
+}
+
 fn to_managed(
     t: &DlTorrent,
     site_default: &str,
@@ -48,7 +57,14 @@ fn to_managed(
     let hnr_satisfied = t.seeding_time >= p.min_seed_secs && t.ratio >= p.target_ratio;
     let protected = t.tags.iter().any(|x| x == tags::PROTECTED);
     // 打了 autopt:partial(关了高可用文件)的种永久不完整→站点判 0 魔力,回收/槽排名按零魔力对待。
-    let magic_eligible = !t.tags.iter().any(|x| x == tags::PARTIAL);
+    let magic_eligible = t.progress >= 1.0 && !t.tags.iter().any(|x| x == tags::PARTIAL);
+    let upload_intent = t.tags.iter().any(|x| x == tags::UPLOAD);
+    let now = crate::util::now_secs();
+    let idle_secs = if t.last_activity > 0 {
+        now.saturating_sub(t.last_activity)
+    } else {
+        0
+    };
     let size_gb = t.size as f64 / 1_073_741_824.0;
     // 暴露「可筛选」的 autopt 标签给 WebUI（折扣档/保护/限速/强制/队列绕过），供用户点击组合筛选。
     // 只暴露有意义的类别标签，过滤掉 root/site/acct/tid 等噪声。
@@ -60,7 +76,7 @@ fn to_managed(
             x.starts_with("dlrate_")
                 || matches!(
                     *x,
-                    "autopt:protected" | "autopt:throttled" | "autopt:dlforce" | "autopt:forced"
+                    "autopt:protected" | "autopt:throttled" | "autopt:dlforce" | "autopt:forced" | "autopt:queue-held"
                 )
         })
         .collect();
@@ -79,8 +95,10 @@ fn to_managed(
         ratio: t.ratio,
         upload_speed: t.upspeed,
         seeding_secs: t.seeding_time,
-        // 无状态：缺历史，闲置以 0 计（保守，不误判可回收）。
-        idle_secs: 0,
+        completed_age_secs: (t.completed_at > 0).then(|| now.saturating_sub(t.completed_at).max(0)),
+        added_at: t.added_on,
+        // qBit last_activity 是真实最后传输时刻；缺失时保守按 0，不误判冷种。
+        idle_secs,
         min_seed_secs: p.min_seed_secs,
         target_ratio: p.target_ratio,
         hnr_satisfied,
@@ -93,19 +111,22 @@ fn to_managed(
         // 有 tid 的种子稍后会被站点缓存覆盖为权威值。
         seeders: t.seeders,
         leechers: t.leechers,
-        upload_per_gb: t.uploaded as f64 / size_gb.max(1e-6),
+        upload_per_gb: upload_per_gb(t.uploaded, t.size),
         // 官方种识别兜底：由站点适配器按其命名规则判断（接管种无 tid→无站点 official，否则漏官方加成被低估）。
         // 站点缓存的 official 优先级更高，会覆盖本兜底。
         official: site.official_from_name(&t.name),
         // 种龄拼装阶段未知(无站点发布时间);有 tid 的种由 get_site 覆盖,接管老种留 0=成熟(时间因子不惩罚)。
         age_secs: 0,
         magic_eligible,
+        upload_intent,
+        bonus_intent: t.tags.iter().any(|x| x == tags::BONUS),
         progress: t.progress,
         // 下载已被 autopt 停载(THROTTLED 1B/s 限速)或暂停/停止态 → 未完成也可回收(付费止损/免费到期清理
         // 依赖);否则未完成=活跃下载中,回收侧免死(绝不删半成品白丢已下字节)。
         download_halted: t.tags.iter().any(|x| x == tags::THROTTLED) || {
             let s = t.state.to_ascii_lowercase();
-            s.contains("paus") || s.contains("stop") || s.contains("error")
+            ((s.contains("paus") || s.contains("stop"))
+                && !t.tags.iter().any(|x| x == tags::QUEUE_HELD)) || s.contains("error")
         },
         site_extra,
     }
@@ -123,6 +144,21 @@ pub fn nonmanaged_same_site(
         .filter(|t| same_site_hashes.contains(&t.hash))
         .filter(|t| !t.tags.iter().any(|x| x == tags::ROOT))
         .fold((0usize, 0u64), |(n, sz), t| (n + 1, sz + t.size))
+}
+
+/// 把同站非托管种构造成**只读公式视图**。它们永远不会进入删除候选，但必须参与账号级
+/// A/P/B 组合计算；否则官方池外层 sqrt 的基线和基础前 50 都会算错。
+pub fn nonmanaged_same_site_views(
+    list: &[DlTorrent],
+    site_default: &str,
+    p: &AssembleParams,
+    site: &dyn SiteAdapter,
+) -> Vec<ManagedView> {
+    list.iter()
+        .filter(|t| p.same_site_hashes.contains(&t.hash))
+        .filter(|t| !t.tags.iter().any(|x| x == tags::ROOT))
+        .map(|t| to_managed(t, site_default, p, site))
+        .collect()
 }
 
 /// 手动一键接管：仅返回「属于本站 tracker」且尚无 autopt 标签的种子 hash。
@@ -149,6 +185,7 @@ mod tests {
             ratio,
             upspeed: 0,
             seeding_time: seeding,
+            completed_at: 0,
             tags: tags.iter().map(|s| s.to_string()).collect(),
             category: String::new(),
             progress: 1.0,
@@ -157,9 +194,11 @@ mod tests {
             seeders: 0,
             leechers: 0,
             added_on: 0,
+            last_activity: 0,
             dlspeed: 0,
             time_active: 0,
             downloaded: 0,
+            download_limit: None,
             availability: -1.0,
             seen_complete: 0,
         }
@@ -184,6 +223,15 @@ mod tests {
     /// 测试用站点适配器（m-team 官方组识别规则），供 assemble 注入。
     fn site() -> autopt_site::mteam::MTeamAdapter {
         autopt_site::mteam::MTeamAdapter::new("test-key").expect("build test adapter")
+    }
+
+    #[test]
+    fn upload_per_gb_uses_matching_byte_units() {
+        let gib = 1_073_741_824;
+        assert_eq!(upload_per_gb(0, 2 * gib), 0.0);
+        assert!((upload_per_gb(gib, 2 * gib) - 0.5).abs() < 1e-12);
+        assert!((upload_per_gb(3 * gib, 2 * gib) - 1.5).abs() < 1e-12);
+        assert_eq!(upload_per_gb(gib, 0), 0.0);
     }
 
     #[test]
@@ -227,6 +275,14 @@ mod tests {
         let list = vec![dl("a", &["autopt"], "/d", 500, 2.0)];
         let mv = assemble(&list, "mteam", &params(), &site());
         assert!(!mv[0].hnr_satisfied);
+    }
+
+    #[test]
+    fn incomplete_torrent_has_zero_magic_eligibility() {
+        let mut t = dl("a", &["autopt"], "/d", 500, 0.2);
+        t.progress = 0.5;
+        let mv = assemble(&[t], "mteam", &params(), &site());
+        assert!(!mv[0].magic_eligible);
     }
 
     #[test]

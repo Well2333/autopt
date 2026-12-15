@@ -514,7 +514,7 @@
           </div>
           {#if account.allow_paid_download}
             <div class="hairline mt-3 pt-3">
-              <Field label="保护分享率下限" hint="paid_min_ratio · 账号级设置、无站点默认。账号分享率跌破即暂停全部非免费下载（保留上传）。软件强制下限 2.0：填入低于 2 的值也按 2 生效。">
+              <Field label="保护分享率下限" hint="paid_min_ratio · 新增和续下都按全部剩余付费量的两倍投影。当前或投影分享率不足、资料过期时暂停未完成的付费任务，已完成的做种继续。最低为 2.0。">
                 <input class="field num" type="number" min="2" step="0.1" value={account.paid_min_ratio} oninput={(e) => patch({ paid_min_ratio: Math.max(2, +(e.currentTarget as HTMLInputElement).value) })} />
               </Field>
               {#if account.paid_min_ratio < 2}

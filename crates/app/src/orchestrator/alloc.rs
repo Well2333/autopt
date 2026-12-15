@@ -7,6 +7,11 @@ pub struct Binding {
     pub weight: f64,
     pub used: u64,
     pub capacity_cap: Option<u64>,
+    /// 下载器权威上报的当前物理可用空间。快照读取失败的下载器不应进入 bindings。
+    pub physical_free: u64,
+    pub managed_count: usize,
+    /// 0=不限。
+    pub managed_limit: usize,
 }
 
 impl Binding {
@@ -20,6 +25,10 @@ impl Binding {
     /// 不删旧种、不超额能否放下 `size`：`used + size ≤ capacity_cap`。无 cap 不限。
     /// （超出 cap 的突发收种走回收规划 `plan_placement`，可借用额外缓存容量。）
     fn fits(&self, size: u64) -> bool {
+        if self.managed_limit > 0 && self.managed_count >= self.managed_limit { return false; }
+        if size > self.physical_free {
+            return false;
+        }
         match self.capacity_cap {
             Some(cap) => self.used.saturating_add(size) <= cap,
             None => true,
@@ -55,7 +64,10 @@ mod tests {
             index,
             weight,
             used: used_gb * GB,
+            physical_free: u64::MAX,
             capacity_cap: Some(cap_gb * GB),
+            managed_count: 0,
+            managed_limit: 0,
         }
     }
 
@@ -84,8 +96,26 @@ mod tests {
             weight: 0.2,
             used: 999 * GB,
             capacity_cap: None,
+            managed_count: 0,
+            managed_limit: 0,
+            physical_free: u64::MAX,
         }];
         assert_eq!(select(&bs, GB), Some(3));
+    }
+
+    #[test]
+    fn count_budget_blocks_growth_even_with_free_disk() {
+        let mut binding = b(0, 1.0, 0, 100);
+        binding.managed_count = 64;
+        binding.managed_limit = 64;
+        assert_eq!(select(&[binding], GB), None);
+    }
+
+    #[test]
+    fn physical_free_is_a_hard_guard() {
+        let mut binding = b(0, 1.0, 0, 100);
+        binding.physical_free = GB;
+        assert_eq!(select(&[binding], 2 * GB), None);
     }
 
     #[test]

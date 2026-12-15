@@ -104,10 +104,13 @@ export interface DownloaderCfg {
   extra_buffer_bytes: number;
   /** 回收策略（始终启用其一）：passive=仅被动以旧换新；active=主动(含被动)。 */
   reclaim_strategy: ReclaimStrategy;
-  /** 路由偏好（纯路由，不拒收）：均衡/偏好上行/偏好魔力。仅在多下载器时影响新种优先分配到谁。 */
+  /** 收种偏好：统一新种收取、分配权重和有限队列目标；“仅”类拒收另一类新种。 */
   preference: DownloaderPreference;
-  /** 收种硬过滤：both=两类都收；upload_only=仅收刷上行种；bonus_only=仅收刷魔力种（硬拒收另一类）。默认 both。 */
-  accepts: Accepts;
+  max_managed_torrents: number | null;
+  upload_idle_secs: number;
+  upload_max_idle_secs: number;
+  upload_probe_secs: number;
+  bonus_min_gain_hourly: number;
   paused_on_add: boolean;
   /** 魔力保活：强制做种魔力最高的 N 个低上传种(绕过队列),0=关闭。 */
   force_seed_top_n: number;
@@ -125,10 +128,7 @@ export type FileOptimize = 'off' | 'reorder' | 'reorder_and_deselect';
 
 export type ReclaimStrategy = 'passive' | 'active';
 
-export type DownloaderPreference = 'balanced' | 'prefer_upload' | 'prefer_bonus';
-
-/** 收种硬过滤：both=两类都收；upload_only=仅上行；bonus_only=仅魔力。 */
-export type Accepts = 'both' | 'upload_only' | 'bonus_only';
+export type DownloaderPreference = 'upload_only' | 'prefer_upload' | 'balanced' | 'prefer_bonus' | 'bonus_only';
 
 // ===== Config: Account (the core 养号 unit) =====
 export interface AccountCfg {
@@ -373,6 +373,14 @@ export interface ProfileStatus {
 }
 
 export interface DashboardDownloader {
+  queue?: { enabled: boolean; max_downloads: number | null; max_uploads: number | null; max_active: number | null; ignore_slow: boolean; max_connections?: number | null; max_connections_per_torrent?: number | null } | null;
+  managed_budget?: { limit: number | null; active_pool: number | null; rounds: number } | null;
+  managed_budget_source?: string;
+  upload_max_idle_secs?: number | null;
+  queue_checked_at?: number;
+  queue_error?: boolean;
+  tracker_health?: { status: 'working' | 'dns_error' | 'network_error' | 'unknown'; checked_at: number; sampled: number; failed: number; query_error: boolean } | null;
+  queue_held?: number;
   id: string;
   free: number | null;
   used: number;

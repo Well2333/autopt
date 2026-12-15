@@ -1,13 +1,4 @@
-//! 付费种（非免费种，下载消耗下载量）的下载量/分享率保护策略（纯逻辑，可单测；CLAUDE.md §8）。
-//!
-//! 四条规则（用户 2026-07-01 定）：
-//! 1. 开启付费下载时，加种前算「本种 + 已在管未下完付费种」预期下载量；若「当前下载量 + 2×预期」使
-//!    分享率 < 设定值(min_ratio) → 不加。
-//! 2. 被暂停的付费种：进度 <50% 直接删；≥50% 且「继续下载不使分享率 <1」→ 续下；否则每次回收按魔力评分删留。
-//! 3. 存在被暂停的付费种 → 禁止一切付费种添加。
-//! 4. 免费种永不暂停、强制下载（本模块只管付费种；规则4 由编排层守住现状，见 orchestrator）。
-//!
-//! 分享率 = 累计上传 U / 累计下载 D（账号全站口径，来自站点 profile UserStats）。加下载量抬高分母、压低 ratio。
+//! 站点分享率保护。付费新增、在途与续下共用相同下限和账号总预算。
 
 /// 规则1 加种投影的安全余量系数（用户原话「2 倍预期下载量」）。
 pub const PAID_ADD_SAFETY_FACTOR: f64 = 2.0;
@@ -19,11 +10,6 @@ pub const PAID_MIN_RATIO_FLOOR: f64 = 2.0;
 pub fn effective_paid_min_ratio(configured: f64) -> f64 {
     configured.max(PAID_MIN_RATIO_FLOOR)
 }
-/// 规则2「继续下载不使分享率低于」的硬下限（与加种门 min_ratio 刻意不同）。
-pub const CONTINUE_RATIO_FLOOR: f64 = 1.0;
-/// 规则2 低进度直接删除线（进度 < 此值即删）。
-pub const LOW_PROGRESS_DELETE: f64 = 0.5;
-
 /// 规则1：加入 `new_bytes` + 已在管未下完付费种剩余 `managed_paid_remaining` 后的**投影分享率**。
 /// 悲观：假设这些下载量都会真实产生，并叠加 `PAID_ADD_SAFETY_FACTOR` 倍安全余量。
 /// 分母 ≤0（下载量为 0 的新号）→ +∞（不因除零误拒）。
@@ -71,35 +57,22 @@ pub fn is_paused_paid(is_paid: bool, throttled: bool, progress: f64) -> bool {
     is_paid && throttled && progress < 1.0
 }
 
-/// 规则2 对一个「被暂停付费种」的处置决策。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaidPausedDecision {
-    /// 进度 < 50% → 直接删除（沉没成本低，早删止损）。
-    DeleteLowProgress,
-    /// 进度 ≥ 50% 且下完不会使分享率 < 1 → 解限继续下载。
-    Resume,
-    /// 其余 → 维持停载，交回收按魔力评分删/留（上传增长后下轮可能转 Resume）。
-    EvaluateByScore,
-}
-
-/// 规则2 状态机：据进度 + 「下完后分享率是否 ≥1」决策。
-/// 续下条件 `U/(D+剩余) ≥ 1` 用减法比较 `U ≥ D+剩余` 实现，避免除零/溢出。
-pub fn decide_paused_paid(
-    progress: f64,
-    remaining_bytes: u64,
-    uploaded: u64,
-    downloaded: u64,
-) -> PaidPausedDecision {
-    if progress < LOW_PROGRESS_DELETE {
-        return PaidPausedDecision::DeleteLowProgress;
-    }
-    // U/(D+剩余) ≥ CONTINUE_RATIO_FLOOR(=1.0) ⇔ U ≥ D+剩余。
-    let den = downloaded as f64 + remaining_bytes as f64;
-    if uploaded as f64 >= den * CONTINUE_RATIO_FLOOR {
-        PaidPausedDecision::Resume
-    } else {
-        PaidPausedDecision::EvaluateByScore
-    }
+/// 只有账号快照和全下载器清单均可用，才可放行付费流量。
+pub fn paid_transfer_allowed(
+    enabled: bool,
+    profile: Option<&crate::model::UserStats>,
+    remaining: Option<u64>,
+    min_ratio: f64,
+    surplus_bytes: u64,
+) -> bool {
+    let (Some(p), Some(bytes)) = (profile, remaining) else {
+        return false;
+    };
+    let floor = effective_paid_min_ratio(min_ratio);
+    enabled
+        && p.ratio >= floor
+        && paid_surplus_ok(p.uploaded, p.downloaded, surplus_bytes)
+        && paid_add_allowed(p.uploaded, p.downloaded, 0, bytes, floor)
 }
 
 #[cfg(test)]
@@ -139,15 +112,34 @@ mod tests {
     }
 
     #[test]
-    fn decide_paused_paid_cases() {
-        // 进度 <50% → 删。
-        assert_eq!(decide_paused_paid(0.3, 40 * GB, 999 * GB, 100 * GB), PaidPausedDecision::DeleteLowProgress);
-        // ≥50% 且 U≥D+剩余(200≥100+40) → 续下。
-        assert_eq!(decide_paused_paid(0.6, 40 * GB, 200 * GB, 100 * GB), PaidPausedDecision::Resume);
-        // ≥50% 但 U<D+剩余(150<100+100) → 交回收评分。
-        assert_eq!(decide_paused_paid(0.6, 100 * GB, 150 * GB, 100 * GB), PaidPausedDecision::EvaluateByScore);
-        // 边界 progress=0.5(不 <0.5)、剩余 0、U=D → Resume(U≥D)。
-        assert_eq!(decide_paused_paid(0.5, 0, 100 * GB, 100 * GB), PaidPausedDecision::Resume);
+    fn no_progress_override_or_per_downloader_budget() {
+        let mut p = crate::model::UserStats {
+            uploaded: 958 * GB,
+            downloaded: 100 * GB,
+            ratio: 9.58,
+            bonus: 0.0,
+        };
+        assert!(!paid_transfer_allowed(true, Some(&p), Some(0), 10., 0));
+        p.uploaded = 1100 * GB;
+        p.ratio = 11.;
+        assert!(paid_transfer_allowed(true, Some(&p), Some(5 * GB), 10., 0));
+        assert!(!paid_transfer_allowed(
+            true,
+            Some(&p),
+            Some(3 * GB + 3 * GB),
+            10.,
+            0
+        ));
+        assert!(!paid_transfer_allowed(false, Some(&p), Some(0), 10., 0));
+        assert!(!paid_transfer_allowed(true, None, Some(0), 10., 0));
+        assert!(!paid_transfer_allowed(true, Some(&p), None, 10., 0));
+        assert!(!paid_transfer_allowed(
+            true,
+            Some(&p),
+            Some(0),
+            10.,
+            1000 * GB
+        ));
     }
 
     #[test]
@@ -162,9 +154,18 @@ mod tests {
     #[test]
     fn paid_surplus_gate() {
         // 冗余 = U-D 须 > 门槛（默认 100GiB 由配置传入）。
-        assert!(paid_surplus_ok(300 * GB, 100 * GB, 100 * GB), "冗余 200G > 100G");
-        assert!(!paid_surplus_ok(150 * GB, 100 * GB, 100 * GB), "冗余 50G 不够");
-        assert!(!paid_surplus_ok(200 * GB, 100 * GB, 100 * GB), "恰等于门槛不放行(须严格大于)");
+        assert!(
+            paid_surplus_ok(300 * GB, 100 * GB, 100 * GB),
+            "冗余 200G > 100G"
+        );
+        assert!(
+            !paid_surplus_ok(150 * GB, 100 * GB, 100 * GB),
+            "冗余 50G 不够"
+        );
+        assert!(
+            !paid_surplus_ok(200 * GB, 100 * GB, 100 * GB),
+            "恰等于门槛不放行(须严格大于)"
+        );
         // 高分享率但基数小的新号：ratio=10 也过不了冗余门（绝对量安全垫的意义）。
         assert!(!paid_surplus_ok(20 * GB, 2 * GB, 100 * GB));
         // D>U 不下溢。
@@ -175,10 +176,6 @@ mod tests {
 
     #[test]
     fn no_panic_on_zero_or_huge() {
-        // D=0、剩余 0 不 panic。
-        let _ = decide_paused_paid(0.6, 0, 0, 0);
-        // 冷启动 U=0：U(0) >= D+剩余 恒假(除非 D+剩余=0)→ 不误 Resume。
-        assert_eq!(decide_paused_paid(0.6, 10 * GB, 0, 10 * GB), PaidPausedDecision::EvaluateByScore);
         // TB 级无溢出。
         let _ = projected_add_ratio(9000 * GB, 5000 * GB, 2000 * GB, 3000 * GB);
     }

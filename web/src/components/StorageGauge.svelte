@@ -45,6 +45,34 @@
   </div>
 
   <!-- stacked bar -->
+  {#if dl.tracker_health?.status === 'dns_error' || dl.tracker_health?.status === 'network_error'}
+    <div role="status" class="mt-2 text-[0.7rem] text-[var(--color-amber)]">
+      Tracker {dl.tracker_health.status === 'dns_error' ? '域名解析失败' : '网络连接失败'}：暂停新增和低收益回收，保留已有任务。请检查下载器主机的 DNS / 网络；连通后自动恢复。
+      {#if dl.tracker_health.query_error}当前复查失败，仍保留故障保护。{/if}
+    </div>
+  {/if}
+  <div class="num mt-2 text-[0.7rem] text-[var(--color-ink-faint)]">
+    {#if dl.queue_error}
+      <span class="text-[var(--color-amber)]">队列设置读取失败，暂停新增强制启动与加种</span>
+    {:else if dl.queue?.enabled}
+      槽位：下载 {dl.queue.max_downloads ?? '不限'} · 做种 {dl.queue.max_uploads ?? '不限'} · 总活动 {dl.queue.max_active ?? '不限'}
+      <span class="ml-1">· 策略暂存 {dl.queue_held ?? 0}</span>
+      {#if dl.queue.ignore_slow}<div class="mt-1 text-[var(--color-amber)]">下载器不计慢种，非托管活动数可能超出方向上限；严格限量请在下载器关闭此项。</div>{/if}
+    {:else if dl.queue}
+      下载器未启用排队
+    {:else}
+      队列设置尚未读取或下载器不支持
+    {/if}
+  </div>
+  {#if dl.managed_budget}
+    <div class="num mt-1 text-[0.7rem] text-[var(--color-ink-faint)]">
+      持种预算：{dl.managed_budget.limit ?? (dl.managed_budget_source === 'manual' ? '明确不限' : '未限制 / 设置不足')}
+      {#if dl.managed_budget_source === 'manual'}（手动）
+      {:else if dl.managed_budget.active_pool != null}（活动池 {dl.managed_budget.active_pool} × {dl.managed_budget.rounds} 批，受连接上限约束）
+      {:else if dl.managed_budget.limit != null}（根据下载器连接设置）{/if}
+      {#if dl.upload_max_idle_secs != null}<div>无有效上传最终退出：{dl.upload_max_idle_secs / 3600} 小时；保护及 H&amp;R 优先</div>{/if}
+    </div>
+  {/if}
   <div class="relative mt-3 h-4 w-full overflow-hidden rounded-md bg-[var(--color-void)] ring-1 ring-inset ring-[var(--color-line)]">
     {#if free == null}
       <div class="absolute inset-0" style="background:repeating-linear-gradient(135deg, var(--color-line-soft) 0 6px, var(--color-panel) 6px 12px);"></div>

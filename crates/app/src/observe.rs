@@ -5,15 +5,32 @@
 //! 不含任何隐私字段：无站点用户名/IP/凭据/种子名，只有数值/类别特征。
 //!
 //! 账号级魔力快照已移除（其时间线性/淘汰稳健假设已验证，见 docs/guidelines/observation.md）——
-//! 因此本采样**完全不调用站点接口**：群体数据取自扫描顺带填充的内存缓存（可能为空=该种近期未出现在搜索结果里），
-//! 实测产出取自下载器。零额外站点请求。
+//! 本采样**完全不调用站点网络接口**：优先用扫描顺带填充的内存缓存，未命中时回退下载器 tracker 人数与
+//! 站点名称规则。实测产出取自下载器，且用来源标记区分两种口径。
 
 use autopt_core::model::tags;
 
 use crate::state::AppState;
 
-/// 采样目标快照：(账号 id, [(下载器 id, 客户端)])。不再需要站点适配器（已无账号级 profile 调用）。
-type SampleTarget = (String, Vec<(String, std::sync::Arc<dyn autopt_downloader::Downloader>)>);
+/// 采样目标快照：(账号 id, 站点适配器, [(下载器 id, 客户端)])。
+/// 站点适配器仅用于纯本地 `official_from_name`，不会发网络请求。
+type SampleTarget = (
+    String,
+    std::sync::Arc<dyn autopt_site::SiteAdapter>,
+    Vec<(String, std::sync::Arc<dyn autopt_downloader::Downloader>)>,
+);
+
+/// 解析采样特征：站点缓存命中时使用权威值；缺失时回退下载器 tracker 人数与名称官方规则。
+fn resolve_site_features(
+    torrent: &autopt_downloader::DlTorrent,
+    site_info: Option<crate::cache::SiteInfo>,
+    official_from_name: bool,
+) -> (u64, u64, bool, bool) {
+    match site_info {
+        Some(si) => (si.seeders, si.leechers, si.official, true),
+        None => (torrent.seeders, torrent.leechers, official_from_name, false),
+    }
+}
 
 /// 采样计划的回退间隔（秒；cron 非法时用）。低频即可——长期趋势数据，非实时监控。
 const SAMPLE_FALLBACK_SECS: u64 = 3600;
@@ -22,8 +39,20 @@ const SAMPLE_FALLBACK_SECS: u64 = 3600;
 pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         loop {
-            let cron = state.config.read().await.global.observation.sample_cron.clone();
-            tokio::time::sleep(crate::cronutil::sleep_dur(&cron, crate::util::now_secs(), SAMPLE_FALLBACK_SECS)).await;
+            let cron = state
+                .config
+                .read()
+                .await
+                .global
+                .observation
+                .sample_cron
+                .clone();
+            tokio::time::sleep(crate::cronutil::sleep_dur(
+                &cron,
+                crate::util::now_secs(),
+                SAMPLE_FALLBACK_SECS,
+            ))
+            .await;
             sample_once(&state).await;
         }
     });
@@ -45,37 +74,75 @@ async fn sample_once(state: &AppState) {
             .map(|a| {
                 (
                     a.id.clone(),
-                    a.downloaders.iter().map(|d| (d.id.clone(), d.client.clone())).collect(),
+                    a.site.clone(),
+                    a.downloaders
+                        .iter()
+                        .map(|d| (d.id.clone(), d.client.clone()))
+                        .collect(),
                 )
             })
             .collect()
     };
 
     let mut t_rows = 0usize;
-    for (aid, dls) in &accounts {
-        for (_dl_id, client) in dls {
+    for (aid, site, dls) in &accounts {
+        let profile = state.account_profile.read().await.get(aid).cloned();
+        if let Some((p, ts)) = profile {
+            if let Err(e) = obs.record_account(aid, ts, p.uploaded, p.downloaded).await {
+                state.log("warn", format!("站点流量快照写入失败 {e}"));
+            }
+        }
+        for (dl_id, client) in dls {
             let list = match client.list().await {
                 Ok(l) => l,
                 Err(_) => continue,
             };
+            let same = crate::cache::same_site_hashes(&list, site.tracker_hosts());
             for t in &list {
-                if !t.tags.iter().any(|x| x == tags::ROOT) {
+                if !same.contains(&t.hash) || !t.tags.iter().any(|x| x == tags::ROOT) {
                     continue;
                 }
                 let tid = match tags::resolve_tid(&t.comment, &t.tags) {
                     Some(id) => id,
                     None => continue,
                 };
-                // 群体数据：取扫描顺带缓存（可能没有→记 0，分析时可过滤）。
-                let si = state.dl_cache.get_site(aid, &tid).await.unwrap_or_default();
-                // 折扣/ free 剩余：从 free_until 标签粗略推断。
-                let free_until = tags::parse_free_until(&t.tags).unwrap_or(0);
-                let free_remaining = (free_until - now).max(0);
+                // 群体数据优先取扫描缓存；未命中时回退下载器 tracker 值，官方身份用名称规则兜底。
+                let (seeders, leechers, official, site_data_known) = resolve_site_features(
+                    t,
+                    state.dl_cache.get_site(aid, &tid).await,
+                    site.official_from_name(&t.name),
+                );
+                let rate = tags::parse_dlrate(&t.tags);
+                let free_remaining = match rate {
+                    Some("dlrate_free" | "dlrate_2xfree") => autopt_core::FREE_UNLIMITED_SECS,
+                    Some(r) => tags::dlrate_expiry(r)
+                        .unwrap_or_default()
+                        .saturating_sub(now)
+                        .max(0),
+                    None => tags::parse_free_until(&t.tags)
+                        .unwrap_or_default()
+                        .saturating_sub(now)
+                        .max(0),
+                };
                 let discount = if free_remaining > 0 { "free" } else { "normal" };
                 if let Err(e) = obs
                     .insert_obs_torrent(
-                        now, aid, &tid, t.size, si.seeders, si.leechers, discount, free_remaining,
-                        si.official, t.uploaded, t.seeding_time,
+                        now,
+                        aid,
+                        &tid,
+                        t.size,
+                        seeders,
+                        leechers,
+                        discount,
+                        free_remaining,
+                        official,
+                        site_data_known,
+                        t.uploaded,
+                        t.seeding_time,
+                        dl_id,
+                        t.added_on,
+                        t.downloaded,
+                        t.tags.iter().any(|x| x == tags::UPLOAD),
                     )
                     .await
                 {
@@ -87,6 +154,47 @@ async fn sample_once(state: &AppState) {
         }
     }
     if t_rows > 0 {
-        state.log("info", format!("观测采样：记录 {t_rows} 条种子样本（本地积累，用于后续优化）"));
+        state.log(
+            "info",
+            format!("观测采样：记录 {t_rows} 条种子样本（本地积累，用于后续优化）"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_site_features_are_authoritative() {
+        let torrent = autopt_downloader::DlTorrent {
+            seeders: 3,
+            leechers: 4,
+            ..Default::default()
+        };
+        let cached = crate::cache::SiteInfo {
+            seeders: 10,
+            leechers: 20,
+            official: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_site_features(&torrent, Some(cached), false),
+            (10, 20, true, true)
+        );
+    }
+
+    #[test]
+    fn cache_miss_falls_back_without_turning_values_into_zero() {
+        let torrent = autopt_downloader::DlTorrent {
+            name: "Example-MWeb".into(),
+            seeders: 3,
+            leechers: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_site_features(&torrent, None, true),
+            (3, 4, true, false)
+        );
     }
 }

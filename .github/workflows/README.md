@@ -12,7 +12,7 @@ frontend with bun, then `cargo build` per target.
 | `autopt-linux-arm64`       | `aarch64-unknown-linux-musl` | ubuntu + `cross` (static musl)   |
 | `autopt-windows-x64.exe`   | `x86_64-pc-windows-msvc`     | windows native                   |
 | `autopt-windows-arm64.exe` | `aarch64-pc-windows-msvc`    | windows, `rustup target add`     |
-| `autopt-macos-arm64`       | `aarch64-apple-darwin`       | macos-14 (Apple silicon, native) |
+| `autopt-macos-arm64`       | `aarch64-apple-darwin`       | macos-15 (Apple silicon, native) |
 
 ## `ci.yml` — in-branch validation (run this first)
 
