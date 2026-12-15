@@ -2,6 +2,7 @@
 date: 2026-12-15
 branch: fix/ratio-upload-efficiency
 source_commit: 6edb86d
+pull_request: https://github.com/Well2333/autopt/pull/3
 type: fix
 scope: repository
 guideline_changed: true
@@ -16,6 +17,7 @@ guideline_changed: true
 - 上传池在需求预测上加入体积权重和竞争门槛。按任务批次合并下载器现存数据与近三天本地观测，以实传实下比动态调节六小时新增数量与体积。魔力目的走原有独立策略。
 - 本地 SQLite 兼容迁移，补记下载器、加种时间、实下字节和任务目的，单独保存站点记账快照。旧样本不参与实传实下比计算。
 - 回归验证覆盖跨下载器超额、低于下限、手工停止保护、恢复、免费任务低收益预算、已删除任务历史、观测迁移以及原有加种确认和生命周期。
+- 将 CI 和发布工作流中的 macOS ARM64 构建环境从不再可用的 `macos-14` 更新至 `macos-15`，保留原有目标架构和产物名称。
 
 ## 为什么
 
